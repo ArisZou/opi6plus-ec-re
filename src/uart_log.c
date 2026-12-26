@@ -141,6 +141,68 @@ void ec_uart2_post_init(uint8_t arg0, uint8_t arg1)
 }
 
 /* --------------------------------------------------------------------------
+ * gpio_desc_clr_alt_and_out
+ * Original: bank2:9059 (29B; absorbs LX51 tail helper bank2:90cb)
+ * Clears `pin`'s bit in descriptor ALT register (off 0) and writes the pin
+ * bitmask to descriptor OUT/status register (off 3).
+ * -------------------------------------------------------------------------- */
+void gpio_desc_clr_alt_and_out(uint8_t pin)
+{
+    uint8_t port;
+    uint8_t bit;
+    volatile __xdata uint8_t *alt_reg;
+
+    if (pin >= 0x97U) {
+        return;
+    }
+    port = (uint8_t)(pin >> 3);
+    bit = (uint8_t)(1U << (pin & 0x07U));
+    alt_reg = gpio_desc_63ec_ptr(port, 0U);
+    *alt_reg &= (uint8_t)~bit;
+    *gpio_desc_63ec_ptr(port, 3U) = bit;
+}
+
+/* --------------------------------------------------------------------------
+ * gpio_desc_clr_alt
+ * Original: bank2:908a (26B)
+ * Clears `pin`'s bit in descriptor ALT register (off 0).
+ * -------------------------------------------------------------------------- */
+void gpio_desc_clr_alt(uint8_t pin)
+{
+    uint8_t port;
+    uint8_t bit;
+    volatile __xdata uint8_t *alt_reg;
+
+    if (pin >= 0x97U) {
+        return;
+    }
+    port = (uint8_t)(pin >> 3);
+    bit = (uint8_t)(1U << (pin & 0x07U));
+    alt_reg = gpio_desc_63ec_ptr(port, 0U);
+    *alt_reg &= (uint8_t)~bit;
+}
+
+/* --------------------------------------------------------------------------
+ * desc_63e5_clr_and_set
+ * Original: bank2:8e9a (21B)
+ * Clears bitmask CODE[0x63eb] in *CODE_PTR(0x63e5), then writes CODE[0x63eb]
+ * to *CODE_PTR(0x63e8).
+ * -------------------------------------------------------------------------- */
+#define DESC_63E5_REG_A_PTR       CODE_ARR(uint8_t, 0x63e5)
+#define DESC_63E5_REG_B_PTR       CODE_ARR(uint8_t, 0x63e8)
+#define DESC_63E5_MASK            (*CODE_ARR(uint8_t, 0x63eb))
+
+void desc_63e5_clr_and_set(void)
+{
+    uint16_t addr_a = (uint16_t)(((uint16_t)DESC_63E5_REG_A_PTR[1] << 8) | DESC_63E5_REG_A_PTR[2]);
+    uint16_t addr_b = (uint16_t)(((uint16_t)DESC_63E5_REG_B_PTR[1] << 8) | DESC_63E5_REG_B_PTR[2]);
+    uint8_t mask = DESC_63E5_MASK;
+
+    XDATA_REG(uint8_t, addr_a) &= (uint8_t)~mask;
+    XDATA_REG(uint8_t, addr_b) = mask;
+}
+
+/* --------------------------------------------------------------------------
  * main_loop_resume_hook
  * Original: bank0:9848 (7B)
  * Clears bit 7 of IRAM byte 0xb0 on main-loop resume flag.

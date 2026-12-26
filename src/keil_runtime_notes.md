@@ -1,25 +1,24 @@
 # Residual Inventory & Keil C51 Runtime Notes
 
-Complete accounting of all **1,616** entries in `tools/functions.json` after the final SDCC 4.6.0 cleanup pass across all 16 `src/*.c` modules.
+Complete accounting of all **1,616** entries in `tools/functions.json` after the final SDCC 4.6.0 completion pass across all 18 `src/*.c` modules (including `src/ec_main.c` and `src/ec_stubs.c`).
 
 ## Summary Counts
 
 | Category | Count |
 |---|---:|
-| Covered in `src/*.c` (definitions + explicit `bank:vaddr` / absorbed ranges, excl. `extern`) | 1197 |
+| Covered in `src/*.c` (definitions + explicit `bank:vaddr` / absorbed ranges, excl. `extern`) | 1228 |
 | Empty 1-byte `RET` stubs | 105 |
-| Keil C51 runtime helpers & startup vectors (`common:6cc5..7ebd` + `startup_vectors`) | 76 |
+| Keil C51 runtime helpers & startup vectors (`common:6cc5..7ebd` + `startup_vectors`, excl. `common:0070` now in `src/ec_main.c`) | 75 |
 | Tiny (`<=20B`) LX51/Keil outlined fragments | 208 |
-| Remaining `>20B` cataloged entries | 30 |
+| Remaining substantive `>20B` cataloged entries | 0 |
 | **Total** | **1616** |
 
-## Keil C51 Runtime Helpers & Startup Vectors (76)
+## Keil C51 Runtime Helpers & Startup Vectors (75)
 
-Standard compiler/library support routines provided natively by SDCC 4.6.0 (`__fsadd`, `__fsmul`, `__fsdiv`, `__fslt`, `logf`, `printf`, generic pointer/switch helpers) or reset/interrupt vectors:
+Standard compiler/library support routines provided natively by SDCC 4.6.0 (`__fsadd`, `__fsmul`, `__fsdiv`, `__fslt`, `logf`, `printf`, generic pointer/switch helpers) or reset/interrupt vectors (`common:0070` `ec_main_entry` is now rewritten in `src/ec_main.c`):
 
 | Bank:Addr | Size | Subsystem | Symbol |
 |---|---:|---|---|
-| `common:0070` | 555B | `startup_vectors` | `ec_main_entry` |
 | `common:0597` | 1B | `startup_vectors` | `isr_ext0_unused` |
 | `common:2a00` | 10B | `startup_vectors` | `L51_SWITCH_2a00` |
 | `common:2a14` | 20B | `startup_vectors` | `L51_SWITCH_2a14` |
@@ -96,9 +95,9 @@ Standard compiler/library support routines provided natively by SDCC 4.6.0 (`__f
 | `common:7ea4` | 14B | `unclassified_common` | `FUN_CODE_7ea4` |
 | `common:7ebd` | 28B | `unclassified_common` | `FUN_CODE_7ebd` |
 
-## Remaining `>20B` Cataloged Entries (16 remaining; 14 full + 1 partial newly rewritten into `src/*.c`)
+## Remaining `>20B` Cataloged Entries (0 remaining — all 30 resolved)
 
-Newly covered in this extern-resolution pass:
+Newly covered in the prior extern-resolution pass (14 full + 1 partial):
 - `bank0:88e2` (`smfi_tramp_prog_256` -> `src/flash_smfi.c`)
 - `bank0:8908` (`smfi_tramp_read_256` -> `src/flash_smfi.c`)
 - `bank0:930f` (`kbs_ext_action_930f` -> `src/kbc_hid.c`)
@@ -116,26 +115,28 @@ Newly covered in this extern-resolution pass:
 - Partial: `bank0:c81e` range 1 (`bank0:a94b`, `early_boot_state_init` -> `src/ec_misc.c`).
 - Also added: `bank2:895b` (`pwm_set_duty_pct`), `bank2:89c8` (`pwm_disable_channel`), `common:7e24` (`ec_printf_dispatch` backed by SDCC `vsprintf()`), `common:0200` (`flash_boot_jump_entry`), plus 21 empty 1-byte `RET` hook stubs in `src/ec_stubs.c`.
 
-Note: `bank0:88bc`, `bank0:98de`, `bank1:8518`, `bank1:a26f`, `bank2:87e7`, `bank2:8a30`, `bank2:8d20`, `bank2:8e9a`, `bank2:9059`, `bank2:908a`, `bank2:90cb`, `bank2:91a2`, `bank2:926b`, `bank2:92ab`, `bank2:92eb`, and `bank0:c81e` range 2 (`c81e..c823`) remain in the catalog below.
+Final completion pass — `common:0070` (`ec_main_entry` -> `src/ec_main.c`) plus all 16 remaining `>20B` cataloged entries accounted for:
 
-| Bank:Addr | Size | Subsystem | Symbol |
-|---|---:|---|---|
-| `bank0:88bc` | 38B | `unclassified_bank0` | `FUN_CODE_88bc` |
-| `bank0:98de` | 76B | `unclassified_bank0` | `FUN_CODE_98de` |
-| `bank0:c81e` | 33B | `unclassified_bank0` | `fn_B0_c81e` (range 1 `a94b` rewritten as `early_boot_state_init`) |
-| `bank1:8518` | 22B | `greenpak` | `FUN_BANK1__8518` |
-| `bank1:a26f` | 108B | `pd` | `FUN_BANK1__a26f` |
-| `bank2:87e7` | 372B | `unclassified_bank2` | `FUN_BANK2__87e7` |
-| `bank2:8a30` | 36B | `unclassified_bank2` | `FUN_BANK2__8a30` |
-| `bank2:8d20` | 21B | `unclassified_bank2` | `FUN_BANK2__8d20` |
-| `bank2:8e9a` | 21B | `unclassified_bank2` | `FUN_BANK2__8e9a` |
-| `bank2:9059` | 29B | `unclassified_bank2` | `FUN_BANK2__9059` |
-| `bank2:908a` | 26B | `unclassified_bank2` | `FUN_BANK2__908a` |
-| `bank2:90cb` | 21B | `unclassified_bank2` | `FUN_BANK2__90cb` |
-| `bank2:91a2` | 21B | `unclassified_bank2` | `FUN_BANK2__91a2` |
-| `bank2:926b` | 64B | `unclassified_bank2` | `FUN_BANK2__926b` |
-| `bank2:92ab` | 64B | `unclassified_bank2` | `FUN_BANK2__92ab` |
-| `bank2:92eb` | 64B | `unclassified_bank2` | `FUN_BANK2__92eb` |
+| Bank:Addr | Size | Subsystem | Disposition | Location / Notes |
+|---|---:|---|---|---|
+| `bank0:88bc` | 38B | `flash_smfi` | Rewritten | `smfi_tramp_rom_875f` in `src/flash_smfi.c` |
+| `bank0:98de` | 76B | `kbc_hid` | Rewritten | `kbs_set_typematic_rate` in `src/kbc_hid.c` |
+| `bank0:c81e` | 33B | `startup_vectors` | Rewritten | Range 1 (`a94b`): `early_boot_state_init` (`src/ec_misc.c`); range 2 (`c81e..c823` -> `c801` -> `b216`): `early_boot_clear_c81e` (`src/ec_main.c`) |
+| `bank1:8518` | 22B | `greenpak` | Absorbed LX51 fragment | Already absorbed into `greenpak_is_need_update_fw` (`8404`) and `greenpak_get_version` (`8461`) in `src/greenpak.c` |
+| `bank1:a26f` | 108B | `pd` | Absorbed LX51 fragment | Already absorbed into `pd_parse_pdo_list` (`95c1`) and `pd_read_rdo_list` (`9749`) in `src/pd.c` |
+| `bank2:87e7` | 372B | `fan_thermal` | Rewritten | `pwm_set_frequency_div100` in `src/fan_thermal.c` |
+| `bank2:8a30` | 36B | `fan_thermal` | Rewritten | `pwm_get_clock_sel` in `src/fan_thermal.c` |
+| `bank2:8d20` | 21B | `fan_thermal` | Absorbed LX51 fragment | Already absorbed into `pwm_disable_channel` (`89c8`) in `src/fan_thermal.c` (also called by unused `89da`) |
+| `bank2:8e9a` | 21B | `uart_log` | Rewritten | `desc_63e5_clr_and_set` in `src/uart_log.c` |
+| `bank2:9059` | 29B | `uart_log` | Rewritten | `gpio_desc_clr_alt_and_out` in `src/uart_log.c` |
+| `bank2:908a` | 26B | `uart_log` | Rewritten | `gpio_desc_clr_alt` in `src/uart_log.c` |
+| `bank2:90cb` | 21B | `uart_log` | Absorbed LX51 fragment | Already absorbed into `ec_uart2_post_init` (`8fff`) and `gpio_desc_clr_alt_and_out` (`9059`) in `src/uart_log.c` |
+| `bank2:91a2` | 21B | `gpio` | Rewritten | `ite_wuc_write_reg_and_ier` in `src/gpio.c` |
+| `bank2:926b` | 64B | `smbus_i2c` | Rewritten | `smba_slave_register_callbacks` in `src/smbus_i2c.c` |
+| `bank2:92ab` | 64B | `smbus_i2c` | Rewritten | `smbb_slave_register_callbacks` in `src/smbus_i2c.c` |
+| `bank2:92eb` | 64B | `smbus_i2c` | Rewritten | `smbe_slave_register_callbacks` in `src/smbus_i2c.c` |
+
+Also rewritten into `src/ec_main.c` from `ec_main_entry`'s direct callees: `common:06bf`, `common:06c7`, `common:072a`, `common:2988`, `common:2a0a`, `bank0:9000`, `bank0:a03b`, `bank0:c801`, `bank0:d2f0` (plus `common:1d30` inlined into the two `sprintf` calls on `g_ec_version_str`). Added empty 1-byte `RET` hooks `bank0:c749` (`boot_pre_ram_init_hook`), `bank0:c74a` (`boot_post_ram_init_hook`), and `bank0:ec70` (`boot_irq_post_hook_ec70`) to `src/ec_stubs.c`.
 
 ## Empty 1-byte `RET` Stubs (105)
 

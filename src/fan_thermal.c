@@ -79,7 +79,7 @@ void pwm_set_duty_pct(uint8_t channel, uint8_t duty_pct)
 
 /* --------------------------------------------------------------------------
  * pwm_disable_channel
- * Original: bank2:89c8 (18B)
+ * Original: bank2:89c8 (18B; absorbs LX51 helper bank2:8d20)
  * Clears DCR and CKS/output enable register for PWM channel 0..7.
  * -------------------------------------------------------------------------- */
 void pwm_disable_channel(uint8_t channel)
@@ -203,6 +203,96 @@ void pwm_set_frequency(uint8_t channel, uint32_t freq_hz)
     *pwm_desc_ptr(PWM_GRP_DESC_BASE, group, 13U, 3U) = (uint8_t)(best_div & 0xffU);
     *pwm_desc_ptr(PWM_GRP_DESC_BASE, group, 13U, 6U) = (uint8_t)((best_div >> 8) & 0xffU);
     PWM_CLK_GATE_REG |= 0x02U;
+}
+
+/* --------------------------------------------------------------------------
+ * pwm_get_clock_sel
+ * Original: bank2:8a30 (36B)
+ * Returns the 2-bit PCFSR prescaler clock-group field for PWM channel 0..7,
+ * or 0xff if `channel` is out of range.
+ * -------------------------------------------------------------------------- */
+uint8_t pwm_get_clock_sel(uint8_t channel)
+{
+    volatile __xdata uint8_t *pcfsr;
+    uint8_t shift;
+
+    if (channel >= 8U) {
+        return 0xffU;
+    }
+    shift = (uint8_t)((channel & 0x03U) << 1);
+    pcfsr = pwm_desc_ptr(PWM_CHAN_DESC_BASE, channel, 9U, 3U);
+    return (uint8_t)((*pcfsr >> shift) & 0x03U);
+}
+
+/* --------------------------------------------------------------------------
+ * pwm_set_frequency_div100
+ * Original: bank2:87e7 (372B)
+ * Alternate PWM frequency/prescaler solver using divisor 100 (sibling of
+ * pwm_set_frequency at bank2:8ab2 which uses divisor 50).
+ * -------------------------------------------------------------------------- */
+#define PWM_FREQ_ALT_SCRATCH_ERR   XDATA_REG(uint32_t, 0x9617)
+#define PWM_FREQ_ALT_SCRATCH_DIV   XDATA_REG(uint32_t, 0x9613)
+#define PWM_FREQ_ALT_SCRATCH_CTR   XDATA_REG(uint32_t, 0x961b)
+#define PWM_FREQ_ALT_SCRATCH_Q     XDATA_REG(uint32_t, 0x961f)
+
+uint32_t pwm_set_frequency_div100(uint8_t channel, uint8_t freq_hz)
+{
+    uint32_t div_val;
+    uint32_t best_div = 0U;
+    uint32_t best_ctr = 0xffffffffUL;
+    uint32_t freq_p1;
+    volatile __xdata uint8_t *ctr_reg;
+    volatile __xdata uint8_t *pcfsr;
+    uint8_t group;
+    uint8_t shift;
+    uint8_t mask;
+    uint8_t field_mask;
+
+    PWM_FREQ_ALT_SCRATCH_ERR = 0x0000ffffUL;
+    if (channel >= 8U || freq_hz == 0U) {
+        return PWM_FREQ_ALT_SCRATCH_ERR;
+    }
+
+    freq_p1 = (uint32_t)freq_hz + 1UL;
+    PWM_FREQ_ALT_SCRATCH_Q = freq_p1 / 100UL;
+    for (div_val = 0xffU; div_val != 0U; div_val--) {
+        uint32_t q = (div_val * freq_p1) / 100UL;
+        if (q != 0U && q <= 120UL) {
+            uint32_t rem = (freq_p1 * div_val) - (q * 100UL);
+            if (rem < PWM_FREQ_ALT_SCRATCH_ERR) {
+                PWM_FREQ_ALT_SCRATCH_ERR = rem;
+                best_div = q - 1UL;
+                best_ctr = div_val;
+            }
+        }
+    }
+
+    PWM_FREQ_ALT_SCRATCH_DIV = best_div;
+    PWM_FREQ_ALT_SCRATCH_CTR = best_ctr;
+
+    if (best_ctr == 0xffffffffUL) {
+        return PWM_FREQ_ALT_SCRATCH_ERR;
+    }
+
+    group = (uint8_t)((*pwm_desc_ptr(PWM_CHAN_DESC_BASE, channel, 9U, 3U) >>
+                       ((channel & 0x03U) << 1)) & 0x03U);
+    if (group >= 3U) {
+        return PWM_FREQ_ALT_SCRATCH_ERR;
+    }
+
+    PWM_CLK_GATE_REG &= (uint8_t)~0x02U;
+    ctr_reg = pwm_desc_ptr(PWM_GRP_DESC_BASE, group, 13U, 0U);
+    field_mask = CODE_ARR(uint8_t, PWM_GRP_DESC_BASE)[(uint16_t)group * 13U + 12U];
+    *ctr_reg = (uint8_t)best_ctr;
+    shift = (uint8_t)((channel & 0x03U) << 1);
+    mask = (uint8_t)(field_mask << shift);
+    pcfsr = pwm_desc_ptr(PWM_GRP_DESC_BASE, group, 13U, 9U);
+    *pcfsr = (uint8_t)((*pcfsr & (uint8_t)~mask) | ((uint8_t)(channel << shift) & mask));
+    *pwm_desc_ptr(PWM_GRP_DESC_BASE, group, 13U, 3U) = (uint8_t)(best_div & 0xffU);
+    *pwm_desc_ptr(PWM_GRP_DESC_BASE, group, 13U, 6U) = (uint8_t)((best_div >> 8) & 0xffU);
+    PWM_CLK_GATE_REG |= 0x02U;
+
+    return PWM_FREQ_ALT_SCRATCH_ERR;
 }
 
 /* --- Subsystem constants --- */

@@ -71,5 +71,14 @@ void tick_phase6_handler(void) {}
 /* bank0:a020 — empty RET hook */
 void tick_phase8_even_handler(void) {}
 
+/* bank0:c749 — empty RET hook called before ec_ram_zero_init */
+void boot_pre_ram_init_hook(void) {}
+
+/* bank0:c74a — empty RET hook called after ec_ram_zero_init */
+void boot_post_ram_init_hook(void) {}
+
+/* bank0:ec70 — empty RET hook tail-called by boot_irq_enable_072a */
+void boot_irq_post_hook_ec70(void) {}
+
 /* bank0:9f61 — empty RET hook */
 void tick_pre_hook_9f61(void) {}

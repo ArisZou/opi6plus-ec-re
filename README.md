@@ -2,11 +2,13 @@
 
 Clean, human-readable C rewrite of the Orange Pi 6 Plus ITE IT5570 8051 Embedded Controller (EC) firmware (`ec_fw.bin`, V1.13, 128 KiB / 4x 32 KiB banks), targeting **SDCC 4.6.0**.
 
-> **Status:** All 16 modules are rewritten (~8,935 lines of C, compiling to `.rel` object files with 0 errors and 0 warnings at 100% Tier 1–3 cleanliness). This repository is currently for **reverse engineering, auditing, and documentation**—it is **not** a linked, flashable drop-in replacement binary.
+> **Status:** All 18 modules (including the real `ec_main_entry` reset/startup entry point and `ec_stubs.c` hook stubs) are rewritten (15,381 lines of C, compiling to `.rel` object files with 0 errors and 0 warnings at 100% Tier 1–3 cleanliness, 0 remaining substantive `>20B` functions, and 0 undefined externs). This repository is currently for **reverse engineering, auditing, and documentation**—it is **not** a linked, flashable drop-in replacement binary.
 
 ## What's Inside
 
-- `src/` — Rewritten C implementations across 17 modules + `keil_runtime_notes.md`:
+- `src/` — Rewritten C implementations across 18 modules + `keil_runtime_notes.md`:
+  - `ec_main.c` — Reset startup, Keil `?C_INITSEG` unpack loop, board-ID/PD boot init, and main superloop (`common:0070`)
+  - `ec_stubs.c` — Dedicated definitions for verified empty 1-byte `RET` hook stubs referenced across modules
   - `fan_thermal.c` — PWM fan control, tach RPM calculation, thermal hysteresis, and T-state table
   - `power.c` — Power sequencing, S0/Sx state machine, reset, and backup registers
   - `timers.c` — Hardware Timer 0/1/2 ISRs, software timers, and ETWD watchdog

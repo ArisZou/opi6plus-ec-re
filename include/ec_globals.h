@@ -406,10 +406,17 @@ typedef enum {
 #define g_smfi_cmd_mode           XDATA_REG(uint8_t, 0x009f)        // ECINDAR3 mode (0x0f=ext, 0x4f=int)
 #define g_flash_page_buf          XDATA_ARR(uint8_t, 0x8200)        // uint8_t[256]: SPI flash page buffer
 #define g_board_id_straps         XDATA_REG(uint8_t, 0x8300)        // Raw GPDRJ/GPDRF board-ID strap bits
-#define g_board_id_upd_flag       XDATA_REG(uint8_t, 0x8302)        // Board ID updated flag (0x0a)
-#define g_board_id_dbg_stage      XDATA_REG(uint8_t, 0x8303)        // Board ID debug trace stage (0xe2..0xe7)
+#define g_board_id_upd_flag       XDATA_REG(uint8_t, 0x8302)        // Board ID updated flag (0x0a / 0x05)
+#define g_board_id_dbg_stage      XDATA_REG(uint8_t, 0x8303)        // Board ID debug trace stage (0xe2..0xe7 / 0x0d)
 #define g_flash_dbg_stage         XDATA_REG(uint8_t, 0x8304)        // Flash write/wait debug stage (1..9)
+#define g_board_id_dbg_flash      XDATA_REG(uint8_t, 0x8305)        // Boot snapshot of g_board_id_in_flash
+#define g_board_id_dbg_mem_cfg    XDATA_REG(uint8_t, 0x8306)        // Boot snapshot of g_mem_cfg_found
+#define g_board_id_dbg_checked    XDATA_REG(uint8_t, 0x8307)        // Boot snapshot of g_board_id_checked
+#define g_board_id_upd_marker     XDATA_REG(uint8_t, 0x8308)        // Boot board-ID update marker (0x00 / 0xaa)
 #define g_board_id_encoded        XDATA_REG(uint8_t, 0x830d)        // Encoded strap board ID byte
+#define g_ec_version_str          XDATA_ARR(char, 0x9109)           // char[22]: "EC V1.13-0123456789AB"
+#define g_smfi_addr_lo_9129       XDATA_REG(uint8_t, 0x9129)        // Latched low byte for ROM flash handler 0x875f
+#define g_kbs_typematic_raw       XDATA_REG(uint16_t, 0x9134)       // Raw typematic parameter (rate[4:0], delay[6:5])
 #define g_ecind_mode              XDATA_REG(uint8_t, 0x912d)        // 0=internal flash, 1=external flash
 #define g_ecind_len               XDATA_REG(uint16_t, 0x912e)       // Byte count for smfi_ecind_read_buf
 #define g_ecind_dst_addr          XDATA_REG(uint16_t, 0x9130)       // Dest XDATA addr for smfi_ecind_read_buf

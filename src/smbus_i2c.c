@@ -1424,6 +1424,68 @@ static void smbus_slave_isr_common(volatile __xdata uint8_t *slsta,
     }
 }
 
+/* --- SMBus slave callback registration structs (bank2:926b, 92ab, 92eb) --- */
+/* Layout matches Keil C51: 3-byte generic tx_buf ptr + three 2-byte fn ptrs */
+typedef struct {
+    uint8_t  tx_buf_ptr[3];
+    uint16_t cb_stop_wr;
+    uint16_t cb_stop_rd;
+    uint16_t cb_err;
+} smbus_slave_cb_cfg_t;
+
+#define g_smba_cb_cfg_9631        XDATA_REG(smbus_slave_cb_cfg_t, 0x9631)
+#define g_smbb_cb_cfg_963d        XDATA_REG(smbus_slave_cb_cfg_t, 0x963d)
+#define g_smbe_cb_cfg_9649        XDATA_REG(smbus_slave_cb_cfg_t, 0x9649)
+#define g_smba_rx_ptr_9673        XDATA_ARR(uint8_t, 0x9673)
+#define g_smbb_rx_ptr_9676        XDATA_ARR(uint8_t, 0x9676)
+#define g_smbe_rx_ptr_9679        XDATA_ARR(uint8_t, 0x9679)
+#define g_smba_tx_ptr_967c        XDATA_ARR(uint8_t, 0x967c)
+#define g_smbb_tx_ptr_967f        XDATA_ARR(uint8_t, 0x967f)
+#define g_smbe_tx_ptr_9682        XDATA_ARR(uint8_t, 0x9682)
+
+static void smbus_copy_ptr3(volatile __xdata uint8_t *dst, const volatile __xdata uint8_t *src)
+{
+    dst[0] = src[0];
+    dst[1] = src[1];
+    dst[2] = src[2];
+}
+
+/* Original: BANK2::926b (64 bytes) */
+void smba_slave_register_callbacks(const __xdata uint8_t *rx_buf_ptr)
+{
+    g_smba_rx_ptr_9673[0] = 0x01U; /* XDATA memspace tag */
+    g_smba_rx_ptr_9673[1] = (uint8_t)((uint16_t)rx_buf_ptr >> 8);
+    g_smba_rx_ptr_9673[2] = (uint8_t)((uint16_t)rx_buf_ptr & 0xffU);
+    smbus_copy_ptr3(g_smba_tx_ptr_967c, g_smba_cb_cfg_9631.tx_buf_ptr);
+    g_smba_stop_cb_wr = g_smba_cb_cfg_9631.cb_stop_wr;
+    g_smba_stop_cb_rd = g_smba_cb_cfg_9631.cb_stop_rd;
+    g_smba_err_cb     = g_smba_cb_cfg_9631.cb_err;
+}
+
+/* Original: BANK2::92ab (64 bytes) */
+void smbb_slave_register_callbacks(const __xdata uint8_t *rx_buf_ptr)
+{
+    g_smbb_rx_ptr_9676[0] = 0x01U;
+    g_smbb_rx_ptr_9676[1] = (uint8_t)((uint16_t)rx_buf_ptr >> 8);
+    g_smbb_rx_ptr_9676[2] = (uint8_t)((uint16_t)rx_buf_ptr & 0xffU);
+    smbus_copy_ptr3(g_smbb_tx_ptr_967f, g_smbb_cb_cfg_963d.tx_buf_ptr);
+    g_smbb_stop_cb_wr = g_smbb_cb_cfg_963d.cb_stop_wr;
+    g_smbb_stop_cb_rd = g_smbb_cb_cfg_963d.cb_stop_rd;
+    g_smbb_err_cb     = g_smbb_cb_cfg_963d.cb_err;
+}
+
+/* Original: BANK2::92eb (64 bytes) */
+void smbe_slave_register_callbacks(const __xdata uint8_t *rx_buf_ptr)
+{
+    g_smbe_rx_ptr_9679[0] = 0x01U;
+    g_smbe_rx_ptr_9679[1] = (uint8_t)((uint16_t)rx_buf_ptr >> 8);
+    g_smbe_rx_ptr_9679[2] = (uint8_t)((uint16_t)rx_buf_ptr & 0xffU);
+    smbus_copy_ptr3(g_smbe_tx_ptr_9682, g_smbe_cb_cfg_9649.tx_buf_ptr);
+    g_smbe_stop_cb_wr = g_smbe_cb_cfg_9649.cb_stop_wr;
+    g_smbe_stop_cb_rd = g_smbe_cb_cfg_9649.cb_stop_rd;
+    g_smbe_err_cb     = g_smbe_cb_cfg_9649.cb_err;
+}
+
 /* Original: BANK2::949a (157 bytes) */
 void ite_smba_slave_init(uint8_t is_match)
 {

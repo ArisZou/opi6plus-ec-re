@@ -238,6 +238,19 @@ void ite_wuc_enable_pin(uint8_t wuc_id, uint8_t edge_mode, uint8_t intc_en)
 }
 
 /* --------------------------------------------------------------------------
+ * ite_wuc_write_reg_and_ier
+ * Original: bank2:91a2 (21B)
+ * Writes `val` to a WUC descriptor register offset and writes `ier_mask` to
+ * the corresponding INTC IER register (WUC_DESC_BASE + wuc_id*18 + 13).
+ * -------------------------------------------------------------------------- */
+void ite_wuc_write_reg_and_ier(uint8_t wuc_id, uint8_t reg_off,
+                               uint8_t val, uint8_t ier_mask)
+{
+    *wuc_desc_ptr(wuc_id, reg_off) = val;
+    *wuc_desc_ptr(wuc_id, 13U) = ier_mask;
+}
+
+/* --------------------------------------------------------------------------
  * charger_post_step_a8e8
  * Original: bank0:a8e8 (12B)
  * Clears charger scratch bytes 0x8312..0x8314.

@@ -8,6 +8,7 @@
 // SMFI (Shared Memory Flash Interface, 0x1000)
 #define ITE_SMFI_FBCFG           EXTMEM_REG(0x1000)
 #define ITE_SMFI_FPCFG           EXTMEM_REG(0x1001)
+#define ITE_SMFI_1005            EXTMEM_REG(0x1005)
 #define ITE_SMFI_1020            EXTMEM_REG(0x1020)
 #define ITE_SMFI_1031            EXTMEM_REG(0x1031)
 #define ITE_SMFI_1032            EXTMEM_REG(0x1032)

@@ -1916,6 +1916,26 @@ void kbc_host_irq_poll(void)
     }
 }
 
+/* --------------------------------------------------------------------------
+ * kbs_set_typematic_rate
+ * Original: bank0:98de (76B)
+ * Decodes 16-bit typematic parameter into reload timers 0x0023 (rate, 5-bit
+ * LUT at CODE 0x344e) and 0x0024 (delay, 2-bit LUT at CODE 0x346e).
+ * -------------------------------------------------------------------------- */
+#define KBS_TYPEMATIC_RATE_LUT    CODE_ARR(uint8_t, 0x344e)
+#define KBS_TYPEMATIC_DELAY_LUT   CODE_ARR(uint8_t, 0x346e)
+#define IRAM_TYPEMATIC_LO         (*(__idata volatile uint8_t *)0x96)
+
+void kbs_set_typematic_rate(uint16_t raw_param)
+{
+    uint8_t lo = (uint8_t)(raw_param & 0xffU);
+
+    g_kbs_typematic_raw = raw_param;
+    IRAM_TYPEMATIC_LO = lo;
+    g_kbc_timer_reload_lo = KBS_TYPEMATIC_RATE_LUT[lo & 0x1fU];
+    g_kbc_timer_reload_hi = KBS_TYPEMATIC_DELAY_LUT[(raw_param >> 5) & 0x03U];
+}
+
 /*
  * Note on Keil runtime wrapper flagged (NOT dropped):
  *   - bank0:9e66 (14B, non-contiguous with 0x7333..0x7339): 1-byte generic-ptr

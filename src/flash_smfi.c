@@ -106,6 +106,21 @@ void smfi_tramp_read_jedec_id(void)
 }
 
 /* --------------------------------------------------------------------------
+ * smfi_tramp_rom_875f
+ * Original: bank0:88bc (38B)
+ * Dispatches ROM SPI handler 0x875f using `buf_addr`, `a_hi`, `a_mid`,
+ * and the latched low address byte at g_smfi_addr_lo_9129 (0x9129).
+ * -------------------------------------------------------------------------- */
+void smfi_tramp_rom_875f(uint16_t buf_addr, uint8_t a_hi, uint8_t a_mid)
+{
+    SMFI_TRAMP_BUF_PTR  = buf_addr;
+    SMFI_TRAMP_ADDR_HI  = a_hi;
+    SMFI_TRAMP_ADDR_MID = a_mid;
+    SMFI_TRAMP_ADDR_LO  = g_smfi_addr_lo_9129;
+    spi_rom_call_tramp(0x875fU);
+}
+
+/* --------------------------------------------------------------------------
  * smfi_tramp_prog_256
  * Original: bank0:88e2 (38B)
  * Programs 256 bytes from `buf_addr` via ROM handler 0x8781.
