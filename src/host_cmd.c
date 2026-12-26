@@ -83,7 +83,7 @@
 /* --- External subsystem declarations --- */
 extern void ec_log_printf(uint8_t enable, const char *fmt, ...);
 extern void delay_loops(uint16_t count);
-extern void os_set_fan_duty(uint32_t rpm, uint8_t fan_idx);
+extern void os_set_fan_duty(uint16_t target_rpm);
 extern void fan1_set_raw_dcr(uint8_t dcr);
 extern uint8_t fan1_get_raw_dcr(void);
 extern void OS_WGPIO(uint8_t pin_id, uint8_t value);
@@ -682,7 +682,7 @@ void os_host_cmd_handler(void)
     if ((g_pwr_irq_flags_a & 0x02U) != 0U) {
         uint32_t rpm = g_fan_target_rpm;
         g_pwr_irq_flags_a &= (uint8_t)~0x02U;
-        os_set_fan_duty(rpm, 0U);
+        os_set_fan_duty((uint16_t)rpm);
         g_log_arg_u32_a = rpm;
         g_log_arg_u32_b = rpm;
         ec_log_printf(1U, (const char *)FMT_OS_SET_RPM, rpm);

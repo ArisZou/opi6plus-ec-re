@@ -116,7 +116,7 @@
 #define FMT_CHG_MODE_AC_OUT       CODE_ARR(char, 0x5dfc)
 
 /* --- External declarations --- */
-extern void ec_log_printf(uint8_t level, const char __code *fmt, ...);
+extern void ec_log_printf(uint8_t enable, const char *fmt, ...);
 extern uint8_t i2c_master_cmd_xfer(uint8_t ch, uint8_t mode, uint8_t slave_addr);
 extern void acpi_int_event_set(uint32_t bit_mask);     /* bank0:e40a (host_cmd.c) */
 extern void OS_Shutdown(void);                         /* bank0:d42e (power.c) */

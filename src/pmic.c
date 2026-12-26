@@ -135,7 +135,7 @@
 #define FMT_CSU_PM_WR_REG         CODE_ARR(char, 0x5f2b)
 
 /* --- External declarations --- */
-extern void ec_log_printf(uint8_t level, const char __code *fmt, ...);
+extern void ec_log_printf(uint8_t enable, const char *fmt, ...);
 extern uint8_t i2c_master_cmd_xfer(uint8_t ch, uint8_t mode, uint8_t slave_addr);
 extern uint8_t ite_smbus_ext_xfer(uint8_t ch, uint8_t slave_addr);
 extern uint8_t ite_smbus_ext_helper(uint8_t ch);

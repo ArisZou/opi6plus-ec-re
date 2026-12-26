@@ -28,8 +28,8 @@
  *       bank1:809b (+ 84e4, 8572): GreenPAK / Renesas I2C slave probe
  *
  * Cross-file duplicates avoided (already defined elsewhere):
- *   - src/gpio.c: smbus_channel_reset (common:1d4e), smbus_quick_cmd (bank0:b018),
- *     smbus_poll_channel_advance (common:232c), smbus_irq_poll_channel (bank0:9fdf).
+ *   - src/gpio.c: smbus_channel_reset (common:1d4e), smbus_quick_cmd (common:232c),
+ *     smbus_poll_channel_advance (bank0:9fdf), smbus_irq_poll_channel (bank0:b018).
  *   - src/uart_log.c: smbus_write_chan_cmd_11 (bank2:86f4).
  *   - src/power.c: declares extern void charger_sc8886_init(void) (defined below).
  *   - src/gpio.c: declares extern i2c_master_cmd_xfer, i2c_master_write_read,
@@ -147,9 +147,9 @@ typedef void (*smbus_cb_fn_t)(void);
 typedef void (*smbus_pkt_cb_fn_t)(uint8_t status);
 
 /* --- External declarations (functions residing in other modules) --- */
-extern void ec_log_printf(uint8_t level, const char __code *fmt, ...);
+extern void ec_log_printf(uint8_t enable, const char *fmt, ...);
 extern void smbus_channel_reset(uint8_t ch);                  /* common:1d4e (in gpio.c) */
-extern void smbus_quick_cmd(uint8_t ch);                      /* bank0:b018 (in gpio.c) */
+extern void smbus_irq_poll_channel(uint8_t ch);             /* bank0:b018 (in gpio.c) */
 extern uint8_t smbus_write_chan_cmd_11(const uint8_t *chan);  /* bank2:86f4 (in uart_log.c) */
 extern void ec_cmd_dispatch_entry(uint8_t idx, uint8_t byte); /* bank0:e072 (in host_cmd.c) */
 extern uint8_t ec_cmd_read_resp_byte(uint8_t idx);            /* bank0:e186 */
@@ -274,7 +274,7 @@ uint8_t i2c_bus_wait_ready(uint8_t ch, uint8_t issue_quick_cmd)
         return 0U;
     }
     if (issue_quick_cmd == 1U) {
-        smbus_quick_cmd(ch);
+        smbus_irq_poll_channel(ch);
     }
 
     desc = &g_smbus_chan_reg_tbl[ch];

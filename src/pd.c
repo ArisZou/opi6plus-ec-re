@@ -159,7 +159,7 @@
 #define STR_PD_FW_UPD_TERMINATE   CODE_ARR(char, 0x560d)
 
 /* --- External declarations --- */
-extern void ec_log_printf(uint8_t level, const char __code *fmt, ...);
+extern void ec_log_printf(uint8_t enable, const char *fmt, ...);
 extern uint8_t i2c_master_write_read(uint8_t ch, uint8_t proto, uint8_t slave_addr);
 extern uint8_t i2c_master_block_xfer(uint8_t ch, uint8_t mode, uint8_t slave_addr);
 extern uint8_t i2c_master_read(uint8_t ch, uint8_t slave_addr, uint8_t *out_val);

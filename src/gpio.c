@@ -166,7 +166,7 @@ SBIT_AT(SBIT_ET1, 0xab); /* IE.3 */
 #define FMT_OS_WGPIO_PIN          CODE_ARR(char, 0x62c2)
 
 /* --- External subsystem declarations --- */
-extern void ec_log_printf(uint8_t level, const char __code *fmt, ...);
+extern void ec_log_printf(uint8_t enable, const char *fmt, ...);
 extern uint8_t i2c_master_cmd_xfer(uint8_t ch, uint8_t mode, uint8_t addr);
 extern uint8_t i2c_master_write_read(uint8_t ch, uint8_t addr_r, uint8_t addr_w);
 extern uint8_t i2c_bus_wait_ready(uint8_t ch, uint8_t timeout_mode);
@@ -179,7 +179,7 @@ extern uint8_t pd_get_port2_attached(void);
 extern void pd_parse_src_pdo(uint8_t reg_addr);
 extern void delay_ms_busy(uint16_t ms);
 extern void pwr_trigger_warm_reboot(uint8_t arg0, uint8_t arg1);
-extern void ec_backup_regs_sync(void);
+extern void ec_backup_regs_sync(uint32_t power_off_reason);
 extern void smfi_spi_bus_select_ext(void);
 extern void ext_flash_update_board_id(uint8_t cur_id, uint8_t flash_id, uint8_t method);
 extern void kbc_init_stage_a(void);
@@ -201,7 +201,7 @@ static uint16_t be_addr_u16(uint8_t hi, uint8_t lo)
     return (uint16_t)(((uint16_t)hi << 8) | lo);
 }
 
-static uint16_t swap_u16_bytes(uint16_t val)
+uint16_t swap_u16_bytes(uint16_t val)
 {
     return (uint16_t)(((val & 0x00ffU) << 8) | ((val >> 8) & 0x00ffU));
 }
@@ -631,7 +631,7 @@ void gpio_poll_port_d_prochot_rst(void)
         if ((ITE_GPIO_GPDRB & 0x20U) == 0U && (ITE_GPIO_GPDRH & 0x01U) == 0U &&
             (ITE_GPIO_GPDRD & 0x10U) != 0U) {
             acpi_int_event_set(0x10U);
-            ec_backup_regs_sync();
+            ec_backup_regs_sync(0x10UL);
         }
     }
 }
@@ -692,7 +692,7 @@ void gpio_poll_port_h_slp_pg(void)
         if ((ITE_GPIO_GPDRH & 0x04U) != 0U) {
             ec_log_printf(1U, FMT_THERMTRIP_SHUTDOWN);
             acpi_int_event_set(0x01U);
-            ec_backup_regs_sync();
+            ec_backup_regs_sync(0x01UL);
         }
         ec_log_printf(1U, FMT_THERMTRIP_INT, ITE_GPIO_GPDRH, STR_TRIGGER);
     }
@@ -704,7 +704,7 @@ void gpio_poll_port_h_slp_pg(void)
         if ((ITE_GPIO_GPDRB & 0x20U) == 0U && (ITE_GPIO_GPDRH & 0x01U) == 0U &&
             (ITE_GPIO_GPDRH & 0x10U) == 0U) {
             acpi_int_event_set(0x04U);
-            ec_backup_regs_sync();
+            ec_backup_regs_sync(0x04UL);
         }
     }
 
@@ -715,7 +715,7 @@ void gpio_poll_port_h_slp_pg(void)
         if ((ITE_GPIO_GPDRB & 0x20U) == 0U && (ITE_GPIO_GPDRH & 0x01U) == 0U &&
             (ITE_GPIO_GPDRH & 0x40U) == 0U) {
             acpi_int_event_set(0x08U);
-            ec_backup_regs_sync();
+            ec_backup_regs_sync(0x08UL);
         }
     }
 }

@@ -62,7 +62,7 @@ SBIT_AT(SBIT_ET1, 0xab); /* IE.3 */
 #define BOOT_ENTRY_ADDR           0x0200U
 
 /* --- External subsystem declarations --- */
-extern void ec_log_printf(uint8_t level, const char __code *fmt, ...);
+extern void ec_log_printf(uint8_t enable, const char *fmt, ...);
 extern void smfi_ram_exec_trampoline(uint16_t fn_addr);
 extern void smfi_tramp_write_status(uint8_t val);
 extern void smfi_tramp_read_jedec_id(void);

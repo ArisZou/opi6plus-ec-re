@@ -119,7 +119,7 @@
 #define STR_HOOK_FN_BREAK         CODE_ARR(char, 0x35e7)
 
 /* --- External declarations (functions residing in other modules) --- */
-extern void ec_log_printf(uint8_t enable, const char __code *fmt, ...);
+extern void ec_log_printf(uint8_t enable, const char *fmt, ...);
 extern void kbs_debounce_step(void);                 /* bank0:968a (in host_cmd.c) */
 extern uint8_t ps2_translate_scancode(uint8_t code); /* common:14cf (in fan_thermal.c) */
 extern void kbs_scan_prep_8ff3(void);                /* bank0:8ff3 (unclassified_bank0) */
