@@ -83,9 +83,7 @@ static const __code uint8_t g_ps2_ext_meta_tbl[136] = {
 #define PWM_CHAN_DESC_BASE         s_pwm_chan_desc_tbl
 #define PWM_GRP_DESC_BASE          s_pwm_grp_desc_tbl
 #define PWM_CLK_GATE_REG           XDATA_REG(uint8_t, 0x1823)
-#define PWM_FREQ_SCRATCH_ERR       XDATA_REG(uint32_t, 0x96a2)
-#define PWM_FREQ_SCRATCH_DIV       XDATA_REG(uint32_t, 0x96a6)
-#define PWM_FREQ_SCRATCH_CTR       XDATA_REG(uint32_t, 0x969e)
+
 
 static __xdata volatile uint8_t *pwm_desc_ptr(const __code uint8_t *base, uint8_t idx, uint8_t stride, uint8_t off)
 {
@@ -133,7 +131,7 @@ void pwm_set_duty_pct(uint8_t channel, uint8_t duty_pct) BANKED
 /* --------------------------------------------------------------------------
  * pwm_disable_channel
  * Original: bank2:89c8 (18B; absorbs LX51 helper bank2:8d20)
- * Clears DCR and CKS/output enable register for PWM channel 0..7.
+ * Clears DCR (0% duty) and GPCRAx (0x00 = IT5570E PWM alt-function output) for ch 0..7.
  * -------------------------------------------------------------------------- */
 void pwm_disable_channel(uint8_t channel)
 {
@@ -196,66 +194,94 @@ void pwm_set_cycle_time(uint8_t group, uint8_t ctr_value)
 }
 
 /* --------------------------------------------------------------------------
- * pwm_set_frequency
- * Original: bank2:8ab2 (415B)
- * Searches optimal prescaler/CTR pair for `freq_hz` (1..10000 Hz) and writes
- * the resulting divider and cycle time registers for the channel's group.
+ * pwm_solve_and_apply
+ * Shared IT5570E PWM frequency solver for 32.768 kHz (bank2:8ab2, base_clk
+ * 3,276,800 = 32.768 kHz * 100 in 0.01 Hz units) and 9.2 MHz (bank2:87e7,
+ * base_clk 9,200,000 in Hz). Sweeps CTR 255..120 for <=1% frequency error.
  * -------------------------------------------------------------------------- */
-void pwm_set_frequency(uint8_t channel, uint32_t freq_hz)
+static uint32_t pwm_solve_and_apply(uint8_t channel, uint8_t group,
+                                    uint32_t target_freq, uint32_t base_clk,
+                                    uint8_t use_ec_clk)
 {
-    uint32_t div_val;
-    uint32_t best_div = 0U;
-    uint32_t best_ctr = 0xffffffffUL;
-    uint32_t freq_p1;
-    volatile __xdata uint8_t *ctr_reg;
+    uint32_t max_err;
+    uint32_t ctr;
+    uint32_t cprs = 0UL;
+    uint32_t actual = 0x0000ffffUL;
     volatile __xdata uint8_t *pcfsr;
-    uint8_t group;
+    volatile __xdata uint8_t *pcssg;
+    uint8_t field_mask;
     uint8_t shift;
     uint8_t mask;
-    uint8_t field_mask;
 
-    if (channel >= 8U || freq_hz == 0U || freq_hz > 10000UL) {
-        return;
+    if (channel >= 8U || target_freq == 0UL) {
+        return 0x0000ffffUL;
     }
 
-    freq_p1 = freq_hz + 1UL;
-    PWM_FREQ_SCRATCH_ERR = 0x0000ffffUL;
-    for (div_val = 0xffU; div_val != 0U; div_val--) {
-        uint32_t q = (div_val * freq_p1) / 50UL;
-        if (q != 0U && q <= 120UL) {
-            uint32_t rem = (freq_p1 * div_val) - (q * 50UL);
-            if (rem < PWM_FREQ_SCRATCH_ERR) {
-                PWM_FREQ_SCRATCH_ERR = rem;
-                best_div = q - 1UL;
-                best_ctr = div_val;
-            }
+    max_err = (target_freq / 100UL) + 1UL;
+    for (ctr = 255UL; ctr >= 120UL; ctr--) {
+        uint32_t q;
+        uint32_t rem;
+
+        cprs = base_clk / ((ctr + 1UL) * target_freq);
+        if (cprs != 0UL) {
+            cprs--;
+        }
+        actual = base_clk / ((cprs + 1UL) * (ctr + 1UL));
+        if (actual > target_freq) {
+            q = actual / target_freq;
+            rem = actual - (q * target_freq);
+        } else {
+            q = target_freq / actual;
+            rem = target_freq - (q * actual);
+        }
+        if (rem < max_err) {
+            break;
+        }
+        if (ctr == 120UL) {
+            actual = 0x0000ffffUL;
+            break;
         }
     }
 
-    PWM_FREQ_SCRATCH_DIV = best_div;
-    PWM_FREQ_SCRATCH_CTR = best_ctr;
-
-    if (best_ctr == 0xffffffffUL) {
-        return;
-    }
-
-    group = (uint8_t)((*pwm_desc_ptr(PWM_CHAN_DESC_BASE, channel, 9U, 3U) >>
-                       ((channel & 0x03U) << 1)) & 0x03U);
-    if (group >= 3U) {
-        return;
+    if (actual == 0x0000ffffUL || group >= 3U) {
+        return 0x0000ffffUL;
     }
 
     PWM_CLK_GATE_REG &= (uint8_t)~0x02U;
-    ctr_reg = pwm_desc_ptr(PWM_GRP_DESC_BASE, group, 13U, 0U);
-    field_mask = s_pwm_grp_desc_tbl[(uint16_t)group * 13U + 12U];
-    *ctr_reg = (uint8_t)best_ctr;
-    shift = (uint8_t)((channel & 0x03U) << 1);
-    mask = (uint8_t)(field_mask << shift);
+    *pwm_desc_ptr(PWM_GRP_DESC_BASE, group, 13U, 0U) = (uint8_t)ctr;
+
     pcfsr = pwm_desc_ptr(PWM_GRP_DESC_BASE, group, 13U, 9U);
-    *pcfsr = (uint8_t)((*pcfsr & (uint8_t)~mask) | ((uint8_t)(channel << shift) & mask));
-    *pwm_desc_ptr(PWM_GRP_DESC_BASE, group, 13U, 3U) = (uint8_t)(best_div & 0xffU);
-    *pwm_desc_ptr(PWM_GRP_DESC_BASE, group, 13U, 6U) = (uint8_t)((best_div >> 8) & 0xffU);
+    field_mask = s_pwm_grp_desc_tbl[(uint16_t)group * 13U + 12U];
+    if (use_ec_clk != 0U) {
+        *pcfsr |= field_mask;
+    } else {
+        *pcfsr &= (uint8_t)~field_mask;
+    }
+
+    shift = (uint8_t)((channel & 0x03U) << 1);
+    mask = (uint8_t)(0x03U << shift);
+    pcssg = pwm_desc_ptr(PWM_CHAN_DESC_BASE, channel, 9U, 3U);
+    *pcssg = (uint8_t)((*pcssg & (uint8_t)~mask) | (((uint8_t)(group + 1U) << shift) & mask));
+
+    *pwm_desc_ptr(PWM_GRP_DESC_BASE, group, 13U, 6U) = (uint8_t)((cprs >> 8) & 0xffU);
+    *pwm_desc_ptr(PWM_GRP_DESC_BASE, group, 13U, 3U) = (uint8_t)(cprs & 0xffU);
     PWM_CLK_GATE_REG |= 0x02U;
+
+    return actual;
+}
+
+/* --------------------------------------------------------------------------
+ * pwm_set_frequency
+ * Original: bank2:8ab2 (415B)
+ * Programs 32.768 kHz-clocked PWM frequency (1..10000 in 0.01 Hz units, e.g.
+ * 10000 = 100.00 Hz) for `channel` (0..7) on prescaler `group` (0..2).
+ * -------------------------------------------------------------------------- */
+uint32_t pwm_set_frequency(uint8_t channel, uint8_t group, uint32_t freq_centihz)
+{
+    if (freq_centihz > 10000UL) {
+        return 0x0000ffffUL;
+    }
+    return pwm_solve_and_apply(channel, group, freq_centihz, 3276800UL, 0U);
 }
 
 /* --------------------------------------------------------------------------
@@ -280,72 +306,12 @@ uint8_t pwm_get_clock_sel(uint8_t channel)
 /* --------------------------------------------------------------------------
  * pwm_set_frequency_div100
  * Original: bank2:87e7 (372B)
- * Alternate PWM frequency/prescaler solver using divisor 100 (sibling of
- * pwm_set_frequency at bank2:8ab2 which uses divisor 50).
+ * Programs 9.2 MHz EC-clocked PWM frequency (in Hz) for `channel` (0..7)
+ * on prescaler `group` (0..2).
  * -------------------------------------------------------------------------- */
-#define PWM_FREQ_ALT_SCRATCH_ERR   XDATA_REG(uint32_t, 0x9617)
-#define PWM_FREQ_ALT_SCRATCH_DIV   XDATA_REG(uint32_t, 0x9613)
-#define PWM_FREQ_ALT_SCRATCH_CTR   XDATA_REG(uint32_t, 0x961b)
-#define PWM_FREQ_ALT_SCRATCH_Q     XDATA_REG(uint32_t, 0x961f)
-
-uint32_t pwm_set_frequency_div100(uint8_t channel, uint8_t freq_hz)
+uint32_t pwm_set_frequency_div100(uint8_t channel, uint8_t group, uint32_t freq_hz)
 {
-    uint32_t div_val;
-    uint32_t best_div = 0U;
-    uint32_t best_ctr = 0xffffffffUL;
-    uint32_t freq_p1;
-    volatile __xdata uint8_t *ctr_reg;
-    volatile __xdata uint8_t *pcfsr;
-    uint8_t group;
-    uint8_t shift;
-    uint8_t mask;
-    uint8_t field_mask;
-
-    PWM_FREQ_ALT_SCRATCH_ERR = 0x0000ffffUL;
-    if (channel >= 8U || freq_hz == 0U) {
-        return PWM_FREQ_ALT_SCRATCH_ERR;
-    }
-
-    freq_p1 = (uint32_t)freq_hz + 1UL;
-    PWM_FREQ_ALT_SCRATCH_Q = freq_p1 / 100UL;
-    for (div_val = 0xffU; div_val != 0U; div_val--) {
-        uint32_t q = (div_val * freq_p1) / 100UL;
-        if (q != 0U && q <= 120UL) {
-            uint32_t rem = (freq_p1 * div_val) - (q * 100UL);
-            if (rem < PWM_FREQ_ALT_SCRATCH_ERR) {
-                PWM_FREQ_ALT_SCRATCH_ERR = rem;
-                best_div = q - 1UL;
-                best_ctr = div_val;
-            }
-        }
-    }
-
-    PWM_FREQ_ALT_SCRATCH_DIV = best_div;
-    PWM_FREQ_ALT_SCRATCH_CTR = best_ctr;
-
-    if (best_ctr == 0xffffffffUL) {
-        return PWM_FREQ_ALT_SCRATCH_ERR;
-    }
-
-    group = (uint8_t)((*pwm_desc_ptr(PWM_CHAN_DESC_BASE, channel, 9U, 3U) >>
-                       ((channel & 0x03U) << 1)) & 0x03U);
-    if (group >= 3U) {
-        return PWM_FREQ_ALT_SCRATCH_ERR;
-    }
-
-    PWM_CLK_GATE_REG &= (uint8_t)~0x02U;
-    ctr_reg = pwm_desc_ptr(PWM_GRP_DESC_BASE, group, 13U, 0U);
-    field_mask = s_pwm_grp_desc_tbl[(uint16_t)group * 13U + 12U];
-    *ctr_reg = (uint8_t)best_ctr;
-    shift = (uint8_t)((channel & 0x03U) << 1);
-    mask = (uint8_t)(field_mask << shift);
-    pcfsr = pwm_desc_ptr(PWM_GRP_DESC_BASE, group, 13U, 9U);
-    *pcfsr = (uint8_t)((*pcfsr & (uint8_t)~mask) | ((uint8_t)(channel << shift) & mask));
-    *pwm_desc_ptr(PWM_GRP_DESC_BASE, group, 13U, 3U) = (uint8_t)(best_div & 0xffU);
-    *pwm_desc_ptr(PWM_GRP_DESC_BASE, group, 13U, 6U) = (uint8_t)((best_div >> 8) & 0xffU);
-    PWM_CLK_GATE_REG |= 0x02U;
-
-    return PWM_FREQ_ALT_SCRATCH_ERR;
+    return pwm_solve_and_apply(channel, group, freq_hz, 9200000UL, 1U);
 }
 
 /* --- Subsystem constants --- */
@@ -372,7 +338,7 @@ void fan0_pwm_init(void) BANKED
     pwm_set_clock_sel(FAN_PWM_CH0, 0U);
     pwm_set_prescaler(FAN_PWM_CH0, 1U);
     pwm_set_cycle_time(FAN_PWM_CH0, 0xffU);
-    pwm_set_frequency(FAN_PWM_CH0, 10000UL);
+    pwm_set_frequency(FAN_PWM_CH0, 0U, 10000UL);
     pwm_disable_channel(FAN_PWM_CH0);
     ITE_PWM_DCR0 = 0U;
     ITE_GPIO_GPDRA &= (uint8_t)~0x02U;
@@ -635,7 +601,7 @@ void fan_control_update(void) BANKED
 
     for (ch = 0U; ch < FAN_TEMP_CHANNEL_COUNT; ch++) {
         g_temp_sensor_filtered[ch] = adc_read_temp_channel(ch);
-        ch_temp = (int16_t)g_temp_sensor_filtered[ch];
+        ch_temp = (g_temp_sensor_filtered[ch] == g_temp_sensor_filtered[ch]) ? (int16_t)g_temp_sensor_filtered[ch] : 0;
         g_temp_channel_c[ch] = (uint8_t)ch_temp;
         if (ch_temp > max_temp) {
             max_temp = ch_temp;
