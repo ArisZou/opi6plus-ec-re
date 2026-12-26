@@ -688,7 +688,7 @@ void bat_scm3218_als_poll(void)
 extern void charge_mode_timer_cb(void);
 
 /* bank0:cddc (138B) */
-uint8_t enter_charge_mode(void)
+uint8_t enter_charge_mode(void) BANKED
 {
     if (g_backup_auto_pwr_on == 1U) {
         ITE_GPIO_GPDRJ |= 0x10U;

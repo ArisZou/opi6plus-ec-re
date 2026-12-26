@@ -1117,6 +1117,28 @@ void smbus_async_write_block(uint8_t ch, uint8_t addr, uint8_t cmd)
 }
 
 /*
+ * smbus_poll_dispatch_cb
+ * Dispatches SMBus periodic poll completion callbacks decoded from 0x3082/0x3088:
+ *   - SMBUS_POLL_CB_OK  (bank0:a937 -> c1c0(0x33)): g_boot_zero_block_c[0]=0x33, g_boot_zero_block_a=0
+ *   - SMBUS_POLL_CB_ERR (bank0:a93d -> c1c0(0x44)): g_boot_zero_block_c[0]=0x44, g_boot_zero_block_a=0
+ */
+static void smbus_poll_dispatch_cb(uint8_t cb_id)
+{
+    switch ((smbus_poll_cb_id_t)cb_id) {
+    case SMBUS_POLL_CB_OK:
+        g_boot_zero_block_c[0] = 0x33U;
+        g_boot_zero_block_a = 0U;
+        break;
+    case SMBUS_POLL_CB_ERR:
+        g_boot_zero_block_c[0] = 0x44U;
+        g_boot_zero_block_a = 0U;
+        break;
+    default:
+        break;
+    }
+}
+
+/*
  * smbus_ch_slave_irq_common
  * Implements the shared per-channel state machine for bank0:b50c..be38
  * (smba..smbf_slave_irq_handler).
@@ -1205,37 +1227,34 @@ static void smbus_ch_slave_irq_common(uint8_t ch, uint8_t *blk_buf)
 
     if ((*irq_state & (ok_bit | err_bit)) != 0U) {
         __xdata uint8_t *st_dst = (__xdata uint8_t *)read_u16_be(pdesc->target_hi, pdesc->target_lo);
-        uint16_t cb_addr;
+        uint8_t cb_id;
 
         *hosta = SMBUS_HOSTA_CLR_ALL;
         g_smb_ch_active[ch] = 0U;
         *st_dst = pdesc->status_bit;
 
         if ((*irq_state & ok_bit) != 0U) {
-            cb_addr = read_u16_be(pdesc->ok_fn_hi, pdesc->ok_fn_lo);
+            cb_id = pdesc->ok_cb_id;
         } else {
-            cb_addr = read_u16_be(pdesc->err_fn_hi, pdesc->err_fn_lo);
+            cb_id = pdesc->err_cb_id;
         }
-        if (cb_addr != 0U) {
-            smbus_cb_fn_t cb = (smbus_cb_fn_t)cb_addr;
-            cb();
-        }
+        smbus_poll_dispatch_cb(cb_id);
         *irq_state &= clear_mask;
     }
 }
 
 /* Original: BANK0::b50c (348 bytes) */
-void smba_slave_irq_handler(void) { smbus_ch_slave_irq_common(0U, g_smb_rx_word_a); }
+void smba_slave_irq_handler(void) BANKED { smbus_ch_slave_irq_common(0U, g_smb_rx_word_a); }
 /* Original: BANK0::b668 (400 bytes) */
-void smbb_slave_irq_handler(void) { smbus_ch_slave_irq_common(1U, g_smb_rx_word_b); }
+void smbb_slave_irq_handler(void) BANKED { smbus_ch_slave_irq_common(1U, g_smb_rx_word_b); }
 /* Original: BANK0::b7f8 (400 bytes) */
-void smbc_slave_irq_handler(void) { smbus_ch_slave_irq_common(2U, g_smb_rx_word_c); }
+void smbc_slave_irq_handler(void) BANKED { smbus_ch_slave_irq_common(2U, g_smb_rx_word_c); }
 /* Original: BANK0::b988 (403 bytes) */
-void smbd_slave_irq_handler(void) { smbus_ch_slave_irq_common(3U, g_smb_rx_word_d); }
+void smbd_slave_irq_handler(void) BANKED { smbus_ch_slave_irq_common(3U, g_smb_rx_word_d); }
 /* Original: BANK0::bb1b (401 bytes) */
-void smbe_slave_irq_handler(void) { smbus_ch_slave_irq_common(4U, g_smb_rx_word_e); }
+void smbe_slave_irq_handler(void) BANKED { smbus_ch_slave_irq_common(4U, g_smb_rx_word_e); }
 /* Original: BANK0::bcac (397 bytes) */
-void smbf_slave_irq_handler(void) { smbus_ch_slave_irq_common(5U, g_smb_rx_word_f); }
+void smbf_slave_irq_handler(void) BANKED { smbus_ch_slave_irq_common(5U, g_smb_rx_word_f); }
 
 /*
  * smbus_poll_pending_irqs
@@ -1729,7 +1748,7 @@ void smba_slave_tx_fallback(void)
  * smba_slave_hw_isr
  * Original: BANK0::e1bd (75 bytes)
  */
-void smba_slave_hw_isr(void)
+void smba_slave_hw_isr(void) BANKED
 {
     uint8_t sts;
 
@@ -1782,7 +1801,7 @@ void host_cmd_clear_buffers(void)
  * smbb_slave_hw_isr
  * Original: BANK0::e208 (107 bytes)
  */
-void smbb_slave_hw_isr(void)
+void smbb_slave_hw_isr(void) BANKED
 {
     uint8_t sts;
 

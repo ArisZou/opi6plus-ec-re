@@ -166,15 +166,20 @@ void ite_adc_init(void) BANKED
     ITE_ADC_CH_ENABLE |= 0x3fU;
 }
 
+/* Live XDATA per-channel ADC sample cache (replaces vendor 0xff6357..0xff6365 dummy CODE ptrs) */
+static __xdata uint16_t s_adc_chan_val[8];
+
 /* --------------------------------------------------------------------------
  * adc_table_read_word
  * Original: bank2:81e6 (26B; absorbs bank2:8225)
- * Reads the 16-bit target pointer stored in ADC config table entry `idx`.
+ * Reads the cached 16-bit ADC channel sample for channel `idx`.
  * -------------------------------------------------------------------------- */
 uint16_t adc_table_read_word(uint8_t idx)
 {
-    const __code uint8_t *entry = g_adc_cfg_table + (uint16_t)idx * 15U + 9U;
-    return (uint16_t)(((uint16_t)entry[0] << 8) | entry[1]);
+    if (idx >= 8U) {
+        return 0U;
+    }
+    return s_adc_chan_val[idx];
 }
 
 /* --------------------------------------------------------------------------
@@ -195,9 +200,11 @@ void adc_post_enable_init(uint8_t arg) BANKED
             if ((ITE_ADC_SCAN_MASK & bit) != 0U) {
                 const __code uint8_t *entry = g_adc_cfg_table +
                                               (uint16_t)g_adc_init_idx * 15U;
-                uint16_t sample = (uint16_t)(((uint16_t)entry[0] << 8) | entry[3]);
-                __xdata uint16_t *dst = (__xdata uint16_t *)adc_table_read_word(g_adc_init_idx);
-                *dst = sample;
+                uint16_t datl_addr = (uint16_t)(((uint16_t)entry[1] << 8) | entry[2]);
+                uint16_t datm_addr = (uint16_t)(((uint16_t)entry[4] << 8) | entry[5]);
+                uint16_t sample = (uint16_t)(((uint16_t)XDATA_REG(uint8_t, datm_addr) << 8) |
+                                             XDATA_REG(uint8_t, datl_addr));
+                s_adc_chan_val[g_adc_init_idx] = sample;
                 ITE_ADC_SCAN_MASK |= bit;
             }
             g_adc_init_idx++;

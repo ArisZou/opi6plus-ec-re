@@ -41,16 +41,51 @@ SBIT_AT(SBIT_EA,  0xaf); /* IE.7 */
 
 /* --- External subsystem declarations --- */
 extern void busy_wait_nop_loops(uint16_t loops);
-extern void ps2_ch1_irq_handler(void);
-extern void ps2_ch2_irq_handler(void);
-extern void ps2_ch3_irq_handler(void);
 extern void intc_pre_dispatch_hook(void);
 extern void intc_post_dispatch_hook(void);
 extern void intc_isr3_bit0_hook(void);
 extern void intc_isr3_bit3_hook(void);
+extern void uart2_rx_cmd_parser(void);
+extern void smba_slave_hw_isr(void) BANKED;
+extern void smbb_slave_hw_isr(void) BANKED;
+extern void ps2_ch1_isr_body(void) BANKED;
+extern void ps2_ch2_isr_body(void) BANKED;
+extern void ps2_ch3_isr_body(void) BANKED;
+extern void pmc2_intc_isr3_bit1_handler(void) BANKED;
 extern void adc_post_enable_init(uint8_t arg) BANKED;
 
-typedef void (*intc_ivect_fn_t)(void);
+/* --- Forward declarations for local INTC/WUC handlers dispatched by isr_ext1_intc --- */
+void intc_isr0_bit4_handler(void);
+void intc_isr1_bit3_handler(void);
+void intc_isr1_bit7_handler(void);
+void intc_isr2_bit0_handler(void);
+void intc_isr8_bit3_handler(void);
+void intc_isr19_bit7_handler(void);
+void intc_isr20_bit0_handler(void);
+void intc_isr20_bit1_handler(void);
+void intc_uart2_rx_handler(void);
+void intc_ivect_37_handler(void);
+void wuc2_bit3_handler(void);
+void wuc2_bit2_handler(void);
+void wuc2_bit1_handler(void);
+void wuc5_bit0_handler(void);
+void wuc5_bit2_handler(void);
+void wuc5_bit5_handler(void);
+void wuc6_bit6_handler(void);
+void wuc8_bit0_handler(void);
+void wuc8_bit2_handler(void);
+void wuc7_bit3_handler(void);
+void wuc7_bit4_handler(void);
+void wuc7_bit5_handler(void);
+void wuc9_bit4_handler(void);
+void wuc9_bit5_handler(void);
+void wuc9_bit7_pwr_btn_handler(void);
+void wuc10_bit0_lid_handler(void);
+void wuc10_bit5_handler(void);
+void wuc10_bit7_handler(void);
+void wuc11_bit0_handler(void);
+void wuc13_bit3_handler(void);
+void wuc13_bit6_handler(void);
 
 /* --------------------------------------------------------------------------
  * iram_b0_set_bit7
@@ -89,8 +124,9 @@ void intc_isr3_bit3_handler(void)
 /* --------------------------------------------------------------------------
  * isr_ext1_intc
  * Original: COMMON::05f6 (105 bytes)
- * IT5570E INT1 vector handler: dispatches PS/2 channels 0x22..0x24 directly,
- * or jumps through the 2-byte CODE pointer table at g_intc_ivect_tbl (0x09c1).
+ * IT5570E INT1 vector handler: switch-dispatches all 39 active non-RET IVECT
+ * slots decoded from ec_fw.bin (0x09c1 / 0x09e1..0x0b40) directly to live C
+ * handlers (SDCC emits __sdcc_banked_call automatically for banked targets).
  * -------------------------------------------------------------------------- */
 void isr_ext1_intc(void) INTERRUPT(2) USING_BANK(2)
 {
@@ -99,20 +135,47 @@ void isr_ext1_intc(void) INTERRUPT(2) USING_BANK(2)
     } else {
         uint8_t ivect = ITE_INTC_IVECT;
 
-        if (ivect == 0x22U) {
-            ps2_ch1_irq_handler();
-        } else if (ivect == 0x23U) {
-            ps2_ch2_irq_handler();
-        } else if (ivect == 0x24U) {
-            ps2_ch3_irq_handler();
-        } else {
-            uint16_t off = (uint16_t)((uint16_t)ivect * 2U);
-            uint16_t fn_addr = (uint16_t)(((uint16_t)g_intc_ivect_tbl[off] << 8) |
-                                          g_intc_ivect_tbl[off + 1U]);
-            intc_ivect_fn_t handler = (intc_ivect_fn_t)fn_addr;
-            if (fn_addr != 0U) {
-                handler();
-            }
+        switch (ivect) {
+        case 0x14U: intc_isr0_bit4_handler();       break; /* bank0:ea97 */
+        case 0x16U: wuc2_bit3_handler();            break; /* bank0:eaac */
+        case 0x19U: smba_slave_hw_isr();            break; /* bank0:e1bd (BANK0) */
+        case 0x1aU: smbb_slave_hw_isr();            break; /* bank0:e208 (BANK0) */
+        case 0x1bU: intc_isr1_bit3_handler();       break; /* common:0138 */
+        case 0x1fU: intc_isr1_bit7_handler();       break; /* bank0:eaf1 */
+        case 0x20U: intc_isr2_bit0_handler();       break; /* bank0:eb01 */
+        case 0x22U: ps2_ch3_isr_body();             break; /* common:015c (BANK1) */
+        case 0x23U: ps2_ch2_isr_body();             break; /* common:01ab (BANK1) */
+        case 0x24U: ps2_ch1_isr_body();             break; /* common:0371 (BANK1) */
+        case 0x25U: wuc2_bit2_handler();            break; /* bank0:eb17 */
+        case 0x28U: intc_isr3_bit0_handler();       break; /* common:03c3 */
+        case 0x29U: pmc2_intc_isr3_bit1_handler();  break; /* common:03d8 (BANK1) */
+        case 0x2bU: intc_isr3_bit3_handler();       break; /* common:03f8 */
+        case 0x2fU: wuc2_bit1_handler();            break; /* bank0:eb3f */
+        case 0x36U: intc_uart2_rx_handler();        break; /* common:0426 -> bank0:eb64 */
+        case 0x37U: intc_ivect_37_handler();        break; /* bank0:ebbe */
+        case 0x40U: wuc5_bit0_handler();            break; /* bank0:ebca */
+        case 0x42U: wuc5_bit2_handler();            break; /* bank0:ebff */
+        case 0x45U: wuc5_bit5_handler();            break; /* bank0:ec20 */
+        case 0x53U: intc_isr8_bit3_handler();       break; /* bank0:ec38 */
+        case 0x5eU: wuc6_bit6_handler();            break; /* bank0:ec50 */
+        case 0x65U: wuc8_bit0_handler();            break; /* bank0:ec7f */
+        case 0x67U: wuc8_bit2_handler();            break; /* bank0:ec9f */
+        case 0x6bU: wuc7_bit3_handler();            break; /* bank0:ecc1 */
+        case 0x6cU: wuc7_bit4_handler();            break; /* bank0:ece0 */
+        case 0x6dU: wuc7_bit5_handler();            break; /* bank0:ecff */
+        case 0x79U: wuc9_bit4_handler();            break; /* bank0:ed29 */
+        case 0x7aU: wuc9_bit5_handler();            break; /* bank0:ed37 */
+        case 0x7cU: wuc9_bit7_pwr_btn_handler();    break; /* bank0:ed43 */
+        case 0x7dU: wuc10_bit0_lid_handler();       break; /* bank0:edbc */
+        case 0x82U: wuc10_bit5_handler();           break; /* bank0:edf4 */
+        case 0x84U: wuc10_bit7_handler();           break; /* bank0:ee14 */
+        case 0x85U: wuc11_bit0_handler();           break; /* bank0:ee33 */
+        case 0x93U: wuc13_bit3_handler();           break; /* bank0:ee4b */
+        case 0x96U: wuc13_bit6_handler();           break; /* bank0:ee6c */
+        case 0xafU: intc_isr19_bit7_handler();      break; /* bank0:ee9c */
+        case 0xb0U: intc_isr20_bit0_handler();      break; /* bank0:eea3 */
+        case 0xb1U: intc_isr20_bit1_handler();      break; /* bank0:eeb5 */
+        default:                                    break;
         }
     }
 
@@ -304,6 +367,41 @@ void intc_isr2_bit0_handler(void)
     g_intc_isr2_bit0_flag = 1U;
 }
 
+/* Original: COMMON::0138 (18 bytes; tail-calls 1B RET at bank0:eaed) */
+void intc_isr1_bit3_handler(void)
+{
+    ITE_INTC_IER1 = (uint8_t)(ITE_INTC_IER1 & 0xf7U);
+    ITE_INTC_ISR1 = 0x08U;
+    g_tmr_shared_bits |= 0x80U; /* bit 0x37 */
+}
+
+/* Original: COMMON::0426 (13 bytes; clears ISR4.6 via bank2:9076(0x26), reads UART2 IIR, calls eb64) */
+void intc_uart2_rx_handler(void)
+{
+    ITE_INTC_ISR4 = 0x40U;
+    (void)ITE_UART2_2702;
+    uart2_rx_cmd_parser();
+}
+
+/* Original: BANK0::ebbe (4 bytes) */
+void intc_ivect_37_handler(void)
+{
+    g_pwr_init_mask_19 |= 0x04U;
+}
+
+/* Original: BANK0::ec38 (14 bytes) */
+void intc_isr8_bit3_handler(void)
+{
+    ITE_INTC_IER8 = (uint8_t)(ITE_INTC_IER8 & 0xf7U);
+    ITE_INTC_ISR8 = 0x08U;
+}
+
+/* Original: BANK0::ee9c (7 bytes) */
+void intc_isr19_bit7_handler(void)
+{
+    ITE_INTC_ISR19 = 0x80U;
+}
+
 /* Original: BANK0::eea3 (18 bytes) */
 void intc_isr20_bit0_handler(void)
 {
@@ -371,6 +469,13 @@ void wuc5_bit2_handler(void)
     g_btn_event_flags |= 0x04U;
 }
 
+/* Original: BANK0::ec20 (11 bytes) */
+void wuc5_bit5_handler(void)
+{
+    ITE_WUC_WUESR5 = (uint8_t)(ITE_WUC_WUESR5 | 0x20U);
+    g_pwr_init_mask_19 |= 0x08U;
+}
+
 /* Original: BANK0::ec50 (31 bytes) */
 void wuc6_bit6_handler(void)
 {
@@ -411,6 +516,21 @@ void wuc7_bit5_handler(void)
 {
     wuc_clear_and_toggle_edge(&ITE_WUC_WUESR7, &ITE_WUC_WUEMR7, 0x20U);
     g_pwr_init_mask_1d |= 0x01U;
+}
+
+/* Original: BANK0::ed29 (14 bytes) */
+void wuc9_bit4_handler(void)
+{
+    ITE_WUC_WUESR9 = (uint8_t)(ITE_WUC_WUESR9 | 0x10U);
+    g_pwr_init_mask_1a |= 0x02U;
+    g_pwr_init_mask_1a &= (uint8_t)~0x02U;
+}
+
+/* Original: BANK0::ed37 (11 bytes) */
+void wuc9_bit5_handler(void)
+{
+    ITE_WUC_WUESR9 = (uint8_t)(ITE_WUC_WUESR9 | 0x20U);
+    g_sys_event_flags |= 0x01U;
 }
 
 /* --------------------------------------------------------------------------
@@ -482,6 +602,13 @@ void wuc10_bit7_handler(void)
 {
     wuc_clear_and_toggle_edge(&ITE_WUC_WUESR10, &ITE_WUC_WUEMR10, 0x80U);
     g_pwr_init_mask_1e |= 0x10U;
+}
+
+/* Original: BANK0::ee33 (11 bytes) */
+void wuc11_bit0_handler(void)
+{
+    ITE_WUC_WUESR11 = (uint8_t)(ITE_WUC_WUESR11 | 0x01U);
+    g_pwr_init_mask_1e |= 0x20U;
 }
 
 /* Original: BANK0::ee4b (31 bytes) */

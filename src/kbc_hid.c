@@ -138,7 +138,7 @@ extern void ps2_ch1_irq_handler(void);               /* bank0:eb16 (in ec_stubs.
 extern void ps2_ch2_irq_handler(void);               /* bank0:eb15 (in ec_stubs.c) */
 extern void ps2_ch3_irq_handler(void);               /* bank0:eb14 (in ec_stubs.c) */
 extern void pwm_set_duty_pct(uint8_t channel, uint8_t duty_pct) BANKED; /* bank2:895b */
-extern void flash_boot_jump_entry(void);             /* target 0x0200 */
+extern void flash_boot_jump_entry(void);             /* warm-boot entry in ec_main.c */
 
 void kbs_select_ext_row(uint8_t row);
 static void kbs_commit_ext_key_event(void);
@@ -1709,7 +1709,7 @@ void hid_log_packet(void) BANKED
  * ps2_ch3_isr_body
  * Original: COMMON::015c (79 bytes)
  */
-void ps2_ch3_isr_body(void)
+void ps2_ch3_isr_body(void) BANKED
 {
     ITE_INTC_IER2 &= (uint8_t)~0x04U;
     ITE_INTC_ISR2 = 0x04U;
@@ -1736,7 +1736,7 @@ void ps2_ch3_isr_body(void)
  * ps2_ch2_isr_body
  * Original: COMMON::01ab (79 bytes)
  */
-void ps2_ch2_isr_body(void)
+void ps2_ch2_isr_body(void) BANKED
 {
     ITE_INTC_IER2 &= (uint8_t)~0x08U;
     ITE_INTC_ISR2 = 0x08U;
@@ -1763,7 +1763,7 @@ void ps2_ch2_isr_body(void)
  * ps2_ch1_isr_body
  * Original: COMMON::0371 (79 bytes)
  */
-void ps2_ch1_isr_body(void)
+void ps2_ch1_isr_body(void) BANKED
 {
     ITE_INTC_IER2 &= (uint8_t)~0x10U;
     ITE_INTC_ISR2 = 0x10U;

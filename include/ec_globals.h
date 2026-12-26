@@ -84,7 +84,14 @@ typedef struct {
     uint8_t chan_id;
 } smbus_chan_reg_desc_t;
 
-// SMBus periodic poll descriptor (0x3afa, stride 13, explicit byte fields)
+// SMBus periodic poll completion callback IDs (was 0x3082/0x3088 -> bank0:a937/a93d)
+typedef enum {
+    SMBUS_POLL_CB_NONE = 0,
+    SMBUS_POLL_CB_OK   = 1,
+    SMBUS_POLL_CB_ERR  = 2
+} smbus_poll_cb_id_t;
+
+// SMBus periodic poll descriptor (was ROM 0x3afa)
 typedef struct {
     uint8_t flags;
     uint8_t mask;
@@ -94,14 +101,23 @@ typedef struct {
     uint8_t len;
     uint8_t buf_hi;
     uint8_t buf_lo;
-    uint8_t ok_fn_hi;
-    uint8_t ok_fn_lo;
-    uint8_t err_fn_hi;
-    uint8_t err_fn_lo;
+    uint8_t ok_cb_id;   // smbus_poll_cb_id_t
+    uint8_t err_cb_id;  // smbus_poll_cb_id_t
     uint8_t status_bit;
 } smbus_poll_desc_t;
 
-// SMBus per-channel state pointers & callback (0x3b48, stride 14, explicit byte fields)
+// SMBus per-channel completion callback IDs (was 0x308e..0x30ac -> smba..smbf_slave_irq_handler)
+typedef enum {
+    SMBUS_CH_CB_NONE = 0,
+    SMBUS_CH_CB_A    = 1,
+    SMBUS_CH_CB_B    = 2,
+    SMBUS_CH_CB_C    = 3,
+    SMBUS_CH_CB_D    = 4,
+    SMBUS_CH_CB_E    = 5,
+    SMBUS_CH_CB_F    = 6
+} smbus_ch_cb_id_t;
+
+// SMBus per-channel state pointers & callback ID (was ROM 0x3b48)
 typedef struct {
     uint8_t poll_idx_hi;
     uint8_t poll_idx_lo;
@@ -115,8 +131,7 @@ typedef struct {
     uint8_t count_lo;
     uint8_t busy_hi;
     uint8_t busy_lo;
-    uint8_t cb_hi;
-    uint8_t cb_lo;
+    uint8_t cb_id;      // smbus_ch_cb_id_t
 } smbus_state_desc_t;
 
 // Charger register init step (0x3a72 / 0x3ad2, stride 4)
@@ -133,15 +148,63 @@ typedef struct {
     uint8_t val;
 } pmic_cfg_entry_t;
 
-// Step descriptor for power sequence tables (0x3f43, 0x3fc7, 0x4015; stride 6, big-endian ROM layout)
+// Power sequence step IDs (decoded from ROM tables 0x3f43, 0x3fc7, 0x4015)
+typedef enum {
+    PWR_STEP_A1 = 0,          // bank0:cd62 -> power_seq_step_a1 (COMMON)
+    PWR_STEP_A2,              // bank0:cd6b -> power_seq_step_a2 (COMMON)
+    PWR_STEP_A3,              // bank0:cd74 -> power_seq_step_a3 (COMMON)
+    PWR_STEP_ALW_PG_A4,       // bank0:cd7d -> gpio_stage_check_alw_pg_a4 (BANK1)
+    PWR_STEP_BOARD_ID_A5,     // bank0:cd93 -> gpio_stage_board_id_check_a5 (BANK1)
+    PWR_STEP_ENTER_CHARGE,    // bank0:cddc -> enter_charge_mode (BANK2)
+    PWR_STEP_MARK_A7,         // bank0:ce66 -> gpio_stage_mark_a7 (BANK1)
+    PWR_STEP_SLP_A8,          // bank0:ce6c -> gpio_stage_check_slp3_slp5_a8 (BANK1)
+    PWR_STEP_A9,              // bank0:ce89 -> power_seq_step_a9 (COMMON)
+    PWR_STEP_AA,              // bank0:ce92 -> power_seq_step_aa (COMMON)
+    PWR_STEP_PMIC_AB,         // bank0:ce98 -> pmic_set_stage_ab (BANK2)
+    PWR_STEP_PMIC_ENTER_S0,   // bank0:ce9e -> pmic_update_sku_enter_s0 (BANK2)
+    PWR_STEP_S0_PG_AD,        // bank0:cf10 -> gpio_stage_check_s0_pg_ad (BANK1)
+    PWR_STEP_MARK_B0,         // bank0:cf4f -> gpio_stage_mark_b0 (BANK1)
+    PWR_STEP_DC_ON_CHECK,     // bank0:cf5b -> dc_power_on_check (COMMON)
+    PWR_STEP_D1,              // bank0:cfc2 -> power_seq_step_d1 (COMMON)
+    PWR_STEP_D2,              // bank0:cfcb -> power_seq_step_d2 (COMMON)
+    PWR_STEP_D3,              // bank0:cfd4 -> power_seq_step_d3 (COMMON)
+    PWR_STEP_ALW_PG_D4,       // bank0:cfdd -> gpio_stage_check_alw_pg_d4 (BANK1)
+    PWR_STEP_D5,              // bank0:cff3 -> power_seq_step_d5 (COMMON)
+    PWR_STEP_BOARD_ID_D6,     // bank0:cff9 -> gpio_stage_board_id_check_d6 (BANK1)
+    PWR_STEP_PULSE_D7,        // bank0:d02a -> gpio_stage_pulse_seq_d7 (BANK1)
+    PWR_STEP_SLP_D8,          // bank0:d03d -> gpio_stage_check_slp3_slp5_d8 (BANK1)
+    PWR_STEP_ASSERT_D9,       // bank0:d05a -> gpio_stage_assert_j7_d0_d9 (BANK1)
+    PWR_STEP_DRAM_PWR_OK,     // bank0:d063 -> check_dram_pwr_ok (COMMON)
+    PWR_STEP_PMIC_EXIT_S0,    // bank0:d086 -> pmic_update_sku_exit_s0 (BANK2)
+    PWR_STEP_PMIC_RAILS_OK,   // bank0:d13a -> pmic_enable_rails_ok_d13a (BANK2)
+    PWR_STEP_S0_PG_DC         // bank0:d0f8 -> gpio_stage_check_s0_pg_dc (BANK1)
+} pwr_seq_step_id_t;
+
+// Step descriptor for power sequence tables (enum ID + delay + check flag)
 typedef struct {
-    uint8_t fn_tag;     // Keil C51 generic/code pointer tag (0xff = CODE)
-    uint8_t fn_addr_hi;
-    uint8_t fn_addr_lo;
-    uint8_t delay_hi;   // Big-endian uint16_t delay in ms
-    uint8_t delay_lo;
-    uint8_t is_check;   // 0 = action step, non-zero = wait/check step
+    uint8_t  step_id;   // pwr_seq_step_id_t
+    uint16_t delay_ms;  // Post/pre-step delay in ms
+    uint8_t  is_check;  // 0 = action step, non-zero = wait/check step
 } pwr_seq_entry_t;
+
+// SMFI RAM-resident SPI flash operation IDs (replaces hardcoded ROM addr args to spi_rom_call_tramp)
+typedef enum {
+    SPI_OP_WRITE_STATUS        = 0,  // was bank0:8044 -> smfi_flash_write_status
+    SPI_OP_READ_JEDEC_ID       = 1,  // was bank0:80f1 -> smfi_flash_read_jedec_id
+    SPI_OP_ERASE_ADDR          = 2,  // was bank0:825c -> smfi_flash_erase_addr
+    SPI_OP_WRITE_ENABLE        = 3,  // was bank0:82f2 -> smfi_flash_write_enable
+    SPI_OP_WRITE_DISABLE_WAIT  = 4,  // was bank0:8393 -> smfi_flash_write_disable_wait
+    SPI_OP_PAGE_PROG_256       = 5,  // was bank0:8423 -> smfi_flash_page_program_256
+    SPI_OP_PROG_ONE_BYTE       = 6,  // was bank0:84d2 / 8781 -> smfi_flash_program_one_byte
+    SPI_OP_AAI_WORD_PROG       = 7,  // was bank0:8584 -> smfi_flash_aai_word_program
+    SPI_OP_AAI_BYTE_PROG       = 8,  // was bank0:8675 -> smfi_flash_aai_byte_program
+    SPI_OP_FAST_READ_256       = 9,  // was bank0:8788 -> smfi_flash_fast_read_256
+    SPI_OP_INT_WRITE_ENABLE    = 10, // was bank0:89f7 -> smfi_int_flash_write_enable
+    SPI_OP_INT_WRITE_DISABLE   = 11, // was bank0:8a8e -> smfi_int_flash_write_disable
+    SPI_OP_INT_PROG_BYTE       = 12, // was bank0:8b05 -> smfi_int_flash_program_byte
+    SPI_OP_CHECKSUM_RANGE      = 13, // was bank0:c4a4 -> smfi_flash_checksum_range
+    SPI_OP_SUM_ENDPOINTS       = 14  // was bank0:c5a9 -> smfi_flash_sum_endpoints
+} spi_flash_op_t;
 
 // System power states (matches g_pwr_state_names @ 0x3f25)
 typedef enum {
@@ -328,17 +391,12 @@ extern volatile __xdata uint8_t g_smb_slave_copy_idx;    // was IRAM 0x67 (SMBus
 extern const __code pwr_state_name_t      g_pwr_state_names[6];
 extern const __code smbus_ctl_desc_t      g_smbus_ctl_tbl[6];
 extern const __code smbus_chan_reg_desc_t g_smbus_chan_reg_tbl[6];
-extern const __code smbus_poll_desc_t     g_smbus_poll_desc_tbl[6];  // Phase 5B-2: ok_fn/err_fn ptrs
-extern const __code smbus_state_desc_t    g_smbus_state_desc_tbl[6]; // Phase 5B-2: cb ptrs
+extern const __code smbus_poll_desc_t     g_smbus_poll_desc_tbl[6];
+extern const __code smbus_state_desc_t    g_smbus_state_desc_tbl[6];
 extern const __code uint8_t               g_adc_chan_desc_tbl[136];
 extern const __code uint8_t               g_kbs_std_keymap[384];
 extern const __code uint8_t               g_kbs_ext_keymap[176];
 #define g_smbus_chan_desc_tbl             (&((const __code uint8_t *)g_smbus_chan_reg_tbl)[2])
-
-// [Phase 5B-2: indirect code-pointer / jump tables — vendor ROM addresses]
-#define g_pwr_seq_ac_tbl          CODE_ARR(pwr_seq_entry_t, 0x3f43)  // 14 entries (84B)
-#define g_pwr_seq_dc_tbl          CODE_ARR(pwr_seq_entry_t, 0x3fc7)  // 13 entries (78B)
-#define g_pwr_seq_g3_to_s0_tbl    CODE_ARR(pwr_seq_entry_t, 0x4015)  // 11 entries (66B)
 
 #define g_hid_ext_key_usage       XDATA_REG(uint8_t, 0x010b)        // Last extended HID consumer/media usage
 #define g_hid_ext_key_meta        XDATA_REG(uint8_t, 0x010c)        // Last extended HID report metadata nibble
@@ -365,9 +423,7 @@ extern const __code uint8_t               g_kbs_ext_keymap[176];
 #define g_kbs_fn_held             XDATA_REG(uint8_t, 0x9141)        // 1 while Fn modifier key is held
 #define g_kbs_fn_lock             XDATA_REG(uint8_t, 0x9142)        // Fn-lock / NumLock mode toggle
 
-// [Phase 5B-2: indirect code-pointer / jump tables — vendor ROM addresses]
-#define g_kbs_action_fn_tbl       CODE_ARR(uint8_t, 0x29ce)         // 8x 3-byte Keil CODE ptrs (key action dispatch)
-#define g_kbs_hotkey_fn_tbl       CODE_ARR(uint8_t, 0x382b)         // 18x 3-byte Keil CODE ptrs (Fn hotkeys)
+// KBS action & hotkey tables (was 0x29ce / 0x382b) are switch-dispatched in src/kbc_hid.c
 
 // Verified persistent XDATA globals (uart_log subsystem)
 #define g_uart_ring_buf           XDATA_ARR(uint8_t, 0x9000)        // uint8_t[255]: debug trace ring buffer
@@ -391,8 +447,7 @@ extern const __code uint8_t               g_kbs_ext_keymap[176];
 #define g_intc_isr20_bit0_flag    XDATA_REG(uint8_t, 0x91bd)        // Set by INTC ISR20.0 handler
 #define g_intc_isr20_bit1_flag    XDATA_REG(uint8_t, 0x91be)        // Set by INTC ISR20.1 handler
 #define g_main_loop_flag_91ee     XDATA_REG(uint8_t, 0x91ee)        // Cleared each main-loop iteration
-// [Phase 5B-2: indirect code-pointer / jump table — vendor ROM address]
-#define g_intc_ivect_tbl          CODE_ARR(uint8_t, 0x09c1)         // 2-byte CODE ptr table indexed by IVECT
+// INTC vector table (was 0x09c1 / 0x09e1..0x0b40) is switch-dispatched in src/intc_gctrl.c
 
 // Verified persistent XDATA globals (host_cmd subsystem)
 #define g_pd_fw_rx_buf            XDATA_ARR(uint8_t, 0x8900)        // PD FW update staging buffer (len at +4)
@@ -557,8 +612,7 @@ extern const __code uint8_t               g_kbs_ext_keymap[176];
 #define g_gpdrb_log_cnt           XDATA_REG(uint8_t, 0x9594)        // Toggle counter in log_gpdrb_helper
 #define g_os_wgpio_allowlist      XDATA_ARR(uint8_t, 0x9595)        // uint8_t[7]: allowed OS_WGPIO pin IDs
 
-// [Phase 5B-2: indirect code-pointer / jump table — vendor ROM address]
-#define g_smbus_slave_cb_tbl      CODE_ARR(uint8_t, 0x6cb0)         // SMBus slave ISR callback pointers (stride 6)
+// Unused vendor table at 0x6cb0 (actually 3x GPIO GPCR pointer pairs, unreferenced) removed
 
 // Verified persistent XDATA globals (smbus_i2c subsystem)
 #define g_smb_bus_err_limit       XDATA_REG(uint8_t, 0x008f)        // Retry threshold before SMBus channel reset

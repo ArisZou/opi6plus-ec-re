@@ -297,7 +297,7 @@ uint8_t pmic_set_stage(uint8_t stage)
 }
 
 /* bank0:ce98 (6B) */
-uint8_t pmic_set_stage_ab(void)
+uint8_t pmic_set_stage_ab(void) BANKED
 {
     return pmic_set_stage(0xabU);
 }
@@ -317,7 +317,7 @@ uint8_t pmic_enable_rails_ok_cf55(void)
 }
 
 /* bank0:d13a (6B) */
-uint8_t pmic_enable_rails_ok_d13a(void)
+uint8_t pmic_enable_rails_ok_d13a(void) BANKED
 {
     pmic_enable_en_gpios();
     return 1U;
@@ -347,7 +347,7 @@ static void pmic_blink_fail_forever(void)
 }
 
 /* bank0:ce9e (114B) */
-uint8_t pmic_update_sku_enter_s0(void)
+uint8_t pmic_update_sku_enter_s0(void) BANKED
 {
     greenpak_update();
     if (check_board_id_sku() != 0U) {
@@ -359,7 +359,7 @@ uint8_t pmic_update_sku_enter_s0(void)
 }
 
 /* bank0:d086 (114B) */
-uint8_t pmic_update_sku_exit_s0(void)
+uint8_t pmic_update_sku_exit_s0(void) BANKED
 {
     greenpak_update();
     if (check_board_id_sku() != 0U) {

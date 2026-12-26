@@ -59,14 +59,17 @@ SBIT_AT(SBIT_ET1, 0xab); /* IE.3 */
 
 #define SMFI_SYS_INIT_COUNT       18U
 #define SMFI_UPDATE_WAIT_TICKS    0x23U
-#define BOOT_ENTRY_ADDR           0x0200U
+#define SMFI_BANK2_SCAR0_HI       0x01U /* BANK2 flash offset 0x18000..0x1FFFF -> addr[19:16] = 1 */
 
 /* --- External subsystem declarations --- */
 extern void ec_log_printf(uint8_t enable, const char *fmt, ...);
-extern void spi_rom_call_tramp(uint16_t fn_addr);
+extern void spi_rom_call_setup(uint8_t bank_hi, uint16_t fn_ptr);
+extern void spi_rom_call_tramp(uint8_t op);
+extern void spi_flash_select_rom_handler(void);
 extern void spi_flash_prep_8874(uint8_t flag);
 extern void spi_flash_enter_892e(void);
 extern void spi_flash_exit_8936(void);
+extern void flash_boot_jump_entry(void);
 
 /* --- SMFI / SPI ROM trampoline helpers --- */
 #define SMFI_TRAMP_MODE_REG       XDATA_REG(uint8_t, 0x009f)
@@ -98,17 +101,17 @@ void smfi_hram_enable_post(void)
 /* --------------------------------------------------------------------------
  * smfi_tramp_read_jedec_id
  * Original: bank0:8889 (8B)
- * Invokes ROM JEDEC ID read handler 0x80f1.
+ * Invokes JEDEC ID read handler (smfi_flash_read_jedec_id).
  * -------------------------------------------------------------------------- */
 void smfi_tramp_read_jedec_id(void)
 {
-    spi_rom_call_tramp(0x80f1U);
+    spi_rom_call_tramp(SPI_OP_READ_JEDEC_ID);
 }
 
 /* --------------------------------------------------------------------------
  * smfi_tramp_rom_875f
  * Original: bank0:88bc (38B)
- * Dispatches ROM SPI handler 0x875f using `buf_addr`, `a_hi`, `a_mid`,
+ * Dispatches JEDEC vendor program handler using `buf_addr`, `a_hi`, `a_mid`,
  * and the latched low address byte at g_smfi_addr_lo_9129 (0x9129).
  * -------------------------------------------------------------------------- */
 void smfi_tramp_rom_875f(uint16_t buf_addr, uint8_t a_hi, uint8_t a_mid)
@@ -117,13 +120,13 @@ void smfi_tramp_rom_875f(uint16_t buf_addr, uint8_t a_hi, uint8_t a_mid)
     SMFI_TRAMP_ADDR_HI  = a_hi;
     SMFI_TRAMP_ADDR_MID = a_mid;
     SMFI_TRAMP_ADDR_LO  = g_smfi_addr_lo_9129;
-    spi_rom_call_tramp(0x875fU);
+    spi_flash_select_rom_handler();
 }
 
 /* --------------------------------------------------------------------------
  * smfi_tramp_prog_256
  * Original: bank0:88e2 (38B)
- * Programs 256 bytes from `buf_addr` via ROM handler 0x8781.
+ * Programs byte from `buf_addr` via smfi_flash_program_one_byte (was 0x8781 -> 0x84d2).
  * -------------------------------------------------------------------------- */
 void smfi_tramp_prog_256(uint16_t buf_addr, uint8_t a_hi, uint8_t a_mid, uint8_t a_lo)
 {
@@ -131,13 +134,13 @@ void smfi_tramp_prog_256(uint16_t buf_addr, uint8_t a_hi, uint8_t a_mid, uint8_t
     SMFI_TRAMP_ADDR_HI  = a_hi;
     SMFI_TRAMP_ADDR_MID = a_mid;
     SMFI_TRAMP_ADDR_LO  = a_lo;
-    spi_rom_call_tramp(0x8781U);
+    spi_rom_call_tramp(SPI_OP_PROG_ONE_BYTE);
 }
 
 /* --------------------------------------------------------------------------
  * smfi_tramp_read_256
  * Original: bank0:8908 (38B)
- * Reads 256 bytes into `buf_addr` via ROM handler 0x8788.
+ * Reads 256 bytes into `buf_addr` via smfi_flash_fast_read_256.
  * -------------------------------------------------------------------------- */
 void smfi_tramp_read_256(uint16_t buf_addr, uint8_t a_hi, uint8_t a_mid, uint8_t a_lo)
 {
@@ -145,7 +148,7 @@ void smfi_tramp_read_256(uint16_t buf_addr, uint8_t a_hi, uint8_t a_mid, uint8_t
     SMFI_TRAMP_ADDR_HI  = a_hi;
     SMFI_TRAMP_ADDR_MID = a_mid;
     SMFI_TRAMP_ADDR_LO  = a_lo;
-    spi_rom_call_tramp(0x8788U);
+    spi_rom_call_tramp(SPI_OP_FAST_READ_256);
 }
 
 /* --- ROM format strings (COMMON 0x5901..0x5a5c) --- */
@@ -199,8 +202,7 @@ static void smfi_send_flash_addr(void)
 
 static void smfi_jump_boot_entry(void)
 {
-    void (*boot_entry)(void) = (void (*)(void))BOOT_ENTRY_ADDR;
-    boot_entry();
+    flash_boot_jump_entry();
 }
 
 /* --------------------------------------------------------------------------
@@ -711,7 +713,82 @@ void smfi_flash_verify_range(uint32_t start_addr)
     if (g_flash_arg_mode == 1U) {
         ITE_SMFI_FLHCTRL3 = 0x00U;
     }
-    spi_rom_call_tramp(0xc4a4U);
+    spi_rom_call_tramp(SPI_OP_CHECKSUM_RANGE);
+}
+
+/* --------------------------------------------------------------------------
+ * smfi_rom_op_dispatch
+ * Banked (BANK2) switch dispatcher for spi_rom_call_tramp(): resolves the
+ * live SDCC symbol address of each flash operation, arms SMFI SCAR0 with
+ * BANK2 flash hi-nibble (0x01) + live 16-bit symbol address, and calls the
+ * live C handler directly (zero hardcoded vendor ROM addresses).
+ * -------------------------------------------------------------------------- */
+void smfi_rom_op_dispatch(uint8_t op) BANKED
+{
+    switch ((spi_flash_op_t)op) {
+    case SPI_OP_WRITE_STATUS:
+        spi_rom_call_setup(SMFI_BANK2_SCAR0_HI, (uint16_t)(uintptr_t)&smfi_flash_write_status);
+        smfi_flash_write_status();
+        break;
+    case SPI_OP_READ_JEDEC_ID:
+        spi_rom_call_setup(SMFI_BANK2_SCAR0_HI, (uint16_t)(uintptr_t)&smfi_flash_read_jedec_id);
+        smfi_flash_read_jedec_id();
+        break;
+    case SPI_OP_ERASE_ADDR:
+        spi_rom_call_setup(SMFI_BANK2_SCAR0_HI, (uint16_t)(uintptr_t)&smfi_flash_erase_addr);
+        smfi_flash_erase_addr();
+        break;
+    case SPI_OP_WRITE_ENABLE:
+        spi_rom_call_setup(SMFI_BANK2_SCAR0_HI, (uint16_t)(uintptr_t)&smfi_flash_write_enable);
+        smfi_flash_write_enable();
+        break;
+    case SPI_OP_WRITE_DISABLE_WAIT:
+        spi_rom_call_setup(SMFI_BANK2_SCAR0_HI, (uint16_t)(uintptr_t)&smfi_flash_write_disable_wait);
+        smfi_flash_write_disable_wait();
+        break;
+    case SPI_OP_PAGE_PROG_256:
+        spi_rom_call_setup(SMFI_BANK2_SCAR0_HI, (uint16_t)(uintptr_t)&smfi_flash_page_program_256);
+        smfi_flash_page_program_256();
+        break;
+    case SPI_OP_PROG_ONE_BYTE:
+        spi_rom_call_setup(SMFI_BANK2_SCAR0_HI, (uint16_t)(uintptr_t)&smfi_flash_program_one_byte);
+        smfi_flash_program_one_byte();
+        break;
+    case SPI_OP_AAI_WORD_PROG:
+        spi_rom_call_setup(SMFI_BANK2_SCAR0_HI, (uint16_t)(uintptr_t)&smfi_flash_aai_word_program);
+        smfi_flash_aai_word_program();
+        break;
+    case SPI_OP_AAI_BYTE_PROG:
+        spi_rom_call_setup(SMFI_BANK2_SCAR0_HI, (uint16_t)(uintptr_t)&smfi_flash_aai_byte_program);
+        smfi_flash_aai_byte_program();
+        break;
+    case SPI_OP_FAST_READ_256:
+        spi_rom_call_setup(SMFI_BANK2_SCAR0_HI, (uint16_t)(uintptr_t)&smfi_flash_fast_read_256);
+        smfi_flash_fast_read_256();
+        break;
+    case SPI_OP_INT_WRITE_ENABLE:
+        spi_rom_call_setup(SMFI_BANK2_SCAR0_HI, (uint16_t)(uintptr_t)&smfi_int_flash_write_enable);
+        smfi_int_flash_write_enable();
+        break;
+    case SPI_OP_INT_WRITE_DISABLE:
+        spi_rom_call_setup(SMFI_BANK2_SCAR0_HI, (uint16_t)(uintptr_t)&smfi_int_flash_write_disable);
+        smfi_int_flash_write_disable();
+        break;
+    case SPI_OP_INT_PROG_BYTE:
+        spi_rom_call_setup(SMFI_BANK2_SCAR0_HI, (uint16_t)(uintptr_t)&smfi_int_flash_program_byte);
+        smfi_int_flash_program_byte();
+        break;
+    case SPI_OP_CHECKSUM_RANGE:
+        spi_rom_call_setup(SMFI_BANK2_SCAR0_HI, (uint16_t)(uintptr_t)&smfi_flash_checksum_range);
+        smfi_flash_checksum_range();
+        break;
+    case SPI_OP_SUM_ENDPOINTS:
+        spi_rom_call_setup(SMFI_BANK2_SCAR0_HI, (uint16_t)(uintptr_t)&smfi_flash_sum_endpoints);
+        smfi_flash_sum_endpoints();
+        break;
+    default:
+        break;
+    }
 }
 
 /* --------------------------------------------------------------------------

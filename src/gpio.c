@@ -474,7 +474,25 @@ void charger_secondary_poll(void)
     XDATA_REG(uint8_t, 0x8481) = (uint8_t)(XDATA_REG(uint8_t, 0x8481) + 1U);
 }
 
-typedef void (*smbus_cb_fn_t)(void);
+extern void smba_slave_irq_handler(void) BANKED;
+extern void smbb_slave_irq_handler(void) BANKED;
+extern void smbc_slave_irq_handler(void) BANKED;
+extern void smbd_slave_irq_handler(void) BANKED;
+extern void smbe_slave_irq_handler(void) BANKED;
+extern void smbf_slave_irq_handler(void) BANKED;
+
+static void smbus_dispatch_ch_cb(uint8_t cb_id)
+{
+    switch ((smbus_ch_cb_id_t)cb_id) {
+    case SMBUS_CH_CB_A: smba_slave_irq_handler(); break;
+    case SMBUS_CH_CB_B: smbb_slave_irq_handler(); break;
+    case SMBUS_CH_CB_C: smbc_slave_irq_handler(); break;
+    case SMBUS_CH_CB_D: smbd_slave_irq_handler(); break;
+    case SMBUS_CH_CB_E: smbe_slave_irq_handler(); break;
+    case SMBUS_CH_CB_F: smbf_slave_irq_handler(); break;
+    default:            break;
+    }
+}
 
 static uint16_t be_addr_u16(uint8_t hi, uint8_t lo)
 {
@@ -1222,7 +1240,7 @@ static uint8_t pwr_stage_wait(uint8_t stage)
 }
 
 /* Power-sequence GPIO stage checks (BANK0::cd7d..d788) */
-uint8_t gpio_stage_check_alw_pg_a4(void) /* Original: BANK0::cd7d (22 bytes) */
+uint8_t gpio_stage_check_alw_pg_a4(void) BANKED /* Original: BANK0::cd7d (22 bytes) */
 {
     return ((ITE_GPIO_GPDRJ & 0x08U) != 0U) ? pwr_stage_ok(0xa4U) : pwr_stage_wait(0x14U);
 }
@@ -1232,7 +1250,7 @@ static uint8_t board_id_mismatch(void) /* Original: BANK0::d762 (14 bytes) */
     return (g_board_id_cur != g_board_id_in_flash) ? 1U : 0U;
 }
 
-uint8_t gpio_stage_board_id_check_a5(void) /* Original: BANK0::cd93 (73 bytes) */
+uint8_t gpio_stage_board_id_check_a5(void) BANKED /* Original: BANK0::cd93 (73 bytes) */
 {
     if (g_mem_cfg_found == 1U && g_board_id_checked == 0U) {
         g_board_id_checked = 1U;
@@ -1251,12 +1269,12 @@ uint8_t gpio_stage_board_id_check_a5(void) /* Original: BANK0::cd93 (73 bytes) *
     return pwr_stage_ok(0xa5U);
 }
 
-uint8_t gpio_stage_mark_a7(void) /* Original: BANK0::ce66 (6 bytes) */
+uint8_t gpio_stage_mark_a7(void) BANKED /* Original: BANK0::ce66 (6 bytes) */
 {
     return pwr_stage_ok(0xa7U);
 }
 
-uint8_t gpio_stage_check_slp3_slp5_a8(void) /* Original: BANK0::ce6c (29 bytes) */
+uint8_t gpio_stage_check_slp3_slp5_a8(void) BANKED /* Original: BANK0::ce6c (29 bytes) */
 {
     if ((ITE_GPIO_GPDRH & 0x01U) == 0U && (ITE_GPIO_GPDRB & 0x20U) == 0U) {
         return pwr_stage_ok(0xa8U);
@@ -1264,7 +1282,7 @@ uint8_t gpio_stage_check_slp3_slp5_a8(void) /* Original: BANK0::ce6c (29 bytes) 
     return pwr_stage_wait(0x18U);
 }
 
-uint8_t gpio_stage_check_s0_pg_ad(void) /* Original: BANK0::cf10 (22 bytes) */
+uint8_t gpio_stage_check_s0_pg_ad(void) BANKED /* Original: BANK0::cf10 (22 bytes) */
 {
     return ((ITE_GPIO_GPDRH & 0x10U) != 0U) ? pwr_stage_ok(0xadU) : pwr_stage_wait(0x1dU);
 }
@@ -1283,17 +1301,17 @@ uint8_t gpio_stage_pulse_gpdrb6_af(void) /* Original: BANK0::cf3c (19 bytes) */
     return pwr_stage_ok(0xafU);
 }
 
-uint8_t gpio_stage_mark_b0(void) /* Original: BANK0::cf4f (6 bytes) */
+uint8_t gpio_stage_mark_b0(void) BANKED /* Original: BANK0::cf4f (6 bytes) */
 {
     return pwr_stage_ok(0xb0U);
 }
 
-uint8_t gpio_stage_check_alw_pg_d4(void) /* Original: BANK0::cfdd (22 bytes) */
+uint8_t gpio_stage_check_alw_pg_d4(void) BANKED /* Original: BANK0::cfdd (22 bytes) */
 {
     return ((ITE_GPIO_GPDRJ & 0x08U) != 0U) ? pwr_stage_ok(0xd4U) : pwr_stage_wait(0x34U);
 }
 
-uint8_t gpio_stage_board_id_check_d6(void) /* Original: BANK0::cff9 (49 bytes) */
+uint8_t gpio_stage_board_id_check_d6(void) BANKED /* Original: BANK0::cff9 (49 bytes) */
 {
     if (g_mem_cfg_found == 1U && g_board_id_checked == 0U) {
         g_board_id_checked = 1U;
@@ -1308,7 +1326,7 @@ uint8_t gpio_stage_board_id_check_d6(void) /* Original: BANK0::cff9 (49 bytes) *
     return pwr_stage_ok(0xd6U);
 }
 
-uint8_t gpio_stage_pulse_seq_d7(void) /* Original: BANK0::d02a (19 bytes) */
+uint8_t gpio_stage_pulse_seq_d7(void) BANKED /* Original: BANK0::d02a (19 bytes) */
 {
     pwr_seq_step_d73c();
     delay_ms_busy(200U);
@@ -1316,7 +1334,7 @@ uint8_t gpio_stage_pulse_seq_d7(void) /* Original: BANK0::d02a (19 bytes) */
     return pwr_stage_ok(0xd7U);
 }
 
-uint8_t gpio_stage_check_slp3_slp5_d8(void) /* Original: BANK0::d03d (29 bytes) */
+uint8_t gpio_stage_check_slp3_slp5_d8(void) BANKED /* Original: BANK0::d03d (29 bytes) */
 {
     if ((ITE_GPIO_GPDRH & 0x01U) == 0U && (ITE_GPIO_GPDRB & 0x20U) == 0U) {
         return pwr_stage_ok(0xd8U);
@@ -1324,14 +1342,14 @@ uint8_t gpio_stage_check_slp3_slp5_d8(void) /* Original: BANK0::d03d (29 bytes) 
     return pwr_stage_wait(0x38U);
 }
 
-uint8_t gpio_stage_assert_j7_d0_d9(void) /* Original: BANK0::d05a (9 bytes); absorbs d753 */
+uint8_t gpio_stage_assert_j7_d0_d9(void) BANKED /* Original: BANK0::d05a (9 bytes); absorbs d753 */
 {
     ITE_GPIO_GPDRJ = (uint8_t)(ITE_GPIO_GPDRJ | 0x80U);
     ITE_GPIO_GPDRD = (uint8_t)(ITE_GPIO_GPDRD | 0x01U);
     return pwr_stage_ok(0xd9U);
 }
 
-uint8_t gpio_stage_check_s0_pg_dc(void) /* Original: BANK0::d0f8 (22 bytes) */
+uint8_t gpio_stage_check_s0_pg_dc(void) BANKED /* Original: BANK0::d0f8 (22 bytes) */
 {
     return ((ITE_GPIO_GPDRH & 0x10U) != 0U) ? pwr_stage_ok(0xdcU) : pwr_stage_wait(0x3cU);
 }
@@ -1827,13 +1845,7 @@ void smbus_poll_channel_advance(uint8_t arg) BANKED
     XDATA_REG(uint8_t, isr_addr) = mask;
     XDATA_REG(uint8_t, ptr_state) = 1U;
 
-    {
-        uint16_t cb_addr = be_addr_u16(g_smbus_state_desc_tbl[ch].cb_hi, g_smbus_state_desc_tbl[ch].cb_lo);
-        smbus_cb_fn_t cb = (smbus_cb_fn_t)cb_addr;
-        if (cb_addr != 0U) {
-            cb();
-        }
-    }
+    smbus_dispatch_ch_cb(g_smbus_state_desc_tbl[ch].cb_id);
     XDATA_REG(uint8_t, ptr_idx) = idx;
 }
 
@@ -1884,13 +1896,7 @@ void smbus_irq_poll_channel(uint8_t ch) BANKED
             XDATA_REG(uint8_t, ier_addr) = (uint8_t)(XDATA_REG(uint8_t, ier_addr) & (uint8_t)(~mask));
             XDATA_REG(uint8_t, isr_addr) = mask;
             XDATA_REG(uint8_t, ptr_state) = 0U;
-            {
-                uint16_t cb_addr = be_addr_u16(g_smbus_state_desc_tbl[ch].cb_hi, g_smbus_state_desc_tbl[ch].cb_lo);
-                smbus_cb_fn_t cb = (smbus_cb_fn_t)cb_addr;
-                if (cb_addr != 0U) {
-                    cb();
-                }
-            }
+            smbus_dispatch_ch_cb(g_smbus_state_desc_tbl[ch].cb_id);
             continue;
         }
         if (SBIT_TF1) {

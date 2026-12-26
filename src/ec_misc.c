@@ -119,7 +119,9 @@ static const __code uint8_t s_ec_state_lut[64] = {
 /* --- External helpers from other EC modules --- */
 extern void kbc_subsystem_init_987c(void) BANKED;
 extern void smfi_sys_reg_init_tbl(void) BANKED;
-void spi_rom_call_tramp(uint16_t fn_addr);
+extern void smfi_rom_op_dispatch(uint8_t op) BANKED;
+extern void ec_warm_boot_entry(void);
+void spi_rom_call_tramp(uint8_t op);
 extern void spi_flash_prep_8874(uint8_t flag);
 extern void spi_flash_enter_892e(void);
 extern void spi_flash_exit_8936(void);
@@ -260,44 +262,52 @@ void spi_rom_dispatch_write(uint16_t dst_addr, uint8_t val)
 /* --------------------------------------------------------------------------
  * spi_flash_prep_8874
  * Original: bank0:8874 (13B)
- * Stores status/prep byte at 0x009a and invokes ROM handler 0x8044.
+ * Stores status/prep byte at 0x009a and invokes smfi_flash_write_status.
  * -------------------------------------------------------------------------- */
 void spi_flash_prep_8874(uint8_t flag)
 {
     EC_SPI_PREP_ARG = flag;
-    spi_rom_call_tramp(0x8044U);
+    spi_rom_call_tramp(SPI_OP_WRITE_STATUS);
 }
 
 /* --------------------------------------------------------------------------
  * spi_flash_enter_892e
  * Original: bank0:892e (8B)
- * Invokes ROM SPI flash write-enable handler 0x82f2.
+ * Invokes SPI flash write-enable handler (smfi_flash_write_enable).
  * -------------------------------------------------------------------------- */
 void spi_flash_enter_892e(void)
 {
-    spi_rom_call_tramp(0x82f2U);
+    spi_rom_call_tramp(SPI_OP_WRITE_ENABLE);
 }
 
 /* --------------------------------------------------------------------------
  * spi_flash_exit_8936
  * Original: bank0:8936 (8B)
- * Invokes ROM SPI flash write-disable/wait handler 0x8393.
+ * Invokes SPI flash write-disable/wait handler (smfi_flash_write_disable_wait).
  * -------------------------------------------------------------------------- */
 void spi_flash_exit_8936(void)
 {
-    spi_rom_call_tramp(0x8393U);
+    spi_rom_call_tramp(SPI_OP_WRITE_DISABLE_WAIT);
 }
 
 /* --------------------------------------------------------------------------
  * flash_boot_jump_entry
- * Original: common:0200 (reset/boot re-entry vector)
+ * Original: common:0200 (warm-boot re-entry vector)
+ * Resets 8051 SP to __start__stack-1 and jumps directly to the live SDCC
+ * symbol ec_warm_boot_entry (in unbanked COMMON, src/ec_main.c), preventing
+ * stack leakage when jumping out of banked flash-update loops.
  * -------------------------------------------------------------------------- */
 void flash_boot_jump_entry(void)
 {
 #if defined(__SDCC) || defined(SDCC)
     __asm
-        ljmp 0x0200
+        .globl __start__stack
+        .globl _ec_warm_boot_entry
+        mov sp, #(__start__stack - 1)
+        ljmp _ec_warm_boot_entry
     __endasm;
+#else
+    ec_warm_boot_entry();
 #endif
 }
 
@@ -422,61 +432,69 @@ void ec_ram_zero_init(void)
 /* --------------------------------------------------------------------------
  * spi_rom_call_setup
  * Original: bank0:c7c8 (57B)
- * Programs indirect ROM helper dispatch parameters at 0x3cb0..0x3cb4.
+ * Programs IT5570E SMFI Scratch SRAM0 mirror registers (SCAR0L=0x1040,
+ * SCAR0M=0x1041, SCAR0H=0x1042) to mirror the 1 KiB flash window containing
+ * live SDCC symbol address `fn_ptr` (with flash bank bits[19:16] in `bank_hi`).
+ *
+ * FLASH SELF-UPDATE CAVEAT:
+ *   External SPI flash ops (ECINDAR3=0x0f) do not stall internal flash fetches.
+ *   Internal SPI flash erase/program ops (ECINDAR3=0x4f, e.g. backup regs or
+ *   self-flashing) require the executing routine AND any called helpers to
+ *   reside completely inside the 1 KiB SCAR0 SRAM mirror without fetching from
+ *   internal flash; in this SDCC C build the BANK2 routines call helper
+ *   subroutines and have NOT yet been verified for internal flash writes on
+ *   real IT5570E silicon.
  * -------------------------------------------------------------------------- */
-void spi_rom_call_setup(uint8_t param_a, uint16_t fn_ptr)
+void spi_rom_call_setup(uint8_t bank_hi, uint16_t fn_ptr)
 {
     __xdata uint8_t *ctrl_ptr;
 
-    EC_SPI_ROM_PARAM_A = param_a;
+    EC_SPI_ROM_PARAM_A = bank_hi;
     EC_SPI_ROM_PARAM_B = (uint8_t)(fn_ptr >> 8);
     EC_SPI_ROM_PARAM_C = (uint8_t)(fn_ptr & 0xffU);
+    EC_SPI_ROM_FN_PTR  = fn_ptr;
 
     ctrl_ptr = (__xdata uint8_t *)EC_ROM_DISPATCH_ADDR_LO;
     *ctrl_ptr = 0x80U;
     spi_rom_dispatch_write(EC_ROM_DISPATCH_ADDR_HI, EC_SPI_ROM_PARAM_B);
     spi_rom_dispatch_write(EC_ROM_DISPATCH_ADDR_AUX, EC_SPI_ROM_PARAM_C);
-    *ctrl_ptr = 0x00U;
+    *ctrl_ptr = (uint8_t)(bank_hi & 0x0fU);
 }
 
 /* --------------------------------------------------------------------------
  * spi_rom_call_tramp
  * Original: bank0:883a (50B)
- * Invokes an indirect ROM flash routine with interrupts disabled.
+ * Dispatches an SMFI SPI flash operation by spi_flash_op_t enum ID with
+ * global interrupts disabled via smfi_rom_op_dispatch() (BANK2, flash_smfi.c).
  * -------------------------------------------------------------------------- */
-void spi_rom_call_tramp(uint16_t fn_addr)
+void spi_rom_call_tramp(uint8_t op)
 {
-    void (*fn)(void);
-
-    EC_SPI_ROM_FN_PTR = fn_addr;
     SBIT_EA = 0;
-    spi_rom_call_setup(0U, EC_SPI_ROM_FN_PTR);
-    fn = (void (*)(void))EC_SPI_ROM_FN_PTR;
-    fn();
+    smfi_rom_op_dispatch(op);
     SBIT_EA = 1;
 }
 
 /* --------------------------------------------------------------------------
  * spi_flash_select_rom_handler
  * Original: bank0:875f (34B)
- * Dispatches SPI flash vendor handler based on JEDEC manufacturer/device ID.
+ * Dispatches SPI flash vendor program handler based on JEDEC MFR/DEV ID.
  * -------------------------------------------------------------------------- */
 void spi_flash_select_rom_handler(void)
 {
-    uint16_t handler;
+    uint8_t op;
 
     if (EC_SPI_FLASH_ID_MANUF == 0xbfU) {
-        handler = (EC_SPI_FLASH_ID_DEV == 0x01U) ? 0x8675U : 0x8584U;
+        op = (EC_SPI_FLASH_ID_DEV == 0x01U) ? SPI_OP_AAI_BYTE_PROG : SPI_OP_AAI_WORD_PROG;
     } else {
-        handler = 0x8423U;
+        op = SPI_OP_PAGE_PROG_256;
     }
-    spi_rom_call_tramp(handler);
+    spi_rom_call_tramp(op);
 }
 
 /* --------------------------------------------------------------------------
  * spi_flash_set_cmd_addr
  * Original: bank0:8899 (35B)
- * Loads SPI command byte and 24-bit address, then invokes erase ROM routine.
+ * Loads SPI command byte and 24-bit address, then invokes erase routine.
  * -------------------------------------------------------------------------- */
 void spi_flash_set_cmd_addr(uint8_t cmd, uint8_t addr_hi, uint8_t addr_mid)
 {
@@ -484,13 +502,13 @@ void spi_flash_set_cmd_addr(uint8_t cmd, uint8_t addr_hi, uint8_t addr_mid)
     EC_SPI_ROM_ADDR_HI = addr_hi;
     EC_SPI_ROM_ADDR_MID = addr_mid;
     EC_SPI_ROM_ADDR_LO = EC_SPI_ERASE_LOW_ARG;
-    spi_rom_call_tramp(0x825cU);
+    spi_rom_call_tramp(SPI_OP_ERASE_ADDR);
 }
 
 /* --------------------------------------------------------------------------
  * spi_flash_program_page
  * Original: bank0:8bc1 (49B)
- * Writes 1st byte and 24-bit address, then runs ROM erase/program sequence.
+ * Writes 1st byte and 24-bit address, then runs internal flash program seq.
  * -------------------------------------------------------------------------- */
 void spi_flash_program_page(uint8_t data, uint8_t addr_hi, uint8_t addr_mid)
 {
@@ -498,9 +516,9 @@ void spi_flash_program_page(uint8_t data, uint8_t addr_hi, uint8_t addr_mid)
     EC_SPI_ROM_ADDR_HI = addr_hi;
     EC_SPI_ROM_ADDR_MID = addr_mid;
     EC_SPI_ROM_ADDR_LO = EC_SPI_PROG_LOW_ARG;
-    spi_rom_call_tramp(0x89f7U);
-    spi_rom_call_tramp(0x8b05U);
-    spi_rom_call_tramp(0x8a8eU);
+    spi_rom_call_tramp(SPI_OP_INT_WRITE_ENABLE);
+    spi_rom_call_tramp(SPI_OP_INT_PROG_BYTE);
+    spi_rom_call_tramp(SPI_OP_INT_WRITE_DISABLE);
 }
 
 /* --------------------------------------------------------------------------

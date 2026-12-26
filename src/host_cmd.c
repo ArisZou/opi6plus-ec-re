@@ -80,7 +80,7 @@ extern void kbs_set_col_9e79(void);
 extern uint8_t kbs_read_key_code_9f12(void);
 extern void kbs_log_key_event(void);
 extern void smfi_set_mode_flag(uint8_t mode) BANKED;
-extern void spi_rom_call_tramp(uint16_t fn_addr);
+extern void spi_rom_call_tramp(uint8_t op);
 
 /* --- Shared response buffer & sanity GPIO helpers --- */
 #define g_ec_cmd_resp_hdr_buf     XDATA_ARR(uint8_t, 0x9307)
@@ -886,7 +886,7 @@ void sanity_cmd_handler(void) BANKED
  * pmc2_intc_isr3_bit1_handler  [MISCLASSIFIED: PMC2/KBC ISR, not host_cmd]
  * Original: COMMON::03d8 (29 bytes)
  * -------------------------------------------------------------------------- */
-void pmc2_intc_isr3_bit1_handler(void)
+void pmc2_intc_isr3_bit1_handler(void) BANKED
 {
     if ((ITE_PMC_PM2STS & 0x02U) != 0U) {
         g_tmr_shared_bits_hi |= 0x02U; /* bit 0x39 */
@@ -1033,5 +1033,5 @@ void fw_unpack_u32_fields(uint32_t word_a)
     if (g_ec_cmd_unpack_mode == 1U) {
         ITE_SMFI_FLHCTRL3 = 0x00U;
     }
-    spi_rom_call_tramp(0xc5a9U);
+    spi_rom_call_tramp(SPI_OP_SUM_ENDPOINTS);
 }

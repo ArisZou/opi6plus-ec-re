@@ -276,36 +276,18 @@ static void ec_init_xdata_defaults(void)
 }
 
 /* --------------------------------------------------------------------------
- * ec_main_entry
- * Original: common:0070 (555B across 3 ranges: 0070, 00ed, 0200)
- * Full reset startup, XDATA default init, board-ID/PD init, and superloop.
- * Note: SDCC crt0 initializes SP, DSEG, BSEG, and XSEG (0x0200..0x0FFF)
- * before main(), so we never wipe IRAM or overwrite SP.
+ * ec_warm_boot_entry
+ * Original: common:0200..0370 (Range 3 of ec_main_entry)
+ * Warm-boot re-entry point targeted by flash_boot_jump_entry() after SPI
+ * flash updates (preserving g_flash_boot_sig == 0x33 at XDATA 0x0045) and
+ * also entered at the end of cold reset in ec_main_entry().
+ *
+ * Banking safety: lives in unbanked COMMON; immediately disables global IRQs
+ * and sets P1[2:0] = 0b001 (BANK0) via early_pin_init_2a0a() before any
+ * __sdcc_banked_call occurs.
  * -------------------------------------------------------------------------- */
-void ec_main_entry(void)
+void ec_warm_boot_entry(void)
 {
-    uint16_t i;
-
-    /* --- Range 1 (0x0070..0x00b1): XDATA clear & early SMFI/GCTRL setup --- */
-    for (i = 0U; i < XDATA_BOOT_CLEAR_LEN; i++) {
-        XDATA_REG(uint8_t, (uint16_t)(XDATA_BOOT_CLEAR_BASE + i)) = 0U;
-    }
-
-    ITE_SMFI_FPCFG = 0x3fU;
-    ITE_SMFI_1005 |= 0x80U;
-
-    early_pin_init_2a0a();
-    boot_pre_ram_init_hook();
-    ec_ram_zero_init();
-    boot_post_ram_init_hook();
-
-    g_gctrl_rsts_saved = ITE_GCTRL_RSTS;
-    gctrl_save_and_clear_rsts();
-
-    /* --- Range 2 (0x00ed..0x0130): Verified XDATA defaults (replaces ?C_INITSEG) --- */
-    ec_init_xdata_defaults();
-
-    /* --- Range 3 (0x0200..0x0370): Firmware entry & main superloop --- */
     disable_global_irqs();
     early_pin_init_2a0a();
     gctrl_save_and_clear_rsts();
@@ -386,6 +368,40 @@ void ec_main_entry(void)
             SFR_PCON = 0x01U;
         }
     }
+}
+
+/* --------------------------------------------------------------------------
+ * ec_main_entry
+ * Original: common:0070 (Ranges 1 & 2: 0070..00e4, 00ed..0131 -> ec_warm_boot_entry)
+ * Full reset startup, XDATA default init, then enters ec_warm_boot_entry().
+ * Note: SDCC crt0 initializes SP, DSEG, BSEG, and XSEG (0x0200..0x0FFF)
+ * before main(), so we never wipe IRAM or overwrite SP.
+ * -------------------------------------------------------------------------- */
+void ec_main_entry(void)
+{
+    uint16_t i;
+
+    /* --- Range 1 (0x0070..0x00b1): XDATA clear & early SMFI/GCTRL setup --- */
+    for (i = 0U; i < XDATA_BOOT_CLEAR_LEN; i++) {
+        XDATA_REG(uint8_t, (uint16_t)(XDATA_BOOT_CLEAR_BASE + i)) = 0U;
+    }
+
+    ITE_SMFI_FPCFG = 0x3fU;
+    ITE_SMFI_1005 |= 0x80U;
+
+    early_pin_init_2a0a();
+    boot_pre_ram_init_hook();
+    ec_ram_zero_init();
+    boot_post_ram_init_hook();
+
+    g_gctrl_rsts_saved = ITE_GCTRL_RSTS;
+    gctrl_save_and_clear_rsts();
+
+    /* --- Range 2 (0x00ed..0x0130): Verified XDATA defaults (replaces ?C_INITSEG) --- */
+    ec_init_xdata_defaults();
+
+    /* --- Range 3 (0x0200..0x0370): Warm/cold boot entry & main superloop --- */
+    ec_warm_boot_entry();
 }
 
 void main(void)

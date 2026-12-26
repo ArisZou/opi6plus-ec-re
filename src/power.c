@@ -50,6 +50,25 @@ extern void OS_WGPIO(uint8_t pin_id, uint8_t value) BANKED;
 extern void pwm_set_duty_pct(uint8_t channel, uint8_t duty_pct) BANKED;
 extern uint16_t swap_u16_bytes(uint16_t val) BANKED;
 
+/* Cross-bank power sequence step targets (BANK1 gpio.c, BANK2 pmic.c & battery.c) */
+extern uint8_t gpio_stage_check_alw_pg_a4(void) BANKED;
+extern uint8_t gpio_stage_board_id_check_a5(void) BANKED;
+extern uint8_t gpio_stage_mark_a7(void) BANKED;
+extern uint8_t gpio_stage_check_slp3_slp5_a8(void) BANKED;
+extern uint8_t gpio_stage_check_s0_pg_ad(void) BANKED;
+extern uint8_t gpio_stage_mark_b0(void) BANKED;
+extern uint8_t gpio_stage_check_alw_pg_d4(void) BANKED;
+extern uint8_t gpio_stage_board_id_check_d6(void) BANKED;
+extern uint8_t gpio_stage_pulse_seq_d7(void) BANKED;
+extern uint8_t gpio_stage_check_slp3_slp5_d8(void) BANKED;
+extern uint8_t gpio_stage_assert_j7_d0_d9(void) BANKED;
+extern uint8_t gpio_stage_check_s0_pg_dc(void) BANKED;
+extern uint8_t enter_charge_mode(void) BANKED;
+extern uint8_t pmic_set_stage_ab(void) BANKED;
+extern uint8_t pmic_update_sku_enter_s0(void) BANKED;
+extern uint8_t pmic_update_sku_exit_s0(void) BANKED;
+extern uint8_t pmic_enable_rails_ok_d13a(void) BANKED;
+
 /* --- Forward declarations (within power.c) --- */
 void cix_function_init(void);
 void led_blink_update(void);
@@ -521,6 +540,30 @@ uint8_t power_seq_step_a2(void)
     return 1U;
 }
 
+/* Original: BANK0::cd74 (9 bytes) */
+uint8_t power_seq_step_a3(void)
+{
+    ITE_GPIO_GPDRH |= GPDRH_RAIL_EN_BIT5;
+    g_pwr_seq_stage = 0xa3U;
+    return 1U;
+}
+
+/* Original: BANK0::ce89 (9 bytes; absorbs d753, d695) */
+uint8_t power_seq_step_a9(void)
+{
+    ITE_GPIO_GPDRJ |= GPDRJ_SHUTDOWN_BIT7;
+    ITE_GPIO_GPDRD |= GPDRD_SHUTDOWN_BIT0;
+    g_pwr_seq_stage = 0xa9U;
+    return 1U;
+}
+
+/* Original: BANK0::ce92 (6 bytes) */
+uint8_t power_seq_step_aa(void)
+{
+    g_pwr_seq_stage = 0xaaU;
+    return 1U;
+}
+
 uint8_t power_seq_step_d1(void)
 {
     ITE_GPIO_GPDRH &= (uint8_t)~GPDRH_RAIL_EN_BIT5;
@@ -539,6 +582,13 @@ uint8_t power_seq_step_d3(void)
 {
     ITE_GPIO_GPDRH |= GPDRH_RAIL_EN_BIT5;
     g_pwr_seq_stage = 0xd3U;
+    return 1U;
+}
+
+/* Original: BANK0::cff3 (6 bytes) */
+uint8_t power_seq_step_d5(void)
+{
+    g_pwr_seq_stage = 0xd5U;
     return 1U;
 }
 
@@ -588,16 +638,94 @@ uint8_t check_dram_pwr_ok(void)
 }
 
 /* --------------------------------------------------------------------------
- * pwr_seq_call_step
- * Helper to invoke a 6-byte ROM pwr_seq_entry_t function pointer (Keil big-endian).
+ * Decoded power sequence tables (was ROM 0x3f43, 0x3fc7, 0x4015)
+ * Uses step-ID enums + switch dispatch so SDCC emits __sdcc_banked_call
+ * automatically for BANK1 (gpio.c) and BANK2 (pmic.c / battery.c) targets.
  * -------------------------------------------------------------------------- */
-typedef uint8_t (*pwr_seq_step_fn_t)(void);
+static const __code pwr_seq_entry_t g_pwr_seq_ac_tbl[PWR_SEQ_AC_COUNT] = {
+    { PWR_STEP_A1,            40U, 1U },
+    { PWR_STEP_A2,             0U, 1U },
+    { PWR_STEP_A3,             0U, 1U },
+    { PWR_STEP_ALW_PG_A4,     20U, 1U },
+    { PWR_STEP_BOARD_ID_A5,    0U, 1U },
+    { PWR_STEP_ENTER_CHARGE,  20U, 1U },
+    { PWR_STEP_MARK_A7,        0U, 1U },
+    { PWR_STEP_SLP_A8,        20U, 1U },
+    { PWR_STEP_A9,            10U, 1U },
+    { PWR_STEP_AA,             0U, 1U },
+    { PWR_STEP_PMIC_AB,        0U, 1U },
+    { PWR_STEP_PMIC_ENTER_S0, 20U, 1U },
+    { PWR_STEP_S0_PG_AD,       0U, 1U },
+    { PWR_STEP_MARK_B0,        0U, 1U }
+};
 
+static const __code pwr_seq_entry_t g_pwr_seq_dc_tbl[PWR_SEQ_DC_COUNT] = {
+    { PWR_STEP_DC_ON_CHECK,    0U, 1U },
+    { PWR_STEP_D1,            40U, 1U },
+    { PWR_STEP_D2,             0U, 1U },
+    { PWR_STEP_D3,             0U, 1U },
+    { PWR_STEP_ALW_PG_D4,     20U, 1U },
+    { PWR_STEP_D5,             0U, 1U },
+    { PWR_STEP_BOARD_ID_D6,   20U, 1U },
+    { PWR_STEP_PULSE_D7,       0U, 1U },
+    { PWR_STEP_SLP_D8,        20U, 1U },
+    { PWR_STEP_ASSERT_D9,     10U, 1U },
+    { PWR_STEP_DRAM_PWR_OK,    0U, 1U },
+    { PWR_STEP_PMIC_EXIT_S0,  20U, 1U },
+    { PWR_STEP_S0_PG_DC,       0U, 1U }
+};
+
+static const __code pwr_seq_entry_t g_pwr_seq_g3_to_s0_tbl[PWR_SEQ_G3_TO_S0_COUNT] = {
+    { PWR_STEP_D2,             0U, 1U },
+    { PWR_STEP_D3,             0U, 1U },
+    { PWR_STEP_ALW_PG_D4,     20U, 1U },
+    { PWR_STEP_D5,             0U, 1U },
+    { PWR_STEP_BOARD_ID_D6,   20U, 1U },
+    { PWR_STEP_PULSE_D7,       0U, 1U },
+    { PWR_STEP_SLP_D8,        20U, 0U },
+    { PWR_STEP_ASSERT_D9,     10U, 1U },
+    { PWR_STEP_DRAM_PWR_OK,    0U, 1U },
+    { PWR_STEP_PMIC_RAILS_OK,  0U, 1U },
+    { PWR_STEP_S0_PG_DC,       0U, 1U }
+};
+
+/* --------------------------------------------------------------------------
+ * pwr_seq_call_step
+ * Switch-dispatches a power sequence step ID to its live C handler.
+ * -------------------------------------------------------------------------- */
 static uint8_t pwr_seq_call_step(const __code pwr_seq_entry_t *entry)
 {
-    uint16_t fn_addr = ((uint16_t)entry->fn_addr_hi << 8) | entry->fn_addr_lo;
-    pwr_seq_step_fn_t fn = (pwr_seq_step_fn_t)fn_addr;
-    return fn();
+    switch ((pwr_seq_step_id_t)entry->step_id) {
+    case PWR_STEP_A1:            return power_seq_step_a1();
+    case PWR_STEP_A2:            return power_seq_step_a2();
+    case PWR_STEP_A3:            return power_seq_step_a3();
+    case PWR_STEP_ALW_PG_A4:     return gpio_stage_check_alw_pg_a4();
+    case PWR_STEP_BOARD_ID_A5:   return gpio_stage_board_id_check_a5();
+    case PWR_STEP_ENTER_CHARGE:  return enter_charge_mode();
+    case PWR_STEP_MARK_A7:       return gpio_stage_mark_a7();
+    case PWR_STEP_SLP_A8:        return gpio_stage_check_slp3_slp5_a8();
+    case PWR_STEP_A9:            return power_seq_step_a9();
+    case PWR_STEP_AA:            return power_seq_step_aa();
+    case PWR_STEP_PMIC_AB:       return pmic_set_stage_ab();
+    case PWR_STEP_PMIC_ENTER_S0: return pmic_update_sku_enter_s0();
+    case PWR_STEP_S0_PG_AD:      return gpio_stage_check_s0_pg_ad();
+    case PWR_STEP_MARK_B0:       return gpio_stage_mark_b0();
+    case PWR_STEP_DC_ON_CHECK:   return dc_power_on_check();
+    case PWR_STEP_D1:            return power_seq_step_d1();
+    case PWR_STEP_D2:            return power_seq_step_d2();
+    case PWR_STEP_D3:            return power_seq_step_d3();
+    case PWR_STEP_ALW_PG_D4:     return gpio_stage_check_alw_pg_d4();
+    case PWR_STEP_D5:            return power_seq_step_d5();
+    case PWR_STEP_BOARD_ID_D6:   return gpio_stage_board_id_check_d6();
+    case PWR_STEP_PULSE_D7:      return gpio_stage_pulse_seq_d7();
+    case PWR_STEP_SLP_D8:        return gpio_stage_check_slp3_slp5_d8();
+    case PWR_STEP_ASSERT_D9:     return gpio_stage_assert_j7_d0_d9();
+    case PWR_STEP_DRAM_PWR_OK:   return check_dram_pwr_ok();
+    case PWR_STEP_PMIC_EXIT_S0:  return pmic_update_sku_exit_s0();
+    case PWR_STEP_PMIC_RAILS_OK: return pmic_enable_rails_ok_d13a();
+    case PWR_STEP_S0_PG_DC:      return gpio_stage_check_s0_pg_dc();
+    default:                     return 1U;
+    }
 }
 
 /* --------------------------------------------------------------------------
@@ -606,26 +734,23 @@ static uint8_t pwr_seq_call_step(const __code pwr_seq_entry_t *entry)
  * Absorbs Keil C51 outlined fragments:
  *   BANK0::d69c, d6a5, d6a8, d727, d731, d770, d774, d77a, d795, d7d2
  * -------------------------------------------------------------------------- */
-void power_seq_sx_to_s0(const __code pwr_seq_entry_t *table, uint8_t table_bytes, const char *label)
+void power_seq_sx_to_s0(const __code pwr_seq_entry_t *table, uint8_t step_count, const char *label)
 {
-    uint8_t step_count = (uint8_t)(table_bytes / sizeof(pwr_seq_entry_t));
     uint8_t step = 0U;
-    uint16_t entry_delay;
-    uint16_t step_delay;
 
+    g_tmr0_countdown_a = 0U;
     while (step < step_count) {
-        entry_delay = ((uint16_t)table[step].delay_hi << 8) | table[step].delay_lo;
         if (table[step].is_check == 0U) {
-            if (entry_delay == 0U) {
-                step_delay = entry_delay;
+            if (g_tmr0_countdown_a == 0U) {
+                g_tmr0_countdown_a = table[step].delay_ms;
                 (void)pwr_seq_call_step(&table[step]);
                 ec_log_printf(1U, "%s Sx->S0 :%bd\n", label, step);
                 step++;
             }
-        } else if (entry_delay == 0U) {
+        } else if (g_tmr0_countdown_a == 0U) {
             if (pwr_seq_call_step(&table[step]) == 1U) {
                 ec_log_printf(1U, "%s Sx->S0 Check :%bd\n", label, step);
-                step_delay = entry_delay;
+                g_tmr0_countdown_a = table[step].delay_ms;
                 step++;
             }
         }
@@ -703,9 +828,9 @@ void check_power_on_reason(void)
     }
 
     if (reason == PWR_REASON_AC) {
-        power_seq_sx_to_s0(g_pwr_seq_ac_tbl, (uint8_t)(PWR_SEQ_AC_COUNT * sizeof(pwr_seq_entry_t)), "AC");
+        power_seq_sx_to_s0(g_pwr_seq_ac_tbl, PWR_SEQ_AC_COUNT, "AC");
     } else if (reason == PWR_REASON_DC) {
-        power_seq_sx_to_s0(g_pwr_seq_dc_tbl, (uint8_t)(PWR_SEQ_DC_COUNT * sizeof(pwr_seq_entry_t)), "DC");
+        power_seq_sx_to_s0(g_pwr_seq_dc_tbl, PWR_SEQ_DC_COUNT, "DC");
     }
 
     g_sys_power_state = PWR_STATE_S0;
@@ -828,9 +953,7 @@ void ec_power_state_handler(void)
 
         if ((g_pwr_flags & PWR_FLAG_G3_RESUME_REQ) != 0U) {
             g_pwr_flags &= (uint8_t)~PWR_FLAG_G3_RESUME_REQ;
-            power_seq_sx_to_s0(g_pwr_seq_g3_to_s0_tbl,
-                               (uint8_t)(PWR_SEQ_G3_TO_S0_COUNT * sizeof(pwr_seq_entry_t)),
-                               "G3->S0");
+            power_seq_sx_to_s0(g_pwr_seq_g3_to_s0_tbl, PWR_SEQ_G3_TO_S0_COUNT, "G3->S0");
             g_sys_power_state = PWR_STATE_S0;
         }
         break;
