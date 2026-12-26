@@ -1,0 +1,539 @@
+/*
+ * fan_thermal.c - Fan PWM, tachometer, PID loop, thermal T-state hysteresis,
+ * and PVT temperature polling for the Orange Pi 6 Plus EC (ITE IT5570E).
+ *
+ * All 26 functions currently grouped under "fan_thermal" in tools/subsystem_map.json
+ * are accounted for below (including compiler-outlined helper fragments absorbed
+ * back into their parent C expressions, plus two PS/2->HID routines pending
+ * reclassification to kbc_hid.c).
+ */
+
+#include "sdcc_compat.h"
+#include "it5570_mmio.h"
+#include "ec_globals.h"
+
+/* --- External subsystem declarations (typed wrappers; no raw bank labels) --- */
+extern void pwm_set_duty_pct(uint8_t channel, uint8_t duty_pct);
+extern void pwm_set_clock_sel(uint8_t channel, uint8_t mode);
+extern void pwm_set_prescaler(uint8_t group, uint16_t divider);
+extern void pwm_set_cycle_time(uint8_t group, uint8_t ctr_value);
+extern void pwm_set_frequency(uint8_t channel, uint32_t freq_hz);
+extern void pwm_disable_channel(uint8_t channel);
+
+extern void ec_log_printf(uint8_t enable, const char *fmt, ...);
+extern void delay_loops(uint16_t count);
+extern uint8_t smbus_csu_write_cmd(uint8_t channel, uint8_t addr, uint8_t *buf, uint16_t len);
+extern uint8_t rCsuPM(uint16_t *out_value);
+
+extern float adc_read_temp_channel(uint8_t channel);
+extern void ec_backup_regs_sync(uint32_t code_value);
+extern void ite_etwd_watchdog_init(uint32_t timeout_ms);
+extern void ec_power_state_handler(void);
+extern void bat_poll_status_and_protect(void);
+extern void bat_refresh_pm_state(void);
+extern void wPM_reg(uint8_t reg_addr);
+extern uint8_t kbc_scancode_fifo_pop(void);
+
+/* --- Subsystem constants --- */
+#define FAN_PWM_CH0                0U
+#define FAN_PWM_CH2                2U
+#define FAN_TACH_RPM_NUMERATOR     2156250UL /* 0x0020e6da */
+#define FAN_TACH_OVERFLOW          0xffffU
+#define FAN_RPM_MIN_CLAMP          2500U     /* 0x09c4 */
+#define FAN_RPM_MAX_CLAMP          5500U     /* 0x157c */
+#define FAN_RPM_DUTY_DIVISOR       21U       /* 0x15 */
+#define FAN_PID_DEADBAND_RPM       50        /* 0x32 */
+#define FAN_THERMTRIP_TEMP_C       85        /* 0x55 */
+#define FAN_TEMP_CHANNEL_COUNT     6U
+#define FAN_TSTATE_COUNT           7U
+#define HID_KEY_BUF_LEN            6U
+
+/* --------------------------------------------------------------------------
+ * fan0_pwm_init
+ * Original: BANK0::caea (63 bytes, previously fan_b0_caea)
+ * -------------------------------------------------------------------------- */
+void fan0_pwm_init(void)
+{
+    pwm_set_duty_pct(FAN_PWM_CH0, 50U);
+    pwm_set_clock_sel(FAN_PWM_CH0, 0U);
+    pwm_set_prescaler(FAN_PWM_CH0, 1U);
+    pwm_set_cycle_time(FAN_PWM_CH0, 0xffU);
+    pwm_set_frequency(FAN_PWM_CH0, 10000UL);
+    pwm_disable_channel(FAN_PWM_CH0);
+    ITE_PWM_DCR0 = 0U;
+    ITE_GPIO_GPDRA &= (uint8_t)~0x02U;
+}
+
+/* --------------------------------------------------------------------------
+ * fan1_pwm_init
+ * Original: BANK1::c315 (48 bytes, previously fan_b1_c315)
+ * -------------------------------------------------------------------------- */
+void fan1_pwm_init(void)
+{
+    pwm_set_duty_pct(FAN_PWM_CH2, 50U);
+    pwm_set_clock_sel(FAN_PWM_CH2, 2U);
+    pwm_set_prescaler(FAN_PWM_CH2, 1U);
+    pwm_set_cycle_time(FAN_PWM_CH2, 0xffU);
+    pwm_disable_channel(FAN_PWM_CH2);
+    ITE_PWM_DCR2 = 0U;
+    ITE_PWM_1824 &= (uint8_t)~0x04U;
+}
+
+/* --------------------------------------------------------------------------
+ * fan_get_pwm_duty
+ * Original: BANK1::c3af (6 bytes)
+ * -------------------------------------------------------------------------- */
+uint8_t fan_get_pwm_duty(void)
+{
+    return ITE_PWM_DCR2;
+}
+
+/* --------------------------------------------------------------------------
+ * fan_set_pwm_duty
+ * Original: BANK1::c3b5 (6 bytes)
+ * -------------------------------------------------------------------------- */
+void fan_set_pwm_duty(uint8_t duty)
+{
+    ITE_PWM_DCR2 = duty;
+}
+
+/* --------------------------------------------------------------------------
+ * fan_read_tach_rpm
+ * Original: BANK1::c345 (106 bytes)
+ * -------------------------------------------------------------------------- */
+uint16_t fan_read_tach_rpm(void)
+{
+    uint8_t hi = ITE_PWM_F1TMRR;
+    uint8_t lo = ITE_PWM_F1TLRR;
+    uint16_t tach_count = ((uint16_t)hi << 8) | lo;
+
+    if (tach_count == 0U) {
+        return 0U;
+    }
+    if (tach_count >= FAN_TACH_OVERFLOW) {
+        return FAN_TACH_OVERFLOW;
+    }
+    return (uint16_t)(FAN_TACH_RPM_NUMERATOR / (uint32_t)tach_count);
+}
+
+/* --------------------------------------------------------------------------
+ * os_set_fan_duty
+ * Original: BANK1::c3bb (155 bytes)
+ * -------------------------------------------------------------------------- */
+void os_set_fan_duty(uint16_t target_rpm)
+{
+    uint16_t duty_raw;
+    uint8_t duty;
+
+    if (target_rpm >= FAN_RPM_MAX_CLAMP) {
+        target_rpm = FAN_RPM_MAX_CLAMP;
+    }
+    if (target_rpm < FAN_RPM_MIN_CLAMP) {
+        target_rpm = FAN_RPM_MIN_CLAMP;
+    }
+
+    duty_raw = target_rpm / FAN_RPM_DUTY_DIVISOR;
+    duty = (duty_raw >= 0x00ffU) ? 0xffU : (uint8_t)duty_raw;
+
+    ec_log_printf(1U, "OS set duty(%bx) %04x.\n", duty, duty_raw);
+    fan_set_pwm_duty(duty);
+}
+
+/* --------------------------------------------------------------------------
+ * fan_pid_set_duty
+ * Original: BANK1::c456 (353 bytes)
+ * Absorbs Keil C51 outlined fragments:
+ *   BANK1::c5b7, BANK1::c5ba, BANK1::c5cc, BANK1::c5cd, BANK1::c5d9, BANK1::c5e4
+ * -------------------------------------------------------------------------- */
+void fan_pid_set_duty(void)
+{
+    uint16_t cur_rpm;
+    int16_t rpm_err;
+    int16_t abs_err;
+    int16_t scaled_err;
+    int16_t err_mag;
+    uint8_t duty = 0U;
+    int8_t prop_term = 0;
+
+    if (g_fan_pid_enable != 1U) {
+        return;
+    }
+
+    cur_rpm = fan_read_tach_rpm();
+    g_fan_measured_rpm_u32 = (uint32_t)cur_rpm;
+    if (g_fan_target_rpm == 0UL) {
+        return;
+    }
+
+    rpm_err = (int16_t)g_fan_target_rpm - (int16_t)cur_rpm;
+    abs_err = (rpm_err < 0) ? (int16_t)(-rpm_err) : rpm_err;
+    if (abs_err < FAN_PID_DEADBAND_RPM) {
+        return;
+    }
+
+    if (cur_rpm < FAN_RPM_MIN_CLAMP) {
+        prop_term = 0;
+    } else {
+        scaled_err = rpm_err / 100;
+        err_mag = (scaled_err < 0) ? (int16_t)(-rpm_err) : rpm_err;
+        prop_term = (int8_t)((err_mag / 100) * 2);
+    }
+
+    duty = fan_get_pwm_duty();
+    if (g_fan_target_rpm >= (uint32_t)cur_rpm) {
+        duty = (duty >= 0xffU) ? 0xffU : (uint8_t)(duty + 1U);
+        if (((int16_t)duty + (int16_t)prop_term) >= 255) {
+            duty = 0xffU;
+        } else {
+            duty = (uint8_t)(duty + (uint8_t)prop_term);
+        }
+    } else {
+        duty = (duty == 0U) ? 0U : (uint8_t)(duty - 1U);
+        if (((int16_t)duty - (int16_t)prop_term) >= 0) {
+            duty = (uint8_t)(duty - (uint8_t)prop_term);
+        }
+    }
+
+    fan_set_pwm_duty(duty);
+    ec_log_printf(1U,
+                  "target rpm is %ld, current rpm is %d, pid set duty is 0x%bx, P:%bd\n",
+                  g_fan_target_rpm, cur_rpm, duty, prop_term);
+}
+
+/* --------------------------------------------------------------------------
+ * rPVT_TEMP
+ * Original: BANK1::c6ef (162 bytes)
+ * Returns Q8.8 fixed-point temperature (integer deg C in high byte).
+ * -------------------------------------------------------------------------- */
+uint16_t rPVT_TEMP(void)
+{
+    uint8_t cmd_buf[2] = { 0x00U, 0x20U };
+    uint16_t sample = 0U;
+
+    if (smbus_csu_write_cmd(2U, 0x08U, cmd_buf, 2U) != 1U) {
+        ec_log_printf(1U, "rPVT_TEMP w fail!\n");
+    }
+
+    delay_loops(1000U);
+
+    if (rCsuPM(&sample) == 1U) {
+        g_pvt_temp_raw = sample;
+        if ((sample >> 8) != 0U) {
+            g_pvt_temp_cached = sample;
+            return sample;
+        }
+    }
+
+    return g_pvt_temp_cached;
+}
+
+/* --------------------------------------------------------------------------
+ * fan_control_tick
+ * Original: BANK0::cc8b (54 bytes, previously fan_b0_cc8b)
+ * -------------------------------------------------------------------------- */
+void fan_control_tick(void)
+{
+    uint8_t prev_tick;
+
+    if (g_charge_mode_flag == 0U) {
+        ec_power_state_handler();
+    }
+
+    if ((g_fan_ctrl_tick_div & 0x01U) == 0U) {
+        if ((g_sys_power_state == 1U) || (g_sys_power_state == 2U)) {
+            fan_set_pwm_duty(0U);
+        } else {
+            fan_pid_set_duty();
+        }
+    }
+
+    prev_tick = g_fan_ctrl_tick_div;
+    g_fan_ctrl_tick_div = (uint8_t)(prev_tick + 1U);
+    if (prev_tick >= 10U) {
+        g_fan_ctrl_tick_div = 0U;
+    }
+}
+
+/* --------------------------------------------------------------------------
+ * thermal_update_tstate
+ * Original: BANK0::e4d1 (181 bytes)
+ * Absorbs Keil C51 outlined helpers: BANK0::e95b, BANK0::e967
+ * -------------------------------------------------------------------------- */
+uint8_t thermal_update_tstate(uint8_t temp_c)
+{
+    uint8_t idx;
+    uint8_t prev_temp = g_thermal_prev_temp;
+
+    if (temp_c != prev_temp) {
+        if (temp_c > prev_temp) {
+            for (idx = 0U; idx < FAN_TSTATE_COUNT; idx++) {
+                if (temp_c < g_fan_temp_hi_thresh[idx]) {
+                    g_thermal_next_tstate = idx;
+                    if (idx < g_thermal_prev_tstate) {
+                        g_thermal_next_tstate = g_thermal_prev_tstate;
+                    }
+                    break;
+                }
+            }
+        } else {
+            for (idx = 0U; idx < FAN_TSTATE_COUNT; idx++) {
+                if (temp_c < g_fan_temp_lo_thresh[idx]) {
+                    g_thermal_next_tstate = idx;
+                    if (idx > g_thermal_prev_tstate) {
+                        g_thermal_next_tstate = g_thermal_prev_tstate;
+                    }
+                    break;
+                }
+            }
+        }
+
+        ec_log_printf(1U,
+                      "TState from %bd to %bd, temp from %bd to %bd.\n",
+                      g_thermal_prev_tstate,
+                      g_thermal_next_tstate,
+                      g_thermal_prev_temp,
+                      temp_c);
+
+        g_thermal_prev_temp = temp_c;
+        g_thermal_prev_tstate = g_thermal_next_tstate;
+    }
+
+    g_fan_active_tstate = g_thermal_next_tstate;
+    return g_thermal_next_tstate;
+}
+
+/* --------------------------------------------------------------------------
+ * fan_control_update
+ * Original: BANK0::e586 (624 bytes)
+ * Absorbs Keil C51 outlined helpers:
+ *   BANK0::e90b, BANK0::e90f, BANK0::e940, BANK0::e94e
+ * -------------------------------------------------------------------------- */
+void fan_control_update(void)
+{
+    uint8_t ch;
+    uint8_t idx;
+    uint8_t new_tstate;
+    int16_t ch_temp;
+    int16_t max_temp = 0;
+    uint16_t cur_rpm;
+
+    for (ch = 0U; ch < FAN_TEMP_CHANNEL_COUNT; ch++) {
+        g_temp_sensor_filtered[ch] = adc_read_temp_channel(ch);
+        ch_temp = (int16_t)g_temp_sensor_filtered[ch];
+        g_temp_channel_c[ch] = (uint8_t)ch_temp;
+        if (ch_temp > max_temp) {
+            max_temp = ch_temp;
+        }
+    }
+
+    if (g_temp_override_deg_c != 0U) {
+        max_temp = (int16_t)g_temp_override_deg_c;
+    }
+
+    if (max_temp >= FAN_THERMTRIP_TEMP_C) {
+        ITE_GPIO_GPDRI |= 0x80U;
+        ec_log_printf(1U, "EC output thermtrip trigger.\n");
+        ec_backup_regs_sync(2UL);
+        ite_etwd_watchdog_init(1000UL);
+    } else {
+        ITE_GPIO_GPDRI &= (uint8_t)~0x80U;
+    }
+
+    g_pvt_temp_deg_c = (uint8_t)(rPVT_TEMP() >> 8);
+    ec_log_printf(1U, "MY EC FAN Step: %bd.\n", g_fan_active_tstate);
+    ec_log_printf(1U, "MY EC See Temperature: %bd.\n", g_pvt_temp_deg_c);
+    ec_log_printf(1U, "MY EC Set PWM Duty: %bd.\n", g_fan_active_duty_pct);
+
+    cur_rpm = fan_read_tach_rpm();
+    g_fan_last_rpm = cur_rpm;
+    ec_log_printf(1U, "MY EC Get FAN Speed RPM: %d.\n", cur_rpm);
+    ec_log_printf(1U, "Current fan rpm is %d.\n", fan_read_tach_rpm());
+
+    if (g_fan_manual_override_en == 1U) {
+        pwm_set_duty_pct(FAN_PWM_CH2, g_fan_manual_override_pct);
+        return;
+    }
+
+    if (g_fan_mode_curr != g_fan_mode_prev) {
+        ec_log_printf(1U,
+                      "Switch from %s to %s mode.\n",
+                      g_fan_mode_names[g_fan_mode_prev],
+                      g_fan_mode_names[g_fan_mode_curr]);
+        g_fan_mode_prev = g_fan_mode_curr;
+        g_tstate_curr = 0U;
+    }
+
+    switch ((fan_mode_t)g_fan_mode_curr) {
+    case FAN_MODE_MANUAL:
+        break;
+
+    case FAN_MODE_AUTO:
+    case FAN_MODE_NORMAL:
+        new_tstate = thermal_update_tstate(g_pvt_temp_deg_c);
+        if (new_tstate != g_tstate_curr) {
+            for (idx = 0U; idx < FAN_TSTATE_COUNT; idx++) {
+                if (new_tstate == g_tstate_table_7x3[idx].state) {
+                    ec_log_printf(1U,
+                                  "TState from %bd to %bd, duty:%bd, rpm:%bd.\n",
+                                  g_tstate_curr,
+                                  g_tstate_table_7x3[idx].state,
+                                  g_tstate_table_7x3[idx].duty_pct,
+                                  g_tstate_table_7x3[idx].rpm_scaled);
+                    g_fan_pid_enable = 0U;
+                    pwm_set_duty_pct(FAN_PWM_CH2, g_tstate_table_7x3[idx].duty_pct);
+                    g_fan_active_duty_pct = g_tstate_table_7x3[idx].duty_pct;
+                }
+            }
+            g_tstate_curr = new_tstate;
+        }
+        break;
+
+    case FAN_MODE_MUTE:
+        pwm_set_duty_pct(FAN_PWM_CH2, 0U);
+        break;
+
+    case FAN_MODE_PERFORMANCE:
+        pwm_set_duty_pct(FAN_PWM_CH2, 100U);
+        break;
+
+    default:
+        break;
+    }
+}
+
+/* --------------------------------------------------------------------------
+ * fan_rpm_poll_tick
+ * Original: BANK0::ccc1 (81 bytes)
+ * -------------------------------------------------------------------------- */
+void fan_rpm_poll_tick(void)
+{
+    uint16_t rpm;
+
+    g_fan_div5++;
+    if ((g_fan_div5 % 5U) != 0U) {
+        return;
+    }
+
+    g_fan_div5 = 0U;
+    g_fan_div12++;
+    bat_poll_status_and_protect();
+    fan_control_update();
+
+    if (g_fan_div12 == 4U) {
+        bat_refresh_pm_state();
+        wPM_reg(6U);
+    } else if (g_fan_div12 == 5U) {
+        rpm = fan_read_tach_rpm();
+        ec_log_printf(1U, "Current fan rpm is %d.\n", rpm);
+    } else if (g_fan_div12 >= 12U) {
+        g_fan_div12 = 0U;
+    }
+}
+
+/* --------------------------------------------------------------------------
+ * hid_key_buffer_update
+ * Original: COMMON::1453 (124 bytes; grouped with fan_thermal in subsystem_map.json,
+ * semantically belongs to kbc_hid.c)
+ * -------------------------------------------------------------------------- */
+uint8_t hid_key_buffer_update(uint8_t is_release, uint8_t usage)
+{
+    uint8_t idx;
+
+    if (is_release == 1U) {
+        for (idx = 0U; idx < HID_KEY_BUF_LEN; idx++) {
+            if (g_hid_key_buffer[idx] == usage) {
+                g_hid_key_buffer[idx] = 0U;
+            }
+        }
+        return 1U;
+    }
+
+    for (idx = 0U; idx < HID_KEY_BUF_LEN; idx++) {
+        if (g_hid_key_buffer[idx] == usage) {
+            return 1U;
+        }
+    }
+
+    for (idx = 0U; idx < HID_KEY_BUF_LEN; idx++) {
+        if (g_hid_key_buffer[idx] == 0U) {
+            g_hid_key_buffer[idx] = usage;
+            return 1U;
+        }
+    }
+
+    return 0U;
+}
+
+/* --------------------------------------------------------------------------
+ * ps2_translate_scancode
+ * Original: COMMON::14cf (190 bytes, previously fan_c_14cf; grouped with fan_thermal
+ * in subsystem_map.json, semantically belongs to kbc_hid.c)
+ * -------------------------------------------------------------------------- */
+uint8_t ps2_translate_scancode(uint8_t scancode)
+{
+    uint8_t usage;
+    uint8_t meta;
+    uint8_t report_type;
+    uint8_t is_release;
+
+    if (scancode == 0xe0U) {
+        scancode = kbc_scancode_fifo_pop();
+        if (scancode == 0xf0U) {
+            scancode = kbc_scancode_fifo_pop();
+            usage = g_ps2_ext_to_hid_tbl[scancode];
+            if (usage == 0U) {
+                return 0U;
+            }
+            meta = g_ps2_ext_meta_tbl[scancode];
+            report_type = (uint8_t)(meta >> 4);
+            meta &= 0x0fU;
+            if (report_type == 0x0fU) {
+                return 0U;
+            }
+            if (report_type == 0x0cU) {
+                g_hid_ext_key_usage = 0U;
+                g_hid_ext_key_meta = 0U;
+                return 0x0cU;
+            }
+            if (report_type == 0x07U) {
+                hid_key_buffer_update(1U, usage);
+            }
+            return 0x07U;
+        }
+
+        usage = g_ps2_ext_to_hid_tbl[scancode];
+        if (usage == 0U) {
+            return 0U;
+        }
+        meta = g_ps2_ext_meta_tbl[scancode];
+        report_type = (uint8_t)(meta >> 4);
+        meta &= 0x0fU;
+        if (report_type == 0x0fU) {
+            return 0x0fU;
+        }
+        if (report_type == 0x0cU) {
+            g_hid_ext_key_usage = usage;
+            g_hid_ext_key_meta = meta;
+            return 0x0cU;
+        }
+        if (report_type == 0x07U) {
+            hid_key_buffer_update(0U, usage);
+        }
+        return 0x07U;
+    }
+
+    if (scancode == 0xf0U) {
+        scancode = kbc_scancode_fifo_pop();
+        usage = g_ps2_std_to_hid_tbl[scancode];
+        is_release = 1U;
+    } else {
+        usage = g_ps2_std_to_hid_tbl[scancode];
+        if (usage == 0U) {
+            return 0U;
+        }
+        is_release = 0U;
+    }
+
+    hid_key_buffer_update(is_release, usage);
+    return 0x07U;
+}

@@ -1,0 +1,468 @@
+/*
+ * ec_misc.c — Early EC startup/init, ROM SPI flash helpers, and misc state
+ *
+ * Rewritten cleanly for SDCC 4.6.0 (--model-large --std-c99) from
+ * Orange Pi 6 Plus EC firmware (ITE IT5570E, ec_fw.bin).
+ *
+ * Original functions covered:
+ *   - common:0c1e (ec_state_table_lookup, 52B)
+ *   - common:27c1 (ec_timers01_init, 30B)
+ *   - common:2869 (ec_hw_iram_init, 87B)
+ *   - common:28c0 (ec_flag_iram_clear, 14B)
+ *   - common:28cf (ec_early_init, 25B)
+ *   - common:28e1 (ec_ram_zero_init, 49B)
+ *   - bank0:875f  (spi_flash_select_rom_handler, 34B)
+ *   - bank0:883a  (spi_rom_call_tramp, 50B)
+ *   - bank0:8899  (spi_flash_set_cmd_addr, 35B)
+ *   - bank0:8bc1  (spi_flash_program_page, 49B)
+ *   - bank0:9ffb  (ec_state_flag_tick, 37B)
+ *   - bank0:be39  (ec_any_flag_active, 53B)
+ *   - bank0:c25a  (ec_mode_set_slot, 166B)
+ *   - bank0:c300  (ec_mode_get_slot, 85B)
+ *   - bank0:c7c8  (spi_rom_call_setup, 57B)
+ *   - bank0:f2d8  (flash_backup_read_byte, 46B; absorbs bank0:8ba0)
+ *   - bank0:f2e5  (flash_backup_erase_sector, 56B)
+ *   - bank0:f31d  (flash_backup_write_byte, 54B)
+ *
+ * Note: flash_backup_read_byte and flash_backup_write_byte match the extern
+ * declarations in src/power.c.
+ */
+
+#include "sdcc_compat.h"
+#include "it5570_mmio.h"
+#include "ec_globals.h"
+
+/* --- 8051 core timer & interrupt SFR/SBIT definitions --- */
+SFR_AT(SFR_TMOD,           0x89);
+SFR_AT(SFR_TL0,            0x8a);
+SFR_AT(SFR_TL1,            0x8b);
+SFR_AT(SFR_TH0,            0x8c);
+SFR_AT(SFR_TH1,            0x8d);
+
+SBIT_AT(SBIT_TR0,          0x8c); /* TCON.4 */
+SBIT_AT(SBIT_TF0,          0x8d); /* TCON.5 */
+SBIT_AT(SBIT_TR1,          0x8e); /* TCON.6 */
+SBIT_AT(SBIT_TF1,          0x8f); /* TCON.7 */
+SBIT_AT(SBIT_ET0,          0xa9); /* IE.1 */
+SBIT_AT(SBIT_ET1,          0xab); /* IE.3 */
+SBIT_AT(SBIT_EA,           0xaf); /* IE.7 */
+
+/* --- Hardware / ROM dispatch registers --- */
+#define EC_XDATA_BOOT_MODE        XDATA_REG(uint8_t, 0x008f)
+#define EC_SPI_ROM_CMD            XDATA_REG(uint8_t, 0x0098)
+#define EC_SPI_ROM_ADDR_HI        XDATA_REG(uint8_t, 0x0095)
+#define EC_SPI_ROM_ADDR_MID       XDATA_REG(uint8_t, 0x0096)
+#define EC_SPI_ROM_ADDR_LO        XDATA_REG(uint8_t, 0x0097)
+#define EC_SPI_FLASH_ID_MANUF     XDATA_REG(uint8_t, 0x009d)
+#define EC_SPI_FLASH_ID_DEV       XDATA_REG(uint8_t, 0x009e)
+#define EC_SPI_PAGE_BUF_0         XDATA_REG(uint8_t, 0x8200)
+
+#define EC_SMFI_FB_CTRL           XDATA_REG(uint8_t, 0x103e)
+#define EC_SMFI_FB_BANK           XDATA_REG(uint8_t, 0x103d)
+#define EC_SMFI_FB_MID            XDATA_REG(uint8_t, 0x103c)
+#define EC_SMFI_FB_LOW            XDATA_REG(uint8_t, 0x103b)
+#define EC_SMFI_FB_DATA           XDATA_REG(uint8_t, 0x103f)
+
+#define EC_EARLY_STATE_BYTE       XDATA_REG(uint8_t, 0x9104)
+#define EC_STATE_FLAG_CNT         XDATA_REG(uint8_t, 0x913e)
+#define EC_MODE_ID                XDATA_REG(uint8_t, 0x916d)
+#define EC_MODE_TBL_0D            ((__xdata uint8_t *)0x916a)
+#define EC_MODE_TBL_07            ((__xdata uint8_t *)0x916e)
+#define EC_MODE_TBL_08            ((__xdata uint8_t *)0x917a)
+#define EC_MODE_TBL_0B            ((__xdata uint8_t *)0x9186)
+#define EC_FLAG_GROUP             ((__xdata uint8_t *)0x91b9)
+#define EC_FB_STATUS_BYTE         XDATA_REG(uint8_t, 0x91ef)
+
+#define EC_FB_ERASE_BANK          XDATA_REG(uint8_t, 0x96af)
+#define EC_FB_ERASE_MID           XDATA_REG(uint8_t, 0x96b0)
+#define EC_FB_ERASE_LOW           XDATA_REG(uint8_t, 0x96b1)
+#define EC_FB_WRITE_LOW           XDATA_REG(uint8_t, 0x96b2)
+#define EC_FB_WRITE_VAL           XDATA_REG(uint8_t, 0x96b3)
+#define EC_SPI_ERASE_LOW_ARG      XDATA_REG(uint8_t, 0x96b5)
+#define EC_SPI_PROG_LOW_ARG       XDATA_REG(uint8_t, 0x96b7)
+#define EC_SPI_ROM_FN_PTR         XDATA_REG(uint16_t, 0x96b8)
+#define EC_SPI_ROM_PARAM_A        XDATA_REG(uint8_t, 0x96ba)
+#define EC_SPI_ROM_PARAM_B        XDATA_REG(uint8_t, 0x96bb)
+#define EC_SPI_ROM_PARAM_C        XDATA_REG(uint8_t, 0x96bc)
+
+#define EC_STATE_LUT_ADDR         CODE_ARR(uint8_t, 0x0df9)
+#define EC_ROM_DISPATCH_LO        CODE_ARR(uint8_t, 0x3cb0)
+#define EC_ROM_DISPATCH_HI        CODE_ARR(uint8_t, 0x3cb2)
+#define EC_ROM_DISPATCH_AUX       CODE_ARR(uint8_t, 0x3cb4)
+
+/* --- Direct IRAM/SFR scratch slots used in early startup --- */
+#define IRAM_STATE_REG            (*(__idata volatile uint8_t *)0x2b)
+#define IRAM_FLAG_REG             (*(__idata volatile uint8_t *)0x19)
+#define IRAM_EARLY_20             (*(__idata volatile uint8_t *)0x20)
+#define IRAM_EARLY_22             (*(__idata volatile uint8_t *)0x22)
+#define IRAM_EARLY_25             (*(__idata volatile uint8_t *)0x25)
+#define IRAM_EARLY_26             (*(__idata volatile uint8_t *)0x26)
+#define IRAM_EARLY_27             (*(__idata volatile uint8_t *)0x27)
+#define IRAM_EARLY_28             (*(__idata volatile uint8_t *)0x28)
+#define IRAM_EARLY_29             (*(__idata volatile uint8_t *)0x29)
+#define IRAM_EARLY_2A             (*(__idata volatile uint8_t *)0x2a)
+#define IRAM_EARLY_40             (*(__idata volatile uint8_t *)0x40)
+#define IRAM_EARLY_41             (*(__idata volatile uint8_t *)0x41)
+#define IRAM_EARLY_96             (*(__idata volatile uint8_t *)0x96)
+#define IRAM_EARLY_B0             (*(__idata volatile uint8_t *)0xb0)
+#define IRAM_EARLY_B1             (*(__idata volatile uint8_t *)0xb1)
+#define IRAM_EARLY_B2             (*(__idata volatile uint8_t *)0xb2)
+#define IRAM_EARLY_B4             (*(__idata volatile uint8_t *)0xb4)
+#define IRAM_EARLY_B5             (*(__idata volatile uint8_t *)0xb5)
+
+/* --- External helpers from other EC modules --- */
+extern uint8_t ec_state_check_983e(void);
+extern void gpio_early_init(void);
+extern void smfi_early_init(void);
+extern void spi_flash_prep_8874(uint8_t flag);
+extern void spi_flash_enter_892e(void);
+extern void spi_flash_exit_8936(void);
+extern __xdata uint8_t *ec_mode_slot_ptr_c361(uint8_t slot);
+extern uint8_t ec_mode_get_05_c36c(uint8_t slot);
+extern void spi_rom_dispatch_write(uint16_t tbl_addr, uint8_t val);
+
+/* --------------------------------------------------------------------------
+ * ec_state_table_lookup
+ * Original: common:0c1e (52B)
+ * Updates low 6 bits of IRAM state byte and returns LUT value at 0x0df9.
+ * -------------------------------------------------------------------------- */
+uint8_t ec_state_table_lookup(void)
+{
+    uint8_t idx = (uint8_t)(IRAM_STATE_REG & 0x3fU);
+
+    EC_EARLY_STATE_BYTE = 0U;
+    if (idx == 0x02U) {
+        EC_EARLY_STATE_BYTE = (ec_state_check_983e() == 0U) ? 0x09U : 0x0fU;
+    }
+
+    IRAM_STATE_REG = (uint8_t)((IRAM_STATE_REG & 0xc0U) | EC_EARLY_STATE_BYTE);
+    return EC_STATE_LUT_ADDR[idx];
+}
+
+/* --------------------------------------------------------------------------
+ * ec_timers01_init
+ * Original: common:27c1 (30B)
+ * Configures Timer0 (reload 0xfd00, running, IRQ on) and Timer1 (reload 0xfa01, IRQ on).
+ * -------------------------------------------------------------------------- */
+void ec_timers01_init(void)
+{
+    SBIT_TR0 = 0;
+    SBIT_TF0 = 0;
+    SFR_TL0 = 0x00U;
+    SFR_TH0 = 0xfdU;
+    SFR_TMOD = 0x11U;
+    SBIT_TR0 = 1;
+    SBIT_ET0 = 1;
+
+    SBIT_TR1 = 0;
+    SBIT_TF1 = 0;
+    SFR_TL1 = 0x01U;
+    SFR_TH1 = 0xfaU;
+    SBIT_ET1 = 1;
+}
+
+/* --------------------------------------------------------------------------
+ * ec_hw_iram_init
+ * Original: common:2869 (87B)
+ * Initializes early IRAM/SFR control registers and clears XDATA 0x0019..0x001c.
+ * -------------------------------------------------------------------------- */
+void ec_hw_iram_init(void)
+{
+    uint8_t addr;
+
+    IRAM_EARLY_B4 = 0x22U;
+    IRAM_EARLY_96 = 0x2aU;
+    IRAM_EARLY_B5 = 0x30U;
+    IRAM_EARLY_25 = 0x0fU;
+    IRAM_EARLY_28 = 0x00U;
+    IRAM_EARLY_2A = 0x00U;
+
+    IRAM_EARLY_B0 = (uint8_t)((IRAM_EARLY_B0 & 0xc3U) | 0x28U);
+    IRAM_EARLY_B2 &= (uint8_t)~0x04U;
+    IRAM_EARLY_B1 = (uint8_t)((IRAM_EARLY_B1 & 0x01U) | 0x64U);
+    IRAM_EARLY_B2 = (uint8_t)((IRAM_EARLY_B2 | 0x01U) & (uint8_t)~0x38U);
+    IRAM_EARLY_B2 |= 0x40U;
+
+    IRAM_EARLY_20 = 0x10U;
+    for (addr = 0x19U; addr <= 0x1cU; addr++) {
+        XDATA_REG(uint8_t, addr) = 0U;
+    }
+    IRAM_EARLY_22 = 0U;
+}
+
+/* --------------------------------------------------------------------------
+ * ec_flag_iram_clear
+ * Original: common:28c0 (14B)
+ * Clears early state/flag IRAM bytes 0x26, 0x27, 0x29, 0x2b, 0x40, 0x41.
+ * -------------------------------------------------------------------------- */
+void ec_flag_iram_clear(void)
+{
+    IRAM_EARLY_26 = 0U;
+    IRAM_EARLY_27 = 0U;
+    IRAM_STATE_REG = 0U;
+    IRAM_EARLY_40 = 0U;
+    IRAM_EARLY_41 = 0U;
+    IRAM_EARLY_29 = 0U;
+}
+
+/* --------------------------------------------------------------------------
+ * ec_early_init
+ * Original: common:28cf (25B; absorbs common:25a3)
+ * Orchestrates early EC hardware init before entering the main loop.
+ * -------------------------------------------------------------------------- */
+void ec_early_init(void)
+{
+    gpio_early_init();
+    ec_hw_iram_init();
+    ec_flag_iram_clear();
+    ec_timers01_init();
+    smfi_early_init();
+    EC_XDATA_BOOT_MODE = 0x14U;
+}
+
+/* --------------------------------------------------------------------------
+ * ec_ram_zero_init
+ * Original: common:28e1 (49B)
+ * Zeroes XDATA 0x0000..0x00ff, IDATA 0x20..0xbf, and XDATA 0x9000..0x97ff.
+ * -------------------------------------------------------------------------- */
+void ec_ram_zero_init(void)
+{
+    uint16_t addr;
+    uint8_t iaddr;
+
+    for (addr = 0x0000U; addr < 0x0100U; addr++) {
+        XDATA_REG(uint8_t, addr) = 0U;
+    }
+    for (iaddr = 0x20U; iaddr < 0xc0U; iaddr++) {
+        *(__idata volatile uint8_t *)iaddr = 0U;
+    }
+    for (addr = 0x9000U; addr < 0x9800U; addr++) {
+        XDATA_REG(uint8_t, addr) = 0U;
+    }
+}
+
+/* --------------------------------------------------------------------------
+ * spi_rom_call_setup
+ * Original: bank0:c7c8 (57B)
+ * Programs indirect ROM helper dispatch parameters at 0x3cb0..0x3cb4.
+ * -------------------------------------------------------------------------- */
+void spi_rom_call_setup(uint8_t param_a, uint16_t fn_ptr)
+{
+    __xdata uint8_t *ctrl_ptr;
+
+    EC_SPI_ROM_PARAM_A = param_a;
+    EC_SPI_ROM_PARAM_B = (uint8_t)(fn_ptr >> 8);
+    EC_SPI_ROM_PARAM_C = (uint8_t)(fn_ptr & 0xffU);
+
+    ctrl_ptr = (__xdata uint8_t *)(((uint16_t)EC_ROM_DISPATCH_LO[0] << 8) |
+                                   EC_ROM_DISPATCH_LO[1]);
+    *ctrl_ptr = 0x80U;
+    spi_rom_dispatch_write(0x3cb2U, EC_SPI_ROM_PARAM_B);
+    spi_rom_dispatch_write(0x3cb4U, EC_SPI_ROM_PARAM_C);
+    *ctrl_ptr = 0x00U;
+}
+
+/* --------------------------------------------------------------------------
+ * spi_rom_call_tramp
+ * Original: bank0:883a (50B)
+ * Invokes an indirect ROM flash routine with interrupts disabled.
+ * -------------------------------------------------------------------------- */
+void spi_rom_call_tramp(uint16_t fn_addr)
+{
+    void (*fn)(void);
+
+    EC_SPI_ROM_FN_PTR = fn_addr;
+    SBIT_EA = 0;
+    spi_rom_call_setup(0U, EC_SPI_ROM_FN_PTR);
+    fn = (void (*)(void))EC_SPI_ROM_FN_PTR;
+    fn();
+    SBIT_EA = 1;
+}
+
+/* --------------------------------------------------------------------------
+ * spi_flash_select_rom_handler
+ * Original: bank0:875f (34B)
+ * Dispatches SPI flash vendor handler based on JEDEC manufacturer/device ID.
+ * -------------------------------------------------------------------------- */
+void spi_flash_select_rom_handler(void)
+{
+    uint16_t handler;
+
+    if (EC_SPI_FLASH_ID_MANUF == 0xbfU) {
+        handler = (EC_SPI_FLASH_ID_DEV == 0x01U) ? 0x8675U : 0x8584U;
+    } else {
+        handler = 0x8423U;
+    }
+    spi_rom_call_tramp(handler);
+}
+
+/* --------------------------------------------------------------------------
+ * spi_flash_set_cmd_addr
+ * Original: bank0:8899 (35B)
+ * Loads SPI command byte and 24-bit address, then invokes erase ROM routine.
+ * -------------------------------------------------------------------------- */
+void spi_flash_set_cmd_addr(uint8_t cmd, uint8_t addr_hi, uint8_t addr_mid)
+{
+    EC_SPI_ROM_CMD = cmd;
+    EC_SPI_ROM_ADDR_HI = addr_hi;
+    EC_SPI_ROM_ADDR_MID = addr_mid;
+    EC_SPI_ROM_ADDR_LO = EC_SPI_ERASE_LOW_ARG;
+    spi_rom_call_tramp(0x825cU);
+}
+
+/* --------------------------------------------------------------------------
+ * spi_flash_program_page
+ * Original: bank0:8bc1 (49B)
+ * Writes 1st byte and 24-bit address, then runs ROM erase/program sequence.
+ * -------------------------------------------------------------------------- */
+void spi_flash_program_page(uint8_t data, uint8_t addr_hi, uint8_t addr_mid)
+{
+    EC_SPI_PAGE_BUF_0 = data;
+    EC_SPI_ROM_ADDR_HI = addr_hi;
+    EC_SPI_ROM_ADDR_MID = addr_mid;
+    EC_SPI_ROM_ADDR_LO = EC_SPI_PROG_LOW_ARG;
+    spi_rom_call_tramp(0x89f7U);
+    spi_rom_call_tramp(0x8b05U);
+    spi_rom_call_tramp(0x8a8eU);
+}
+
+/* --------------------------------------------------------------------------
+ * ec_state_flag_tick
+ * Original: bank0:9ffb (37B)
+ * Advances debounce counter for IRAM flag bits 4 and 5.
+ * -------------------------------------------------------------------------- */
+void ec_state_flag_tick(void)
+{
+    if ((IRAM_FLAG_REG & 0x20U) != 0U) {
+        IRAM_FLAG_REG &= (uint8_t)~0x20U;
+        EC_STATE_FLAG_CNT = 0U;
+    }
+
+    EC_STATE_FLAG_CNT++;
+    if (EC_STATE_FLAG_CNT >= 3U) {
+        EC_STATE_FLAG_CNT = 0U;
+        if ((IRAM_FLAG_REG & 0x10U) != 0U) {
+            IRAM_FLAG_REG &= (uint8_t)~0x10U;
+        }
+    }
+}
+
+/* --------------------------------------------------------------------------
+ * ec_any_flag_active
+ * Original: bank0:be39 (53B)
+ * Returns 1 if any of the 6 flags at 0x91b9..0x91be equals 1.
+ * -------------------------------------------------------------------------- */
+uint8_t ec_any_flag_active(void)
+{
+    uint8_t i;
+
+    for (i = 0U; i < 6U; i++) {
+        if (EC_FLAG_GROUP[i] == 1U) {
+            return 1U;
+        }
+    }
+    return 0U;
+}
+
+/* --------------------------------------------------------------------------
+ * ec_mode_set_slot
+ * Original: bank0:c25a (166B)
+ * Updates mode ID / slot entry depending on active mode state.
+ * -------------------------------------------------------------------------- */
+void ec_mode_set_slot(uint8_t slot, uint8_t value)
+{
+    __xdata uint8_t *dst;
+
+    if (slot == 0U) {
+        EC_MODE_ID = value;
+        if (value == 1U || value == 2U || value == 9U || value == 10U) {
+            dst = ec_mode_slot_ptr_c361(0U);
+            *dst = value;
+        }
+        return;
+    }
+
+    if ((EC_MODE_ID == 0x05U && slot < 3U) ||
+        (EC_MODE_ID == 0x07U && slot < 4U) ||
+        (EC_MODE_ID == 0x08U && slot < 4U) ||
+        (EC_MODE_ID == 0x0bU && slot < 4U) ||
+        (EC_MODE_ID == 0x0dU && slot < 3U)) {
+        dst = ec_mode_slot_ptr_c361(slot);
+        *dst = value;
+    }
+}
+
+/* --------------------------------------------------------------------------
+ * ec_mode_get_slot
+ * Original: bank0:c300 (85B)
+ * Reads mode slot value from the table corresponding to active EC_MODE_ID.
+ * -------------------------------------------------------------------------- */
+uint8_t ec_mode_get_slot(uint8_t slot)
+{
+    switch (EC_MODE_ID) {
+    case 0x0dU: return EC_MODE_TBL_0D[slot];
+    case 0x05U: return ec_mode_get_05_c36c(slot);
+    case 0x07U: return EC_MODE_TBL_07[slot];
+    case 0x08U: return EC_MODE_TBL_08[slot];
+    case 0x0bU: return EC_MODE_TBL_0B[slot];
+    default:    return 0U;
+    }
+}
+
+/* --------------------------------------------------------------------------
+ * flash_backup_read_byte
+ * Original: bank0:f2d8 (46B; absorbs bank0:8ba0)
+ * Reads one byte from backup SPI flash via SMFI indirect registers 0x103b..0x103f.
+ * -------------------------------------------------------------------------- */
+uint8_t flash_backup_read_byte(uint8_t bank, uint8_t mid, uint8_t low)
+{
+    EC_SMFI_FB_CTRL = 0x40U;
+    EC_SMFI_FB_BANK = bank;
+    EC_SMFI_FB_MID = mid;
+    EC_SMFI_FB_LOW = low;
+    return EC_SMFI_FB_DATA;
+}
+
+/* --------------------------------------------------------------------------
+ * flash_backup_erase_sector
+ * Original: bank0:f2e5 (56B)
+ * Erases a backup flash sector (mid >= 0xe0) via ROM SPI command 0xd7.
+ * Returns 1 if erased, 0 if address is outside the backup region.
+ * -------------------------------------------------------------------------- */
+uint8_t flash_backup_erase_sector(uint8_t bank, uint8_t mid, uint8_t low)
+{
+    EC_FB_ERASE_BANK = bank;
+    EC_FB_ERASE_MID = mid;
+    EC_FB_ERASE_LOW = low;
+
+    if (mid < 0xe0U) {
+        return 0U;
+    }
+
+    spi_flash_prep_8874(0U);
+    spi_flash_enter_892e();
+    EC_SPI_ERASE_LOW_ARG = EC_FB_ERASE_LOW;
+    spi_flash_set_cmd_addr(0xd7U, EC_FB_ERASE_BANK, EC_FB_ERASE_MID);
+    spi_flash_exit_8936();
+    return 1U;
+}
+
+/* --------------------------------------------------------------------------
+ * flash_backup_write_byte
+ * Original: bank0:f31d (54B)
+ * Programs one byte into backup flash (mid >= 0xe0) via ROM SPI page program.
+ * -------------------------------------------------------------------------- */
+void flash_backup_write_byte(uint8_t bank, uint8_t mid, uint8_t low, uint8_t val)
+{
+    EC_FB_ERASE_MID = bank;
+    EC_FB_ERASE_LOW = mid;
+    EC_FB_WRITE_LOW = low;
+    EC_FB_WRITE_VAL = val;
+
+    if (mid >= 0xe0U) {
+        spi_flash_prep_8874(0U);
+        EC_SPI_PROG_LOW_ARG = EC_FB_WRITE_LOW;
+        spi_flash_program_page(EC_FB_WRITE_VAL, EC_FB_ERASE_MID, EC_FB_ERASE_LOW);
+        EC_FB_STATUS_BYTE = 0x78U;
+    }
+}

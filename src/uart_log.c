@@ -1,0 +1,620 @@
+/*
+ * uart_log.c - UART2 debug console, formatted logging, debug ring buffer,
+ * UART2 'E'..'C' sanity command framing, and UART1/SSPI (0x2600..0x2603) helpers.
+ *
+ * Accounts for all 23 functions mapped to "uart_log" in tools/subsystem_map.json:
+ *   - Core UART2/log: bank0:c8f2, c95c, c9cd, c9de, c9e8, ca02, cd55 (compiler
+ *     fragment absorbed), eb64, f28c, common:0687.
+ *   - ITE 0x2600..0x2603 (likely SSPI, misgrouped as UART1): bank0:eef8, ef91,
+ *     efaf, effb, f009, f011, f019.
+ *   - Misclassified non-UART functions preserved here with flags:
+ *       bank2:86f4    (SMBus channel descriptor write via 0x262a table)
+ *       common:0ed9   (KBC/GPIO GPDRF.4 clear helper)
+ *       common:1a37   (main super-loop task dispatcher)
+ *       common:1b93   (periodic 1ms/5ms task divider)
+ *       common:1c5a   (periodic pre-tick hook)
+ *       common:1c62   (periodic 5-tick HID timeout update)
+ */
+
+#include <stdarg.h>
+#include "sdcc_compat.h"
+#include "it5570_mmio.h"
+#include "ec_globals.h"
+
+/* --- 8051 core serial & port SFR/SBIT definitions --- */
+SBIT_AT(SBIT_RI,  0x98); /* SCON.0 */
+SBIT_AT(SBIT_TI,  0x99); /* SCON.1 */
+
+/* --- Internal DATA RAM flags shared with main loop & timers --- */
+#define g_task_flag_18            DATA_REG(uint8_t, 0x18)
+#define g_task_flag_19            DATA_REG(uint8_t, 0x19)
+#define g_tick_div10              DATA_REG(uint8_t, 0x43)
+#define g_tick_phase              DATA_REG(uint8_t, 0x44)
+#define g_tick_outer              DATA_REG(uint8_t, 0x45)
+#define g_tick_toggle             DATA_REG(uint8_t, 0x46)
+#define g_hid_mode_flags          DATA_REG(uint8_t, 0x40)
+
+#if defined(__SDCC) || defined(SDCC)
+#define IDATA_REG(type, addr)     (*(__idata volatile type *)(addr))
+#else
+#define IDATA_REG(type, addr)     (*(volatile type *)(uintptr_t)(addr))
+#endif
+#define g_hid_repeat_active       IDATA_REG(uint8_t, 0x92)
+
+/* --- Misc XDATA scratch addresses referenced by misclassified main-loop code --- */
+#define g_kbc_pending_byte        XDATA_REG(uint8_t, 0x0106)
+#define g_hid_timeout_flag        XDATA_REG(uint8_t, 0x010a)
+#define g_hid_timeout_cnt         XDATA_REG(uint8_t, 0x0118)
+#define g_kbc_delay_cnt           XDATA_REG(uint8_t, 0x0120)
+
+/* --- Subsystem constants --- */
+#define UART_RING_SIZE            0xffU
+#define UART_LSR_THRE             0x20U
+#define UART_LSR_TEMT             0x40U
+#define UART2_RX_FRAME_START      'E'
+#define UART2_RX_FRAME_END        'C'
+#define UART2_RX_LEN_MAX          8U
+#define SANITY_CMD_BUF_LEN        7U
+
+/* --- External subsystem declarations --- */
+extern int ec_printf_dispatch(char *out_buf, const char *fmt, va_list ap);
+extern void ec_uart2_post_init(uint8_t arg0, uint8_t arg1);
+extern void gpio_poll_port_j_alw_pg(void);
+extern void os_host_cmd_handler(void);
+extern void sanity_cmd_handler(void);
+extern void main_loop_resume_hook(void);
+extern void kbc_periodic_poll(void);
+extern void hid_log_packet(void);
+extern uint8_t kbc_read_status_byte(void);
+extern void kbc_dispatch_pending_byte(uint8_t val);
+extern void kbc_timer_tick_handler(void);
+extern void main_loop_hook_a030(void);
+extern void main_loop_hook_a033(void);
+extern void main_loop_hook_a037(void);
+extern void tick_pre_hook_9f61(void);
+extern void tick_sub_dispatch_9fdf(uint8_t tick_idx);
+extern void tick_even_preamble_9fec(void);
+extern void tick_phase2_handler(void);
+extern void tick_phase4_handler(void);
+extern void tick_phase6_handler(void);
+extern void tick_phase8_odd_handler(void);
+extern void tick_phase8_even_handler(void);
+extern void tick_odd_handler_9f60(void);
+extern void tick_outer_handler_a021(void);
+extern void tick_outer_case2_a022(void);
+extern void tick_outer_case4_a024(void);
+extern void tick_hid_hook_9fea(void);
+
+/* --- Shared ROM format strings referenced by ec_main_loop_dispatch --- */
+#define FMT_UART2_IRQ_TRIG        CODE_ARR(char, 0x1cee) /* "Uart2 interrupt trigger.\n" */
+#define FMT_WU65_GPF5             CODE_ARR(char, 0x1d08) /* "WU65 GPF5:%bd.\n" */
+#define FMT_NORMAL_DEBUG          CODE_ARR(char, 0x1d18) /* "Normal debug info:%bd.\n" */
+
+/* --------------------------------------------------------------------------
+ * uart_ring_push_byte
+ * Original: BANK0::f28c (76 bytes)
+ * Appends a single byte to the 255-byte XDATA trace ring buffer at 0x9000.
+ * When g_uart_ring_idx wraps to 0xff, resets index to 0 and clears buffer.
+ * -------------------------------------------------------------------------- */
+void uart_ring_push_byte(uint8_t ch)
+{
+    uint8_t write_pos = g_uart_ring_idx;
+
+    g_uart_ring_idx = (uint8_t)(write_pos + 1U);
+    if (g_uart_ring_idx == UART_RING_SIZE) {
+        uint8_t i;
+        g_uart_ring_idx = 0U;
+        for (i = 0U; i < UART_RING_SIZE; i++) {
+            g_uart_ring_buf[i] = 0U;
+        }
+    }
+    g_uart_ring_buf[write_pos] = ch;
+}
+
+/* --------------------------------------------------------------------------
+ * uart_ring_append_packet
+ * Original: BANK0::c8f2 (87 bytes)
+ * Note: Compiler-outlined helper BANK0::cd55 (13 bytes, generic pointer
+ * byte load) is absorbed into the payload[i] array indexing below.
+ * -------------------------------------------------------------------------- */
+void uart_ring_append_packet(uint8_t header, uint8_t trailer,
+                             const uint8_t *payload, uint8_t len)
+{
+    g_uart_pkt_hdr = header;
+    g_uart_pkt_trl = trailer;
+    g_uart_pkt_len = len;
+    g_uart_pkt_idx = 0U;
+
+    uart_ring_push_byte(g_uart_pkt_hdr);
+    if (payload != (const uint8_t *)0 && g_uart_pkt_len != 0U) {
+        for (g_uart_pkt_idx = 0U; g_uart_pkt_idx < g_uart_pkt_len; g_uart_pkt_idx++) {
+            uart_ring_push_byte(payload[g_uart_pkt_idx]);
+        }
+    }
+    uart_ring_push_byte(g_uart_pkt_trl);
+}
+
+/* --------------------------------------------------------------------------
+ * uart2_init
+ * Original: BANK0::c95c (113 bytes)
+ * Configures clock gating, GPIO/GCR pinmux, and 16550 UART2 at 0x2700.
+ * -------------------------------------------------------------------------- */
+void uart2_init(void)
+{
+    ITE_ECPM_CGCTRL2 = 0x00U;
+    ITE_GPIO_GCR     = (uint8_t)((ITE_GPIO_GCR & 0xf0U) | 0x06U);
+    ITE_GPIO_GCR5    = 0x0fU;
+    ITE_GPIO_GCR7    = (uint8_t)((ITE_GPIO_GCR7 & 0xf0U) | 0x06U);
+    ITE_GCTRL_SPCTRL1 = 0x1fU;
+    ITE_GCTRL_SPCTRL2 = (uint8_t)(ITE_GCTRL_SPCTRL2 | 0x06U);
+    ITE_GPIO_GPCRE6  = 0x00U;
+    ITE_GPIO_GPCRC7  = 0x00U;
+
+    ITE_UART2_LCR      = 0x80U; /* DLAB = 1 */
+    ITE_UART2_PRESCALE = 0x02U;
+    ITE_UART2_DLL      = 0x01U;
+    ITE_UART2_DLM      = 0x80U;
+    ITE_UART2_LCR      = 0x03U; /* 8N1, DLAB = 0 */
+    ITE_UART2_MCR      = 0x08U; /* OUT2 interrupt enable */
+    ITE_UART2_FCR      = 0xc7U; /* FIFO enable, clear RX/TX, 14-byte trig */
+    ITE_UART2_IER      = 0x01U; /* RX data available IRQ enable */
+
+    ec_uart2_post_init(0x26U, 0x81U);
+}
+
+/* --------------------------------------------------------------------------
+ * uart2_tx_byte
+ * Original: BANK0::c9cd (17 bytes)
+ * Transmits one byte over UART2 and polls LSR until THRE or TEMT is set.
+ * -------------------------------------------------------------------------- */
+void uart2_tx_byte(uint8_t ch)
+{
+    ITE_UART2_THR = ch;
+    while (((ITE_UART2_LSR & UART_LSR_THRE) == 0U) &&
+           ((ITE_UART2_LSR & UART_LSR_TEMT) == 0U)) {
+        /* busy wait for TX holding or shift register empty */
+    }
+}
+
+/* --------------------------------------------------------------------------
+ * uart2_tx_byte_if_enabled
+ * Original: BANK0::c9de (10 bytes)
+ * -------------------------------------------------------------------------- */
+void uart2_tx_byte_if_enabled(uint8_t enable, uint8_t ch)
+{
+    if (enable != 0U) {
+        uart2_tx_byte(ch);
+    }
+}
+
+/* --------------------------------------------------------------------------
+ * uart_tx_buf
+ * Original: BANK0::c9e8 (26 bytes)
+ * Sends len bytes from buf over UART2. Uses the same byte-read path as
+ * the Keil compiler-outlined helper BANK0::cd55.
+ * -------------------------------------------------------------------------- */
+void uart_tx_buf(const uint8_t *buf, uint8_t len)
+{
+    uint8_t i;
+
+    for (i = 0U; i < len; i++) {
+        uart2_tx_byte(buf[i]);
+    }
+}
+
+/* --------------------------------------------------------------------------
+ * ec_log_printf
+ * Original: BANK0::ca02 (86 bytes)
+ * Formats into g_log_printf_buf (0x96e9) via ec_printf_dispatch and writes
+ * the resulting bytes to UART2 when enable is non-zero.
+ * -------------------------------------------------------------------------- */
+void ec_log_printf(uint8_t enable, const char *fmt, ...)
+{
+    va_list ap;
+    int len;
+
+    if (enable == 0U) {
+        return;
+    }
+
+    va_start(ap, fmt);
+    len = ec_printf_dispatch((char *)g_log_printf_buf, fmt, ap);
+    va_end(ap);
+
+    if (len >= 0) {
+        uart_tx_buf((const uint8_t *)g_log_printf_buf, (uint8_t)len);
+    }
+}
+
+/* --------------------------------------------------------------------------
+ * uart2_rx_cmd_parser
+ * Original: BANK0::eb64 (90 bytes)
+ * Stateful frame parser for UART2 sanity commands: 'E' + 7 bytes + 'C'.
+ * On a valid terminator, sets bit 6 of g_pwr_init_mask_19 (0x19).
+ * -------------------------------------------------------------------------- */
+void uart2_rx_cmd_parser(void)
+{
+    uint8_t rx = ITE_UART2_RBR;
+
+    if ((rx == UART2_RX_FRAME_START) && (g_uart2_rx_state == 0U)) {
+        g_uart2_rx_state = 1U;
+        return;
+    }
+
+    if ((g_uart2_rx_state >= 1U) && (g_uart2_rx_state < UART2_RX_LEN_MAX)) {
+        g_sanity_cmd_buf[g_uart2_rx_state - 1U] = rx;
+        g_uart2_rx_state++;
+        return;
+    }
+
+    if (g_uart2_rx_state == UART2_RX_LEN_MAX) {
+        if (rx == UART2_RX_FRAME_END) {
+            g_pwr_init_mask_19 |= 0x40U;
+        } else {
+            uint8_t i;
+            for (i = 0U; i < SANITY_CMD_BUF_LEN; i++) {
+                g_sanity_cmd_buf[i] = 0U;
+            }
+        }
+    }
+
+    g_uart2_rx_state = 0U;
+}
+
+/* --------------------------------------------------------------------------
+ * sspi_uart1_set_pin_alt
+ * Original: BANK0::f019 (10 bytes)
+ * Note: 0x2600..0x2603 is likely the ITE SSPI block (misgrouped as UART1).
+ * -------------------------------------------------------------------------- */
+static void sspi_uart1_set_pin_alt(__xdata volatile uint8_t *gpcr_pin, uint8_t val)
+{
+    *gpcr_pin = val;
+    ITE_GPIO_GPCRC3 = val;
+    ITE_GPIO_GPCRC5 = val;
+}
+
+/* --------------------------------------------------------------------------
+ * sspi_uart1_init
+ * Original: BANK0::eef8 (97 bytes)
+ * Configures GCR[5:4] and pinmux for the ITE 0x2600..0x2603 (SSPI/UART1) block.
+ * -------------------------------------------------------------------------- */
+void sspi_uart1_init(uint8_t alt_en, uint8_t mode)
+{
+    bool valid = true;
+
+    if (mode == 0U) {
+        ITE_GPIO_GCR = (uint8_t)(ITE_GPIO_GCR | 0x10U);
+        ITE_GPIO_GPCRG2 = 0x00U;
+    } else if (mode == 1U) {
+        ITE_GPIO_GCR = (uint8_t)(ITE_GPIO_GCR | 0x20U);
+        ITE_GPIO_GPCRG0 = 0x00U;
+    } else if (mode == 2U) {
+        ITE_GPIO_GCR = (uint8_t)(ITE_GPIO_GCR | 0x30U);
+        ITE_GPIO_GPCRG2 = 0x00U;
+        ITE_GPIO_GPCRG0 = 0x00U;
+    } else {
+        ITE_GPIO_GCR = (uint8_t)(ITE_GPIO_GCR & 0xcfU);
+        valid = false;
+    }
+
+    if (valid) {
+        if (alt_en == 1U) {
+            ITE_GPIO_GCR = (uint8_t)(ITE_GPIO_GCR | 0x40U);
+        }
+        sspi_uart1_set_pin_alt(&ITE_GPIO_GPCRA6, 0x00U);
+        ITE_UART1_2601 = (uint8_t)(ITE_UART1_2601 | 0x70U);
+    }
+}
+
+/* --------------------------------------------------------------------------
+ * sspi_uart1_init_default
+ * Original: BANK0::ef91 (6 bytes)
+ * -------------------------------------------------------------------------- */
+void sspi_uart1_init_default(void)
+{
+    sspi_uart1_init(0U, 0U);
+}
+
+/* --------------------------------------------------------------------------
+ * sspi_uart1_write_and_arm
+ * Original: BANK0::effb (14 bytes)
+ * -------------------------------------------------------------------------- */
+static uint8_t sspi_uart1_write_and_arm(uint8_t data)
+{
+    ITE_UART1_2600 = data;
+    ITE_UART1_2602 = (uint8_t)(ITE_UART1_2602 | 0x02U);
+    return ITE_UART1_2602;
+}
+
+/* --------------------------------------------------------------------------
+ * sspi_uart1_set_cs0_flag
+ * Original: BANK0::f009 (8 bytes)
+ * -------------------------------------------------------------------------- */
+static void sspi_uart1_set_cs0_flag(void)
+{
+    ITE_UART1_2603 = (uint8_t)(ITE_UART1_2603 | 0x10U);
+}
+
+/* --------------------------------------------------------------------------
+ * sspi_uart1_set_cs1_flag
+ * Original: BANK0::f011 (8 bytes)
+ * -------------------------------------------------------------------------- */
+static void sspi_uart1_set_cs1_flag(void)
+{
+    ITE_UART1_2603 = (uint8_t)(ITE_UART1_2603 | 0x08U);
+}
+
+/* --------------------------------------------------------------------------
+ * sspi_uart1_transfer_byte
+ * Original: BANK0::efaf (43 bytes)
+ * -------------------------------------------------------------------------- */
+void sspi_uart1_transfer_byte(__xdata volatile uint8_t *ctrl_out,
+                              uint8_t cs_sel, uint8_t data)
+{
+    uint8_t ctrl = sspi_uart1_write_and_arm(data);
+
+    *ctrl_out = (uint8_t)(ctrl & 0xfbU);
+    if (cs_sel == 0U) {
+        sspi_uart1_set_cs0_flag();
+        ITE_UART1_2600 = data;
+        sspi_uart1_set_cs0_flag();
+    } else if (cs_sel == 1U) {
+        sspi_uart1_set_cs1_flag();
+        ITE_UART1_2600 = data;
+        sspi_uart1_set_cs1_flag();
+    }
+}
+
+/* --------------------------------------------------------------------------
+ * isr_uart0_clear_flags
+ * Original: COMMON::0687 (11 bytes)
+ * 8051 UART0 interrupt handler (vector 4): clears RI and TI flags.
+ * -------------------------------------------------------------------------- */
+void isr_uart0_clear_flags(void) INTERRUPT(4)
+{
+    if (SBIT_RI) {
+        SBIT_RI = 0;
+    }
+    if (SBIT_TI) {
+        SBIT_TI = 0;
+    }
+}
+
+/* ==========================================================================
+ * MISCLASSIFIED NON-UART FUNCTIONS (mapped to uart_log in subsystem_map.json)
+ * ========================================================================== */
+
+/* --------------------------------------------------------------------------
+ * smbus_write_chan_cmd_11  [MISCLASSIFIED: SMBus, not UART]
+ * Original: BANK2::86f4 (23 bytes)
+ * Looks up SMBus channel register pointer at g_smbus_chan_desc_tbl + ch*15
+ * and writes 0x11; returns byte at offset +6 of the channel descriptor.
+ * -------------------------------------------------------------------------- */
+uint8_t smbus_write_chan_cmd_11(const uint8_t *chan_ptr)
+{
+    uint8_t ch = *chan_ptr;
+    uint16_t off = (uint16_t)(ch * 15U);
+    uint16_t reg_addr = (uint16_t)(((uint16_t)g_smbus_chan_desc_tbl[off] << 8) |
+                                   g_smbus_chan_desc_tbl[off + 1U]);
+
+    XDATA_REG(uint8_t, reg_addr) = 0x11U;
+    return g_smbus_chan_desc_tbl[off + 6U];
+}
+
+/* --------------------------------------------------------------------------
+ * gpio_gpf4_clear_after_read  [MISCLASSIFIED: KBC/GPIO, not UART]
+ * Original: COMMON::0ed9 (12 bytes)
+ * -------------------------------------------------------------------------- */
+void gpio_gpf4_clear_after_read(__xdata volatile uint8_t *out_status)
+{
+    *out_status = kbc_read_status_byte();
+    ITE_GPIO_GPDRF = (uint8_t)(ITE_GPIO_GPDRF & 0xefU);
+}
+
+/* --------------------------------------------------------------------------
+ * periodic_pre_tick_hook  [MISCLASSIFIED: scheduler/timer, not UART]
+ * Original: COMMON::1c5a (8 bytes)
+ * -------------------------------------------------------------------------- */
+void periodic_pre_tick_hook(void)
+{
+    tick_pre_hook_9f61();
+    tick_sub_dispatch_9fdf(g_tick_div10);
+}
+
+/* --------------------------------------------------------------------------
+ * periodic_5tick_hid_timeout  [MISCLASSIFIED: HID/timer, not UART]
+ * Original: COMMON::1c62 (44 bytes)
+ * -------------------------------------------------------------------------- */
+void periodic_5tick_hid_timeout(void)
+{
+    g_tmr_shared_bits_hi |= 0x01U; /* bit 0x38 */
+    if ((g_hid_mode_flags & 0x10U) != 0U) {
+        g_tmr_shared_bits |= 0x80U; /* bit 0x37 */
+    }
+    tick_hid_hook_9fea();
+    if (g_hid_repeat_active != 0U && g_hid_timeout_cnt != 0U) {
+        g_hid_timeout_cnt--;
+        if (g_hid_timeout_cnt == 0U) {
+            g_hid_timeout_flag = 0xffU;
+            g_hid_repeat_active = 0U;
+        }
+    }
+}
+
+/* --------------------------------------------------------------------------
+ * periodic_1ms_subtask  [MISCLASSIFIED: scheduler/timer, not UART]
+ * Original: COMMON::1b93 (172 bytes)
+ * Note: Includes compiler jump-table dispatch on g_tick_outer.
+ * -------------------------------------------------------------------------- */
+void periodic_1ms_subtask(uint8_t skip_sub)
+{
+    periodic_pre_tick_hook();
+    g_tick_div10++;
+    if (g_tick_div10 >= 10U) {
+        g_tick_div10 = 0U;
+    }
+
+    if ((skip_sub == 1U) || ((g_tick_div10 % 5U) != 0U)) {
+        return;
+    }
+
+    periodic_5tick_hid_timeout();
+    g_tick_phase++;
+    if ((g_tick_phase & 1U) != 0U) {
+        tick_odd_handler_9f60();
+        return;
+    }
+
+    tick_even_preamble_9fec();
+    switch (g_tick_phase) {
+    case 2U:
+        tick_phase2_handler();
+        break;
+    case 4U:
+        tick_phase4_handler();
+        break;
+    case 6U:
+        tick_phase6_handler();
+        break;
+    case 8U:
+        g_tick_toggle++;
+        if ((g_tick_toggle & 1U) != 0U) {
+            tick_phase8_odd_handler();
+        } else {
+            tick_phase8_even_handler();
+        }
+        break;
+    default:
+        g_tick_phase = 0U;
+        break;
+    }
+
+    if (g_tick_phase != 0U) {
+        return;
+    }
+
+    g_tick_outer++;
+    if ((g_tick_outer & 1U) != 0U) {
+        tick_outer_handler_a021();
+        return;
+    }
+
+    switch (g_tick_outer) {
+    case 2U:
+    case 4U:
+    case 6U:
+    case 8U:
+    case 10U:
+    case 12U:
+    case 14U:
+    case 16U:
+    case 18U:
+        if (g_tick_outer == 2U || g_tick_outer == 6U || g_tick_outer == 10U || g_tick_outer == 14U) {
+            tick_outer_case2_a022();
+        } else {
+            tick_outer_case4_a024();
+        }
+        break;
+    default:
+        break;
+    }
+}
+
+/* --------------------------------------------------------------------------
+ * ec_main_loop_dispatch  [MISCLASSIFIED: main loop dispatcher, not UART2 ISR]
+ * Original: COMMON::1a37 (288 bytes)
+ * Polls shared event bitfields 0x26/0x27 and dispatches host, UART, power,
+ * KBC, and HID tasks while any event flag remains pending.
+ * -------------------------------------------------------------------------- */
+void ec_main_loop_dispatch(void)
+{
+    while ((g_tmr_shared_bits != 0U) || (g_tmr_shared_bits_hi != 0U)) {
+        if ((g_tmr_shared_bits_hi & 0x10U) != 0U) {
+            g_tmr_shared_bits_hi &= (uint8_t)~0x10U; /* bit 0x3c */
+        }
+        if ((g_tmr_shared_bits_hi & 0x20U) != 0U) {
+            g_tmr_shared_bits_hi &= (uint8_t)~0x20U; /* bit 0x3d */
+        }
+
+        gpio_poll_port_j_alw_pg();
+
+        if ((g_pwr_irq_flags_a != 0U) || (g_pwr_irq_flags_b != 0U)) {
+            os_host_cmd_handler();
+        }
+
+        if ((g_pwr_init_elapsed != 0UL) &&
+            (g_host_evt_suppress_a != 1U) &&
+            (g_host_evt_suppress_b != 1U)) {
+            ITE_GPIO_GPDRD = (uint8_t)(ITE_GPIO_GPDRD | 0x08U);
+        }
+
+        if ((g_pwr_init_mask_19 & 0x04U) != 0U) {
+            g_pwr_init_mask_19 &= (uint8_t)~0x04U;
+            ec_log_printf(0U, (const char *)FMT_UART2_IRQ_TRIG);
+        }
+        if ((g_pwr_init_mask_19 & 0x40U) != 0U) {
+            g_pwr_init_mask_19 &= (uint8_t)~0x40U;
+            sanity_cmd_handler();
+        }
+        if ((g_pwr_init_mask_19 & 0x08U) != 0U) {
+            g_pwr_init_mask_19 &= (uint8_t)~0x08U;
+            g_log_printf_arg0 = (uint8_t)(((ITE_GPIO_GPDRF & 0x20U) != 0U) ? 1U : 0U);
+            ec_log_printf(1U, (const char *)FMT_WU65_GPF5, g_log_printf_arg0);
+        }
+        if ((g_pwr_flags & 0x80U) != 0U) {
+            g_pwr_flags &= (uint8_t)~0x80U;
+            g_log_printf_arg0 = g_uart_debug_val;
+            ec_log_printf(1U, (const char *)FMT_NORMAL_DEBUG, g_log_printf_arg0);
+        }
+
+        if ((g_tmr_shared_bits & 0x02U) != 0U) { /* bit 0x31 */
+            g_tmr_shared_bits &= (uint8_t)~0x02U;
+            main_loop_resume_hook();
+            continue;
+        }
+
+        if ((g_tmr_shared_bits & 0x08U) != 0U) { /* bit 0x33 */
+            g_tmr_shared_bits &= (uint8_t)~0x08U;
+        }
+        if ((g_tmr_shared_bits & 0x10U) != 0U) { /* bit 0x34 */
+            g_tmr_shared_bits &= (uint8_t)~0x10U;
+        }
+        if ((g_tmr_shared_bits & 0x20U) != 0U) { /* bit 0x35 */
+            g_tmr_shared_bits &= (uint8_t)~0x20U;
+            periodic_1ms_subtask(0U);
+        }
+        if ((g_tmr_shared_bits & 0x80U) != 0U) { /* bit 0x37 */
+            uint8_t val = g_uart_heartbeat_cnt;
+            g_tmr_shared_bits &= (uint8_t)~0x80U;
+            g_uart_heartbeat_cnt = (uint8_t)(val + 1U);
+            uart_ring_push_byte(val);
+            kbc_periodic_poll();
+        }
+
+        hid_log_packet();
+        ITE_INTC_IER1 = (uint8_t)(ITE_INTC_IER1 | 0x06U);
+
+        if (g_kbc_delay_cnt != 0U) {
+            g_kbc_pending_byte = 0xecU;
+            gpio_gpf4_clear_after_read(&g_kbc_delay_cnt);
+        }
+        kbc_dispatch_pending_byte(g_kbc_delay_cnt);
+
+        if ((g_tmr_shared_bits_hi & 0x01U) != 0U) { /* bit 0x38 */
+            g_tmr_shared_bits_hi &= (uint8_t)~0x01U;
+            kbc_timer_tick_handler();
+        }
+        if ((g_tmr_shared_bits_hi & 0x40U) != 0U) { /* bit 0x3e */
+            g_tmr_shared_bits_hi &= (uint8_t)~0x40U;
+            main_loop_hook_a030();
+        }
+        if ((g_tmr_shared_bits_hi & 0x80U) != 0U) { /* bit 0x3f */
+            g_tmr_shared_bits_hi &= (uint8_t)~0x80U;
+            main_loop_hook_a033();
+        }
+        if (g_main_loop_flag_91ee != 0U) {
+            g_main_loop_flag_91ee = 0U;
+        }
+        main_loop_hook_a037();
+    }
+}

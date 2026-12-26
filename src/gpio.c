@@ -1,0 +1,1621 @@
+/*
+ * gpio.c - IT5570E GPIO pin dump, port edge polling, OS_RGPIO/OS_WGPIO host
+ * interface, PCA9535 I2C IO expander driver, and power/flash-stage GPIO
+ * helpers.
+ *
+ * Accounts for all 176 functions mapped to "gpio" in tools/subsystem_map.json:
+ *   - Core GPIO & pin dump (bank1):
+ *       bank1:a5a7 (gpio_dump_gpcr) + outlined helpers a91b, a920, a921, a926,
+ *       a927, a92f, a94a, a952, a958, a965, a970, a977, a988, a98f, a99d, a9b9.
+ *   - Port edge pollers & OS GPIO API (bank1):
+ *       bank1:c8a4, ca18, cb8b, cc17, cd07, cecc, cf47, cf6e, cf8b, cfb8, d0ac
+ *       + outlined fragments/helpers cb81, cebc, cec4, d205, d20e, d210, d219,
+ *       d221, d223, d22c, d235, d243, d24e, d250, d257, d265, d274, d278, d27e,
+ *       d288, d28f, d29a, d2ab, d2ba, d2c8, d2cf, d2db, d2e6, d2ed, d354, d358,
+ *       d35f, abd7, abe3.
+ *   - PCA9535 I2C IO expander driver (bank1):
+ *       bank1:ac0c, ac48, ac8f, ad6f, ae2d, ae7e, ae91, aec5
+ *       + outlined helpers adf7, ae0d, ae23, b344, b346, b349, b351, b39f, b3b0,
+ *       b3d7, b3d8.
+ *   - Board/power/altfunc GPIO helpers (bank0):
+ *       bank0:984f, 9fba, cbc9, cd7d, cd93, ce66, ce6c, cf10, cf26, cf3c, cf4f,
+ *       cfdd, cff9, d02a, d03d, d05a, d0f8, d10e, d124, d687, d68e, d6b5, d71e,
+ *       d74c, d753, d762, d788.
+ *   - Misclassified KBC/HID/PS2 init helpers (bank0):
+ *       bank0:8e8d (empty ret), 987c, 98a5, 98ab, 98ce, 9d85, a1f8.
+ *   - Misclassified SC8886 charger & PD power-budget helpers (bank0):
+ *       bank0:9fed, a236, a25e, a68b, a7e5, a840, a850, a869, a870, a871, a87a,
+ *       a89a, a8ac, a8b9, a8d2, a8da, a8f4, a90b, a915.
+ *   - Misclassified SMBus multi-channel reset, quick-cmd & poll state machine:
+ *       common:1d40, 1d4e, 232c, 2694, 2732, 2740, 274d, 276a;
+ *       bank0:9fdf, b018 + 32 outlined descriptor fragments be70, be73, be79,
+ *       be84, be90, be92, be9c, bea7, bebc, bee4, bf6d, bf70, bf99, bfb9, bfe4,
+ *       bfe5, bfe9, bff1, bffb, c011, c01a, c023, c02c, c07a, c082, c08a, c0d0,
+ *       c0d7, c0e9, c0ee, c1a9, c1ca.
+ */
+
+#include "sdcc_compat.h"
+#include "it5570_mmio.h"
+#include "ec_globals.h"
+
+/* --- 8051 SFR/SBIT & internal RAM definitions --- */
+SFR_AT(SFR_TH1,   0x8d);
+SFR_AT(SFR_TL1,   0x8b);
+SBIT_AT(SBIT_TR1, 0x8e); /* TCON.6 */
+SBIT_AT(SBIT_TF1, 0x8f); /* TCON.7 */
+SBIT_AT(SBIT_ET1, 0xab); /* IE.3 */
+
+#if defined(__SDCC) || defined(SDCC)
+#define IDATA_REG(type, addr)     (*(__idata volatile type *)(addr))
+#else
+#define IDATA_REG(type, addr)     (*(volatile type *)(uintptr_t)(addr))
+#endif
+
+#define g_kbc_flag_49             DATA_REG(uint8_t, 0x49)
+#define g_kbc_flag_4a             DATA_REG(uint8_t, 0x4a)
+#define g_kbc_flag_4c             DATA_REG(uint8_t, 0x4c)
+#define g_kbc_flag_4d             DATA_REG(uint8_t, 0x4d)
+#define g_kbc_flag_4e             DATA_REG(uint8_t, 0x4e)
+#define g_kbc_flag_4f             DATA_REG(uint8_t, 0x4f)
+#define g_kbc_flag_53             DATA_REG(uint8_t, 0x53)
+#define g_kbc_flag_54             DATA_REG(uint8_t, 0x54)
+#define g_kbc_ctrl_byte_2d        DATA_REG(uint8_t, 0x2d) /* bit 1 = 8051 bit 0x69 */
+#define g_gpio_evt_1a             DATA_REG(uint8_t, 0x1a)
+#define g_gpio_evt_1b             DATA_REG(uint8_t, 0x1b)
+#define g_gpio_evt_1c             DATA_REG(uint8_t, 0x1c)
+#define g_gpio_evt_1d             DATA_REG(uint8_t, 0x1d)
+#define g_gpio_evt_1e             DATA_REG(uint8_t, 0x1e)
+#define g_gpio_evt_1f             DATA_REG(uint8_t, 0x1f)
+#define g_pd_active_flags_18      DATA_REG(uint8_t, 0x18)
+#define g_kbc_iram_buf_6d         IDATA_REG(uint8_t, 0x6d)
+
+/* --- Shared Keil overlay arg slot used before I2C transfer helpers --- */
+#define g_i2c_xfer_hdr_byte       XDATA_REG(uint8_t, 0x96c0)
+#define g_i2c_xfer_data_hi        XDATA_REG(uint8_t, 0x96c1)
+#define g_i2c_xfer_data_lo        XDATA_REG(uint8_t, 0x96c2)
+#define g_i2c_xfer_pad            XDATA_REG(uint8_t, 0x96c3)
+#define g_i2c_rd_cmd              XDATA_REG(uint8_t, 0x96b8)
+#define g_i2c_rd_word             XDATA_REG(uint16_t, 0x96b9)
+#define g_i2c_xfer_val_slot       XDATA_REG(uint8_t, 0x96aa)
+#define g_i2c_rx_scratch          XDATA_REG(uint8_t, 0x9698)
+#define g_smbus_spin_scratch      XDATA_REG(uint8_t, 0x96cc)
+
+/* --- Constants --- */
+#define PCA9535_I2C_CH            5U
+#define PCA9535_I2C_ADDR          0x48U
+#define CHARGER_I2C_CH            4U
+#define CHARGER_I2C_ADDR_W        0x16U
+#define CHARGER_I2C_ADDR_R        0x12U
+#define SMBUS_CH_COUNT            6U
+#define SMBUS_POLL_LIMIT          0x32U
+#define GPIO_PIN_MAX_BANK         0x50U
+#define GPIO_PIN_PORT_M_END       0x57U
+#define GPIO_PIN_IOEXP_BASE       0xc8U
+#define GPIO_PIN_IOEXP0_END       0xcfU
+#define GPIO_PIN_IOEXP1_BASE      0xd0U
+#define GPIO_PIN_IOEXP1_END       0xd7U
+#define CHG_HOLD_COUNT_MAX        0xa8c0U
+
+/* --- ROM format strings (COMMON 0x5628..0x62c2) --- */
+#define FMT_GPCR_NA               CODE_ARR(char, 0x5628)
+#define STR_OUTPUT                CODE_ARR(char, 0x564e)
+#define STR_PU                    CODE_ARR(char, 0x5655)
+#define STR_SPACE2                CODE_ARR(char, 0x5658)
+#define STR_PD                    CODE_ARR(char, 0x565b)
+#define FMT_GPCR_OT               CODE_ARR(char, 0x565e)
+#define STR_OD                    CODE_ARR(char, 0x5684)
+#define STR_PUSHPULL              CODE_ARR(char, 0x5687)
+#define FMT_GPCR_VAL              CODE_ARR(char, 0x5690)
+#define STR_INPUT                 CODE_ARR(char, 0x56b2)
+#define FMT_GPCR_ALT              CODE_ARR(char, 0x56b9)
+#define STR_ALT                   CODE_ARR(char, 0x56d2)
+#define STR_CRLF                  CODE_ARR(char, 0x56d9)
+#define FMT_PCA_WRITE_FAIL        CODE_ARR(char, 0x5799)
+#define FMT_PCA_READ_FAIL         CODE_ARR(char, 0x57b4)
+#define FMT_PCA_IN0               CODE_ARR(char, 0x57ce)
+#define FMT_PCA_IN1               CODE_ARR(char, 0x57eb)
+#define FMT_PCA_OUT0              CODE_ARR(char, 0x5808)
+#define FMT_PCA_OUT1              CODE_ARR(char, 0x5826)
+#define FMT_PCA_INV0              CODE_ARR(char, 0x5844)
+#define FMT_PCA_INV1              CODE_ARR(char, 0x5865)
+#define FMT_PCA_CFG0              CODE_ARR(char, 0x5886)
+#define FMT_PCA_CFG1              CODE_ARR(char, 0x58a4)
+#define FMT_IOEXP_MISSING         CODE_ARR(char, 0x58c2)
+#define FMT_PCA_ID                CODE_ARR(char, 0x58d7)
+#define FMT_PD1_INT               CODE_ARR(char, 0x5f52)
+#define FMT_PD1_CABLE             CODE_ARR(char, 0x5f78)
+#define STR_ATTACHED              CODE_ARR(char, 0x5f8e)
+#define STR_UNATTACHED            CODE_ARR(char, 0x5f97)
+#define FMT_PD2_CABLE             CODE_ARR(char, 0x5fa2)
+#define FMT_PD2_INT               CODE_ARR(char, 0x5fb8)
+#define FMT_PWR_KEY               CODE_ARR(char, 0x5fd0)
+#define STR_PRESS                 CODE_ARR(char, 0x5fdf)
+#define STR_RELEASE               CODE_ARR(char, 0x5fe5)
+#define FMT_ADAPTER_PLUG          CODE_ARR(char, 0x5fed)
+#define STR_IN                    CODE_ARR(char, 0x5fff)
+#define STR_OUT                   CODE_ARR(char, 0x6002)
+#define FMT_BAT_PLUG              CODE_ARR(char, 0x6006)
+#define FMT_SOC_SLP5              CODE_ARR(char, 0x6018)
+#define FMT_LID                   CODE_ARR(char, 0x6031)
+#define STR_OPEN                  CODE_ARR(char, 0x604a)
+#define FMT_ALS                   CODE_ARR(char, 0x604f)
+#define STR_TRIGGER               CODE_ARR(char, 0x6062)
+#define FMT_WIFI_SW               CODE_ARR(char, 0x606a)
+#define FMT_DEPOP_MUTE            CODE_ARR(char, 0x608a)
+#define FMT_PROCHOT               CODE_ARR(char, 0x60a4)
+#define FMT_PLT_RST               CODE_ARR(char, 0x60d7)
+#define FMT_WARM_REBOOT           CODE_ARR(char, 0x60f0)
+#define FMT_SOC_PWR_OK            CODE_ARR(char, 0x6102)
+#define FMT_S3_P_OFF              CODE_ARR(char, 0x611e)
+#define FMT_S5_P_OFF              CODE_ARR(char, 0x6129)
+#define FMT_S3_N_OFF              CODE_ARR(char, 0x6134)
+#define FMT_S5_N_OFF              CODE_ARR(char, 0x613f)
+#define FMT_SOC_SLP3              CODE_ARR(char, 0x614a)
+#define FMT_THERMTRIP_SHUTDOWN    CODE_ARR(char, 0x6163)
+#define FMT_THERMTRIP_INT         CODE_ARR(char, 0x6190)
+#define FMT_SYS_S0_PG             CODE_ARR(char, 0x61ad)
+#define FMT_SYS_S3_PG             CODE_ARR(char, 0x61c8)
+#define FMT_DOCK_PLUG             CODE_ARR(char, 0x61e3)
+#define FMT_SYS_ALW_PG            CODE_ARR(char, 0x61f2)
+#define FMT_WWAN_SW               CODE_ARR(char, 0x620d)
+#define FMT_GPDRB_DBG             CODE_ARR(char, 0x622d)
+#define FMT_OS_RGPIO_PIN          CODE_ARR(char, 0x623d)
+#define FMT_OS_RGPIO_VAL          CODE_ARR(char, 0x625a)
+#define FMT_OS_WGPIO_VAL          CODE_ARR(char, 0x627e)
+#define FMT_OS_WGPIO_INVALID      CODE_ARR(char, 0x62a2)
+#define FMT_OS_WGPIO_PIN          CODE_ARR(char, 0x62c2)
+
+/* --- External subsystem declarations --- */
+extern void ec_log_printf(uint8_t level, const char __code *fmt, ...);
+extern uint8_t i2c_master_cmd_xfer(uint8_t ch, uint8_t mode, uint8_t addr);
+extern uint8_t i2c_master_write_read(uint8_t ch, uint8_t addr_r, uint8_t addr_w);
+extern uint8_t i2c_bus_wait_ready(uint8_t ch, uint8_t timeout_mode);
+extern void acpi_int_event_set(uint32_t event_mask);
+extern void led_blink_update(void);
+extern void bat_poll_status_and_protect(void);
+extern uint8_t pd_trigger_interrupt_slave(void);
+extern uint8_t pd_get_port1_attached(void);
+extern uint8_t pd_get_port2_attached(void);
+extern void pd_parse_src_pdo(uint8_t reg_addr);
+extern void delay_ms_busy(uint16_t ms);
+extern void pwr_trigger_warm_reboot(uint8_t arg0, uint8_t arg1);
+extern void ec_backup_regs_sync(void);
+extern void smfi_spi_bus_select_ext(void);
+extern void ext_flash_update_board_id(uint8_t cur_id, uint8_t flash_id, uint8_t method);
+extern void kbc_init_stage_a(void);
+extern void kbc_init_stage_b(void);
+extern void kbc_init_stage_c(void);
+extern void kbc_init_stage_d(void);
+extern void kbc_clear_buf_e0(void);
+extern void kbc_clear_irq_flags(void);
+extern void charger_secondary_poll(void);
+extern void charger_post_step_a8e8(void);
+extern void charger_pre_step_a900(void);
+extern void pwr_seq_step_d73c(void);
+extern void pwr_seq_step_d744(void);
+
+typedef void (*smbus_cb_fn_t)(void);
+
+static uint16_t be_addr_u16(uint8_t hi, uint8_t lo)
+{
+    return (uint16_t)(((uint16_t)hi << 8) | lo);
+}
+
+static uint16_t swap_u16_bytes(uint16_t val)
+{
+    return (uint16_t)(((val & 0x00ffU) << 8) | ((val >> 8) & 0x00ffU));
+}
+
+/* ==========================================================================
+ * PART 1: Core GPIO Inspection & Pin Dump (bank1:a5a7..a9b9)
+ * ========================================================================== */
+
+/* --------------------------------------------------------------------------
+ * gpio_dump_gpcr
+ * Original: BANK1::a5a7 (548 bytes)
+ * Note: Absorbs 16 tiny outlined helpers: bank1:a91b, a920, a921, a926, a927,
+ * a92f, a94a, a952, a958, a965, a970, a977, a988, a98f, a99d, a9b9.
+ * -------------------------------------------------------------------------- */
+void gpio_dump_gpcr(uint16_t gpdr_addr, char port_letter)
+{
+    uint8_t pin;
+
+    for (pin = 0U; pin < 8U; pin++) {
+        uint8_t gpcr = XDATA_REG(uint8_t, gpdr_addr + pin);
+        uint8_t mode = (uint8_t)(gpcr & 0xc0U);
+        const char __code *pull_up   = ((gpcr & 0x04U) != 0U) ? STR_PU : STR_SPACE2;
+        const char __code *pull_down = ((gpcr & 0x02U) != 0U) ? STR_PD : STR_SPACE2;
+        uint8_t level = ((XDATA_REG(uint8_t, gpdr_addr) & (uint8_t)(1U << pin)) != 0U) ? 1U : 0U;
+
+        if (mode == 0x40U) {
+            if (port_letter == 'C' || port_letter == 'G' ||
+                port_letter == 'I' || port_letter == 'M') {
+                ec_log_printf(1U, FMT_GPCR_NA, port_letter, pin, gpcr,
+                              STR_OUTPUT, pull_up, pull_down, level);
+            } else {
+                uint8_t gpot = XDATA_REG(uint8_t, (uint16_t)(ITE_GPIO_GPOT_CHAR_BASE + (uint8_t)port_letter));
+                const char __code *od_str = ((gpot & (uint8_t)(1U << pin)) != 0U) ? STR_OD : STR_PUSHPULL;
+                ec_log_printf(1U, FMT_GPCR_OT, port_letter, pin, gpcr,
+                              STR_OUTPUT, pull_up, pull_down, level, od_str);
+            }
+        } else if (mode == 0x80U) {
+            ec_log_printf(1U, FMT_GPCR_VAL, port_letter, pin, gpcr,
+                          STR_INPUT, pull_up, pull_down, level);
+        } else if (mode == 0x00U) {
+            ec_log_printf(1U, FMT_GPCR_ALT, port_letter, pin, gpcr,
+                          STR_ALT, pull_up, pull_down);
+        }
+    }
+    ec_log_printf(1U, STR_CRLF);
+}
+
+/* ==========================================================================
+ * PART 2: PCA9535 I2C IO Expander Driver (bank1:ac0c..aec5)
+ * ========================================================================== */
+
+/* --------------------------------------------------------------------------
+ * pca9535_write_reg
+ * Original: BANK1::ac0c (60 bytes)
+ * Note: Absorbs outlined fragments bank1:b349, b3d7.
+ * -------------------------------------------------------------------------- */
+uint8_t pca9535_write_reg(uint8_t reg, uint8_t value)
+{
+    uint8_t ok;
+
+    g_i2c_xfer_val_slot = value;
+    g_i2c_xfer_hdr_byte = reg;
+    g_i2c_xfer_data_hi  = (uint8_t)((uint16_t)&g_i2c_xfer_val_slot >> 8);
+    g_i2c_xfer_data_lo  = (uint8_t)((uint16_t)&g_i2c_xfer_val_slot & 0xffU);
+    ok = i2c_master_cmd_xfer(PCA9535_I2C_CH, 0x88U, PCA9535_I2C_ADDR);
+    if (ok != 1U) {
+        ec_log_printf(1U, FMT_PCA_WRITE_FAIL, reg);
+    }
+    return ok;
+}
+
+/* --------------------------------------------------------------------------
+ * pca9535_read_reg
+ * Original: BANK1::ac48 (71 bytes)
+ * Note: Absorbs outlined fragments bank1:b349, b3d7.
+ * -------------------------------------------------------------------------- */
+uint8_t pca9535_read_reg(uint8_t reg, uint8_t __xdata *out_val)
+{
+    uint8_t ok;
+
+    g_i2c_xfer_hdr_byte = reg;
+    g_i2c_xfer_data_hi  = (uint8_t)((uint16_t)out_val >> 8);
+    g_i2c_xfer_data_lo  = (uint8_t)((uint16_t)out_val & 0xffU);
+    ok = i2c_master_cmd_xfer(PCA9535_I2C_CH, 0x08U, PCA9535_I2C_ADDR);
+    if (ok != 1U) {
+        ec_log_printf(1U, FMT_PCA_READ_FAIL, reg);
+    }
+    return ok;
+}
+
+/* --------------------------------------------------------------------------
+ * pca9535_write_pin
+ * Original: BANK1::ac8f (111 bytes)
+ * Note: Absorbs outlined fragments bank1:abd7, b351, b39f.
+ * -------------------------------------------------------------------------- */
+uint8_t pca9535_write_pin(uint8_t port, uint8_t pin, uint8_t value)
+{
+    uint8_t reg = (port == 0U) ? 0x02U : 0x03U;
+    uint8_t cur = 0U;
+
+    g_pca9535_op_args[0] = port;
+    g_pca9535_op_args[1] = pin;
+    g_pca9535_op_args[2] = value;
+    g_pca9535_op_args[3] = reg;
+    pca9535_read_reg(reg, &cur);
+
+    if (port != 0U) {
+        pin = (uint8_t)(pin - 8U);
+    }
+    if (value == 0U) {
+        cur = (uint8_t)(cur & (uint8_t)(~(uint8_t)(1U << pin)));
+    } else {
+        cur = (uint8_t)(cur | (uint8_t)(1U << pin));
+    }
+    g_pca9535_op_args[4] = cur;
+    return pca9535_write_reg(reg, cur);
+}
+
+/* --------------------------------------------------------------------------
+ * pca9535_read_pin
+ * Original: BANK1::abe3 (39 bytes)
+ * -------------------------------------------------------------------------- */
+static uint8_t pca9535_read_pin(uint8_t port, uint8_t pin)
+{
+    uint8_t reg = (port == 0U) ? 0x00U : 0x01U;
+    uint8_t val = 0U;
+
+    pca9535_read_reg(reg, &val);
+    return ((val & (uint8_t)(1U << pin)) != 0U) ? 1U : 0U;
+}
+
+/* --------------------------------------------------------------------------
+ * pca9535_dump_all_regs
+ * Original: BANK1::ad6f (136 bytes)
+ * Note: Absorbs outlined helpers bank1:adf7, ae0d, ae23, b344, b346, b3b0.
+ * -------------------------------------------------------------------------- */
+void pca9535_dump_all_regs(void)
+{
+    g_pca9535_dump_byte = 0U;
+    pca9535_read_reg(0U, &g_pca9535_dump_byte);
+    ec_log_printf(1U, FMT_PCA_IN0, g_pca9535_dump_byte);
+    pca9535_read_reg(1U, &g_pca9535_dump_byte);
+    ec_log_printf(1U, FMT_PCA_IN1, g_pca9535_dump_byte);
+    pca9535_read_reg(2U, &g_pca9535_dump_byte);
+    ec_log_printf(1U, FMT_PCA_OUT0, g_pca9535_dump_byte);
+    pca9535_read_reg(3U, &g_pca9535_dump_byte);
+    ec_log_printf(1U, FMT_PCA_OUT1, g_pca9535_dump_byte);
+    pca9535_read_reg(4U, &g_pca9535_dump_byte);
+    ec_log_printf(1U, FMT_PCA_INV0, g_pca9535_dump_byte);
+    pca9535_read_reg(5U, &g_pca9535_dump_byte);
+    ec_log_printf(1U, FMT_PCA_INV1, g_pca9535_dump_byte);
+    pca9535_read_reg(6U, &g_pca9535_dump_byte);
+    ec_log_printf(1U, FMT_PCA_CFG0, g_pca9535_dump_byte);
+    pca9535_read_reg(7U, &g_pca9535_dump_byte);
+    ec_log_printf(1U, FMT_PCA_CFG1, g_pca9535_dump_byte);
+}
+
+/* --------------------------------------------------------------------------
+ * pca9535_init_defaults
+ * Original: BANK1::ae2d (81 bytes)
+ * Note: Absorbs outlined helper bank1:ae7e (writes 0xff to reg 6 and reg 7).
+ * -------------------------------------------------------------------------- */
+void pca9535_init_defaults(void)
+{
+    uint8_t dummy[2];
+
+    dummy[0] = 0U;
+    dummy[1] = 0U;
+    pca9535_read_reg(0U, &dummy[0]);
+    pca9535_read_reg(1U, &dummy[1]);
+    pca9535_write_reg(6U, 0xffU);
+    pca9535_write_reg(7U, 0xffU);
+    pca9535_write_reg(3U, g_pca9535_port1_cfg);
+}
+
+/* --------------------------------------------------------------------------
+ * ioexp_check_present
+ * Original: BANK1::ae91 (52 bytes)
+ * Note: Absorbs outlined fragment bank1:b3d8.
+ * -------------------------------------------------------------------------- */
+uint8_t ioexp_check_present(void)
+{
+    uint8_t ok;
+
+    g_i2c_rx_scratch    = 0U;
+    g_i2c_xfer_hdr_byte = 0x00U;
+    g_i2c_xfer_data_hi  = (uint8_t)((uint16_t)&g_i2c_rx_scratch >> 8);
+    g_i2c_xfer_data_lo  = (uint8_t)((uint16_t)&g_i2c_rx_scratch & 0xffU);
+    ok = i2c_master_cmd_xfer(PCA9535_I2C_CH, 0x08U, PCA9535_I2C_ADDR);
+    if (ok != 1U) {
+        ec_log_printf(1U, FMT_IOEXP_MISSING);
+    }
+    return ok;
+}
+
+/* --------------------------------------------------------------------------
+ * pca9535_read_board_id
+ * Original: BANK1::aec5 (153 bytes)
+ * Reads PCA9535 inputs and encodes GPDRJ[1:0]/GPDRF[1:0] board-ID straps.
+ * -------------------------------------------------------------------------- */
+uint8_t pca9535_read_board_id(void)
+{
+    uint8_t port0_val = 0U;
+    uint8_t port1_val = 0U;
+    uint8_t raw_straps;
+    uint8_t encoded;
+
+    pca9535_read_reg(0U, &port0_val);
+    pca9535_read_reg(1U, &port1_val);
+
+    raw_straps = (uint8_t)(((ITE_GPIO_GPDRJ & 0x03U) << 2) | (ITE_GPIO_GPDRF & 0x03U));
+    g_board_id_straps = raw_straps;
+
+    encoded = (uint8_t)((raw_straps & 0x07U) << 3);
+    encoded = (uint8_t)(encoded | ((raw_straps & 0x08U) << 4));
+    encoded = (uint8_t)(encoded | 0x04U);
+
+    g_board_id_encoded = encoded;
+    g_board_id_word    = (uint16_t)encoded;
+    ec_log_printf(1U, FMT_PCA_ID, g_board_id_word, 0U, encoded);
+    return (uint8_t)(encoded & 0x3fU);
+}
+
+/* ==========================================================================
+ * PART 3: GPIO Port Edge Polling & OS_RGPIO / OS_WGPIO (bank1:c8a4..d35f)
+ * ========================================================================== */
+
+/* --------------------------------------------------------------------------
+ * gpio_poll_port_a_pd_int
+ * Original: BANK1::c8a4 (289 bytes)
+ * Note: Absorbs outlined fragments bank1:d219, d22c, d235, d243.
+ * -------------------------------------------------------------------------- */
+void gpio_poll_port_a_pd_int(void)
+{
+    if ((g_gpio_evt_1a & 0x01U) != 0U) {
+        g_gpio_evt_1a = (uint8_t)(g_gpio_evt_1a & 0xfeU);
+        ec_log_printf(1U, FMT_PD1_INT, ITE_GPIO_GPDRA,
+                      ((ITE_GPIO_GPDRA & 0x40U) != 0U) ? 1U : 0U);
+        if ((ITE_GPIO_GPDRA & 0x40U) == 0U) {
+            uint8_t port_id = pd_trigger_interrupt_slave();
+            if (port_id == 1U) {
+                const char __code *st = (pd_get_port1_attached() != 0U) ? STR_ATTACHED : STR_UNATTACHED;
+                ec_log_printf(1U, FMT_PD1_CABLE, st);
+                pd_parse_src_pdo(0xceU);
+            } else {
+                g_pd_p1_extra_94fe = 0U;
+                g_pd_p1_extra_94fc = 0U;
+                g_pd_pwr_budget_p1 = 0U;
+                g_pd_p1_volt_mv    = 0U;
+                g_pd_p1_curr_ma    = 0U;
+            }
+            if (port_id == 2U) {
+                const char __code *st = (pd_get_port2_attached() != 0U) ? STR_ATTACHED : STR_UNATTACHED;
+                ec_log_printf(1U, FMT_PD2_CABLE, st);
+                pd_parse_src_pdo(0xd0U);
+            } else {
+                g_pd_p1_extra_94fe = 0U;
+                g_pd_p1_extra_94fc = 0U;
+                g_pd_pwr_budget_p2 = 0U;
+                g_pd_p2_volt_mv    = 0U;
+                g_pd_p2_curr_ma    = 0U;
+            }
+        }
+    }
+
+    if ((g_gpio_evt_1a & 0x02U) != 0U) {
+        g_gpio_evt_1a = (uint8_t)(g_gpio_evt_1a & 0xfdU);
+        ec_log_printf(1U, FMT_PD2_INT, ITE_GPIO_GPDRA,
+                      ((ITE_GPIO_GPDRA & 0x80U) != 0U) ? 1U : 0U);
+        if ((ITE_GPIO_GPDRA & 0x80U) == 0U) {
+            uint8_t port_id = pd_trigger_interrupt_slave();
+            if (port_id == 1U) {
+                const char __code *st = (pd_get_port1_attached() != 0U) ? STR_ATTACHED : STR_UNATTACHED;
+                ec_log_printf(1U, FMT_PD1_CABLE, st);
+                pd_parse_src_pdo(0xceU);
+            } else {
+                g_pd_p1_extra_94fe = 0U;
+                g_pd_p1_extra_94fc = 0U;
+            }
+            if (port_id == 2U) {
+                const char __code *st = (pd_get_port2_attached() != 0U) ? STR_ATTACHED : STR_UNATTACHED;
+                ec_log_printf(1U, FMT_PD2_CABLE, st);
+                pd_parse_src_pdo(0xd0U);
+            } else {
+                g_pd_p1_extra_94fe = 0U;
+                g_pd_p1_extra_94fc = 0U;
+            }
+        }
+    }
+}
+
+/* --------------------------------------------------------------------------
+ * gpio_poll_port_b_pwr_key
+ * Original: BANK1::ca18 (361 bytes)
+ * Note: Absorbs outlined fragments bank1:cb81, d219, d22c, d24e, d250, d28f,
+ * d2e6, d35f.
+ * -------------------------------------------------------------------------- */
+void gpio_poll_port_b_pwr_key(void)
+{
+    if ((g_gpio_evt_1c & 0x08U) != 0U) {
+        g_gpio_evt_1c = (uint8_t)(g_gpio_evt_1c & 0xf7U);
+        if (g_sys_power_state == PWR_STATE_S0 || g_sys_power_state == PWR_STATE_STR) {
+            if (g_ec_cmd_ctrl_9363 == 0U) {
+                if ((ITE_GPIO_GPDRB & 0x08U) != 0U) {
+                    acpi_int_event_set(0x02U);
+                }
+            } else if (g_ec_cmd_ctrl_9363 == 1U) {
+                acpi_int_event_set(((ITE_GPIO_GPDRB & 0x08U) != 0U) ? 0x02U : 0x40U);
+            }
+        }
+        ec_log_printf(1U, FMT_PWR_KEY,
+                      ((ITE_GPIO_GPDRB & 0x08U) == 0U) ? STR_PRESS : STR_RELEASE);
+    }
+
+    if ((g_gpio_evt_1c & 0x01U) != 0U) {
+        g_gpio_evt_1c = (uint8_t)(g_gpio_evt_1c & 0xfeU);
+        if ((ITE_GPIO_GPDRB & 0x01U) == 0U) {
+            g_ac_present_flag = 1U;
+            g_pwr_init_flags  = (uint8_t)(g_pwr_init_flags | 0x01U);
+            acpi_int_event_set(0x04U);
+        } else {
+            g_ac_present_flag = 0U;
+            g_pwr_init_flags  = (uint8_t)(g_pwr_init_flags & 0xfeU);
+            acpi_int_event_set(0x08U);
+        }
+        ec_log_printf(1U, FMT_ADAPTER_PLUG,
+                      ((ITE_GPIO_GPDRB & 0x01U) == 0U) ? STR_IN : STR_OUT);
+        if ((ITE_GPIO_GPDRB & 0x05U) == 0U) {
+            if (g_bat_rsoc_raw < 0x5fU) {
+                g_pwr_init_flags = (uint8_t)((g_pwr_init_flags | 0x08U) & 0xfbU);
+            }
+        } else if ((ITE_GPIO_GPDRB & 0x01U) != 0U) {
+            g_pwr_init_flags = (uint8_t)((g_pwr_init_flags | 0x04U) & 0xf7U);
+        }
+        led_blink_update();
+        bat_poll_status_and_protect();
+    }
+
+    if ((g_gpio_evt_1c & 0x04U) != 0U) {
+        g_gpio_evt_1c = (uint8_t)(g_gpio_evt_1c & 0xfbU);
+        acpi_int_event_set(0x10U);
+        ec_log_printf(1U, FMT_BAT_PLUG,
+                      ((ITE_GPIO_GPDRB & 0x04U) == 0U) ? STR_IN : STR_OUT);
+        if ((ITE_GPIO_GPDRB & 0x04U) == 0U) {
+            g_pwr_init_flags = (uint8_t)(g_pwr_init_flags | 0x02U);
+        } else {
+            g_pwr_init_flags = (uint8_t)(g_pwr_init_flags & 0xfdU);
+        }
+        g_pwr_btn_clear_9570 = 0U;
+    }
+
+    if ((g_gpio_evt_1c & 0x20U) != 0U) {
+        g_gpio_evt_1c = (uint8_t)(g_gpio_evt_1c & 0xdfU);
+        if ((ITE_GPIO_GPDRB & 0x20U) != 0U && g_sys_power_state == PWR_STATE_STR) {
+            g_sys_power_state = PWR_STATE_SD;
+        }
+        ec_log_printf(1U, FMT_SOC_SLP5, ITE_GPIO_GPDRB,
+                      ((ITE_GPIO_GPDRB & 0x20U) != 0U) ? 1U : 0U);
+    }
+}
+
+/* --------------------------------------------------------------------------
+ * gpio_poll_port_c_lid_als
+ * Original: BANK1::cb8b (140 bytes)
+ * Note: Absorbs outlined fragments bank1:d205, d219, d274, d278, d2c8.
+ * -------------------------------------------------------------------------- */
+void gpio_poll_port_c_lid_als(void)
+{
+    if ((g_gpio_evt_1d & 0x01U) != 0U) {
+        g_gpio_evt_1d = (uint8_t)(g_gpio_evt_1d & 0xfeU);
+        acpi_int_event_set(0x0100U);
+        ec_log_printf(1U, FMT_LID, ITE_GPIO_GPDRC, STR_OPEN);
+    }
+    if ((g_gpio_evt_1d & 0x02U) != 0U) {
+        g_gpio_evt_1d = (uint8_t)(g_gpio_evt_1d & 0xfdU);
+        if (g_sys_power_state == PWR_STATE_S0) {
+            acpi_int_event_set(0x1000U);
+        }
+        ec_log_printf(1U, FMT_ALS, ITE_GPIO_GPDRC, STR_TRIGGER);
+    }
+    if ((g_gpio_evt_1d & 0x10U) != 0U) {
+        g_gpio_evt_1d = (uint8_t)(g_gpio_evt_1d & 0xefU);
+        acpi_int_event_set(0x0200U);
+        ec_log_printf(1U, FMT_WIFI_SW, ITE_GPIO_GPDRC,
+                      ((ITE_GPIO_GPDRC & 0x10U) != 0U) ? 1U : 0U);
+    }
+    if ((g_gpio_evt_1d & 0x40U) != 0U) {
+        g_gpio_evt_1d = (uint8_t)(g_gpio_evt_1d & 0xbfU);
+        ec_log_printf(1U, FMT_DEPOP_MUTE, ITE_GPIO_GPDRC, STR_TRIGGER);
+    }
+}
+
+/* --------------------------------------------------------------------------
+ * gpio_poll_port_d_prochot_rst
+ * Original: BANK1::cc17 (240 bytes)
+ * Note: Absorbs outlined fragments bank1:d219, d221, d223, d24e, d354, d358.
+ * -------------------------------------------------------------------------- */
+void gpio_poll_port_d_prochot_rst(void)
+{
+    if ((g_gpio_evt_1e & 0x20U) != 0U) {
+        g_gpio_evt_1e = (uint8_t)(g_gpio_evt_1e & 0xdfU);
+        g_prochot_status = 0U;
+        ec_log_printf(1U, FMT_PROCHOT, ITE_GPIO_GPDRD,
+                      ((ITE_GPIO_GPDRD & 0x20U) != 0U) ? 1U : 0U,
+                      g_prochot_status);
+    }
+
+    if ((g_gpio_evt_1e & 0x02U) != 0U) {
+        g_gpio_evt_1e = (uint8_t)(g_gpio_evt_1e & 0xfdU);
+        if ((ITE_GPIO_GPDRD & 0x02U) != 0U) {
+            ec_log_printf(1U, FMT_PLT_RST, ITE_GPIO_GPDRD, 0U);
+            if (g_sys_power_state != PWR_STATE_STR) {
+                delay_ms_busy(1000U);
+                if ((ITE_GPIO_GPDRB & 0x20U) == 0U && (ITE_GPIO_GPDRH & 0x01U) == 0U) {
+                    ec_log_printf(1U, FMT_WARM_REBOOT);
+                    pwr_trigger_warm_reboot(0U, 0U);
+                    g_pd_active_flags_18 = (uint8_t)(g_pd_active_flags_18 & 0xfbU);
+                }
+            }
+        }
+    }
+
+    if ((g_gpio_evt_1e & 0x10U) != 0U) {
+        g_gpio_evt_1e = (uint8_t)(g_gpio_evt_1e & 0xefU);
+        ec_log_printf(1U, FMT_SOC_PWR_OK, ITE_GPIO_GPDRD,
+                      ((ITE_GPIO_GPDRD & 0x10U) == 0U) ? 1U : 0U);
+        if ((ITE_GPIO_GPDRB & 0x20U) == 0U && (ITE_GPIO_GPDRH & 0x01U) == 0U &&
+            (ITE_GPIO_GPDRD & 0x10U) != 0U) {
+            acpi_int_event_set(0x10U);
+            ec_backup_regs_sync();
+        }
+    }
+}
+
+/* --------------------------------------------------------------------------
+ * gpio_poll_port_h_slp_pg
+ * Original: BANK1::cd07 (437 bytes)
+ * Note: Absorbs outlined fragments bank1:cebc, cec4, d20e, d210, d219, d250,
+ * d274, d2cf.
+ * -------------------------------------------------------------------------- */
+void gpio_poll_port_h_slp_pg(void)
+{
+    if ((g_gpio_evt_1f & 0x01U) != 0U) {
+        g_gpio_evt_1f = (uint8_t)(g_gpio_evt_1f & 0xfeU);
+        if ((ITE_GPIO_GPDRH & 0x10U) != 0U || g_sys_power_state < PWR_STATE_SD) {
+            if (g_sys_power_state == PWR_STATE_S0 && (ITE_GPIO_GPDRH & 0x01U) == 0U &&
+                (g_gpio_evt_1b & 0x02U) != 0U) {
+                ec_log_printf(1U, FMT_S3_P_OFF);
+                ITE_GPIO_GPDRD = (uint8_t)(ITE_GPIO_GPDRD & 0xfeU);
+                if ((ITE_GPIO_GPDRB & 0x20U) == 0U && (g_gpio_evt_1b & 0x08U) != 0U) {
+                    ec_log_printf(1U, FMT_S5_P_OFF);
+                    ITE_GPIO_GPDRJ = (uint8_t)(ITE_GPIO_GPDRJ & 0x7fU);
+                }
+                delay_ms_busy(0x1973U);
+            }
+            g_gpio_evt_1b = (uint8_t)(g_gpio_evt_1b & 0xf0U);
+
+            if ((ITE_GPIO_GPDRH & 0x01U) == 0U) {
+                if ((ITE_GPIO_GPDRB & 0x20U) == 0U) {
+                    ITE_GPIO_GPDRJ = (uint8_t)(ITE_GPIO_GPDRJ | 0x80U);
+                }
+                ITE_GPIO_GPDRD = (uint8_t)(ITE_GPIO_GPDRD | 0x01U);
+                if ((ITE_GPIO_GPDRB & 0x20U) == 0U && (ITE_GPIO_GPDRH & 0x01U) == 0U) {
+                    ITE_GPIO_GPDRH = (uint8_t)(ITE_GPIO_GPDRH | 0x08U);
+                    g_sys_power_state = PWR_STATE_S0;
+                }
+            } else {
+                ec_log_printf(1U, FMT_S3_N_OFF);
+                ITE_GPIO_GPDRD = (uint8_t)(ITE_GPIO_GPDRD & 0xfeU);
+                if ((ITE_GPIO_GPDRB & 0x20U) != 0U) {
+                    ec_log_printf(1U, FMT_S5_N_OFF);
+                    ITE_GPIO_GPDRJ = (uint8_t)(ITE_GPIO_GPDRJ & 0x7fU);
+                }
+                ITE_GPIO_GPDRH = (uint8_t)(ITE_GPIO_GPDRH & 0xf7U);
+                if ((ITE_GPIO_GPDRB & 0x20U) == 0U) {
+                    g_sys_power_state = PWR_STATE_STR;
+                } else {
+                    g_sys_power_state = PWR_STATE_SD;
+                }
+            }
+        }
+        ec_log_printf(1U, FMT_SOC_SLP3, ITE_GPIO_GPDRH,
+                      ((ITE_GPIO_GPDRH & 0x01U) != 0U) ? 1U : 0U);
+    }
+
+    if ((g_gpio_evt_1f & 0x04U) != 0U) {
+        g_gpio_evt_1f = (uint8_t)(g_gpio_evt_1f & 0xfbU);
+        if ((ITE_GPIO_GPDRH & 0x04U) != 0U) {
+            ec_log_printf(1U, FMT_THERMTRIP_SHUTDOWN);
+            acpi_int_event_set(0x01U);
+            ec_backup_regs_sync();
+        }
+        ec_log_printf(1U, FMT_THERMTRIP_INT, ITE_GPIO_GPDRH, STR_TRIGGER);
+    }
+
+    if ((g_gpio_evt_1f & 0x10U) != 0U) {
+        g_gpio_evt_1f = (uint8_t)(g_gpio_evt_1f & 0xefU);
+        ec_log_printf(1U, FMT_SYS_S0_PG, ITE_GPIO_GPDRH,
+                      ((ITE_GPIO_GPDRH & 0x10U) != 0U) ? 1U : 0U);
+        if ((ITE_GPIO_GPDRB & 0x20U) == 0U && (ITE_GPIO_GPDRH & 0x01U) == 0U &&
+            (ITE_GPIO_GPDRH & 0x10U) == 0U) {
+            acpi_int_event_set(0x04U);
+            ec_backup_regs_sync();
+        }
+    }
+
+    if ((g_gpio_evt_1f & 0x40U) != 0U) {
+        g_gpio_evt_1f = (uint8_t)(g_gpio_evt_1f & 0xbfU);
+        ec_log_printf(1U, FMT_SYS_S3_PG, ITE_GPIO_GPDRH,
+                      ((ITE_GPIO_GPDRH & 0x40U) != 0U) ? 1U : 0U);
+        if ((ITE_GPIO_GPDRB & 0x20U) == 0U && (ITE_GPIO_GPDRH & 0x01U) == 0U &&
+            (ITE_GPIO_GPDRH & 0x40U) == 0U) {
+            acpi_int_event_set(0x08U);
+            ec_backup_regs_sync();
+        }
+    }
+}
+
+/* --------------------------------------------------------------------------
+ * gpio_poll_dock_plug
+ * Original: BANK1::cecc (51 bytes)
+ * -------------------------------------------------------------------------- */
+void gpio_poll_dock_plug(void)
+{
+    if ((g_gpio_evt_1a & 0x08U) != 0U) {
+        g_gpio_evt_1a = (uint8_t)(g_gpio_evt_1a & 0xf7U);
+        acpi_int_event_set(0x0400U);
+        ec_log_printf(1U, FMT_DOCK_PLUG,
+                      ((ITE_GPIO_GPDRI & 0x40U) == 0U) ? STR_IN : STR_OUT);
+    }
+}
+
+/* --------------------------------------------------------------------------
+ * gpio_poll_port_j_alw_pg
+ * Original: BANK1::cf47 (111 bytes, tail at BANK1::ceff)
+ * Top-level GPIO edge event dispatcher called from main super-loop.
+ * Note: Absorbs outlined fragment bank1:d2ab.
+ * -------------------------------------------------------------------------- */
+void gpio_poll_port_j_alw_pg(void)
+{
+    gpio_poll_port_a_pd_int();
+    if ((g_gpio_evt_1f & 0x03U) == 0x03U) {
+        gpio_poll_port_b_pwr_key();
+        gpio_poll_port_h_slp_pg();
+    } else {
+        gpio_poll_port_h_slp_pg();
+        gpio_poll_port_b_pwr_key();
+    }
+    gpio_poll_port_c_lid_als();
+    gpio_poll_port_d_prochot_rst();
+    gpio_poll_dock_plug();
+
+    if ((g_gpio_evt_1a & 0x10U) != 0U) {
+        g_gpio_evt_1a = (uint8_t)(g_gpio_evt_1a & 0xefU);
+        ec_log_printf(1U, FMT_SYS_ALW_PG, ITE_GPIO_GPDRJ,
+                      ((ITE_GPIO_GPDRJ & 0x08U) != 0U) ? 1U : 0U);
+    }
+    if ((g_gpio_evt_1a & 0x04U) != 0U) {
+        g_gpio_evt_1a = (uint8_t)(g_gpio_evt_1a & 0xfbU);
+        acpi_int_event_set(0x0800U);
+        ec_log_printf(1U, FMT_WWAN_SW, ITE_GPIO_GPDRJ,
+                      ((ITE_GPIO_GPDRJ & 0x40U) != 0U) ? 1U : 0U);
+    }
+}
+
+/* --------------------------------------------------------------------------
+ * OS_RGPIO
+ * Original: BANK1::cfb8 (244 bytes)
+ * Note: Absorbs outlined fragments bank1:d265, d288, d29a, d2ba, d2db.
+ * -------------------------------------------------------------------------- */
+uint8_t OS_RGPIO(uint8_t pin_id)
+{
+    uint8_t level = 0U;
+
+    if (pin_id < GPIO_PIN_IOEXP_BASE) {
+        uint8_t port = (uint8_t)(pin_id >> 3);
+        uint8_t bit  = (uint8_t)(pin_id & 0x07U);
+        ec_log_printf(1U, FMT_OS_RGPIO_PIN, port, bit);
+
+        if (pin_id < GPIO_PIN_MAX_BANK) {
+            uint8_t val = XDATA_REG(uint8_t, (uint16_t)(ITE_GPIO_GPDR_BASE + port));
+            level = ((val & (uint8_t)(1U << bit)) != 0U) ? 1U : 0U;
+        } else if (pin_id < GPIO_PIN_PORT_M_END) {
+            level = ((ITE_GPIO_GPDRM & (uint8_t)(1U << bit)) != 0U) ? 1U : 0U;
+        }
+    } else if (pin_id < GPIO_PIN_IOEXP0_END) {
+        level = pca9535_read_pin(0U, (uint8_t)(pin_id - GPIO_PIN_IOEXP_BASE));
+    } else if (pin_id >= GPIO_PIN_IOEXP1_BASE && pin_id < GPIO_PIN_IOEXP1_END) {
+        level = pca9535_read_pin(1U, (uint8_t)(pin_id - GPIO_PIN_IOEXP1_BASE));
+    }
+
+    ec_log_printf(1U, FMT_OS_RGPIO_VAL, pin_id, level);
+    return level;
+}
+
+/* --------------------------------------------------------------------------
+ * OS_WGPIO
+ * Original: BANK1::d0ac (345 bytes)
+ * Note: Absorbs outlined fragments bank1:d257, d265, d27e, d29a, d2db, d2ed.
+ * -------------------------------------------------------------------------- */
+void OS_WGPIO(uint8_t pin_id, uint8_t value)
+{
+    uint8_t i;
+    uint8_t allowed = 0U;
+
+    ec_log_printf(1U, FMT_OS_WGPIO_VAL, pin_id, value);
+    for (i = 0U; i < 7U; i++) {
+        if (pin_id == g_os_wgpio_allowlist[i]) {
+            allowed = 1U;
+            break;
+        }
+    }
+    if (allowed != 1U && pin_id < GPIO_PIN_IOEXP_BASE) {
+        ec_log_printf(1U, FMT_OS_WGPIO_INVALID, pin_id);
+        return;
+    }
+
+    if (pin_id < GPIO_PIN_IOEXP_BASE) {
+        uint8_t port = (uint8_t)(pin_id >> 3);
+        uint8_t bit  = (uint8_t)(pin_id & 0x07U);
+        uint8_t mask = (uint8_t)(1U << bit);
+        ec_log_printf(1U, FMT_OS_WGPIO_PIN, port, bit);
+
+        if (pin_id < GPIO_PIN_MAX_BANK) {
+            uint16_t addr = (uint16_t)(ITE_GPIO_GPDR_BASE + port);
+            if (value == 0U) {
+                XDATA_REG(uint8_t, addr) = (uint8_t)(XDATA_REG(uint8_t, addr) & (uint8_t)(~mask));
+            } else if (value == 1U) {
+                XDATA_REG(uint8_t, addr) = (uint8_t)(XDATA_REG(uint8_t, addr) | mask);
+            }
+        } else if (pin_id < GPIO_PIN_PORT_M_END) {
+            if (value == 0U) {
+                ITE_GPIO_GPDRM = (uint8_t)(ITE_GPIO_GPDRM & (uint8_t)(~mask));
+            } else if (value == 1U) {
+                ITE_GPIO_GPDRM = (uint8_t)(ITE_GPIO_GPDRM | mask);
+            }
+        }
+    } else if (pin_id < GPIO_PIN_IOEXP0_END) {
+        pca9535_write_pin(0U, (uint8_t)(pin_id - GPIO_PIN_IOEXP_BASE), value);
+    } else if (pin_id >= GPIO_PIN_IOEXP1_BASE && pin_id < GPIO_PIN_IOEXP1_END) {
+        pca9535_write_pin(1U, (uint8_t)(pin_id - GPIO_PIN_IOEXP1_BASE), value);
+    }
+}
+
+/* --------------------------------------------------------------------------
+ * gpio_enable_port_c_outputs
+ * Original: BANK1::cf6e (29 bytes)
+ * -------------------------------------------------------------------------- */
+void gpio_enable_port_c_outputs(void)
+{
+    ITE_GPIO_GPDRC = (uint8_t)(ITE_GPIO_GPDRC | 0x40U);
+    OS_WGPIO(0xcdU, 1U);
+    OS_WGPIO(0xd6U, 1U);
+    ITE_GPIO_GPDRC = (uint8_t)(ITE_GPIO_GPDRC | 0x01U);
+}
+
+/* --------------------------------------------------------------------------
+ * gpio_log_gpdrb_toggle
+ * Original: BANK1::cf8b (45 bytes)
+ * -------------------------------------------------------------------------- */
+void gpio_log_gpdrb_toggle(void)
+{
+    g_gpdrb_log_cnt++;
+    if ((g_gpdrb_log_cnt & 0x03U) == 1U) {
+        ITE_GPIO_GPDRM = (uint8_t)(ITE_GPIO_GPDRM & 0xfdU);
+    } else {
+        ITE_GPIO_GPDRM = (uint8_t)(ITE_GPIO_GPDRM | 0x02U);
+    }
+    ec_log_printf(1U, FMT_GPDRB_DBG, ITE_GPIO_GPDRB, ITE_GCTRL_2060);
+}
+
+/* ==========================================================================
+ * PART 4: Board / Power / Alt-Func GPIO Helpers (bank0:984f, 9fba, cbc9..d788)
+ * ========================================================================== */
+
+/* --------------------------------------------------------------------------
+ * gpio_check_gpcrc_alt_pu
+ * Original: BANK0::984f (45 bytes)
+ * -------------------------------------------------------------------------- */
+void gpio_check_gpcrc_alt_pu(void)
+{
+    g_boot_mode_flag = 0U;
+    if ((ITE_GPIO_GPCRC3 & 0xfbU) == 0U) {
+        g_boot_mode_flag++;
+    }
+    if ((ITE_GPIO_GPCRC5 & 0xfbU) == 0U) {
+        g_boot_mode_flag++;
+    }
+    if (g_boot_mode_flag != 0U) {
+        g_kbc_ctrl_byte_2d = (uint8_t)(g_kbc_ctrl_byte_2d | 0x02U);
+    } else {
+        g_kbc_ctrl_byte_2d = (uint8_t)(g_kbc_ctrl_byte_2d & 0xfdU);
+    }
+}
+
+/* --------------------------------------------------------------------------
+ * gpio_update_gpc0_from_slp3
+ * Original: BANK0::9fba (37 bytes)
+ * -------------------------------------------------------------------------- */
+void gpio_update_gpc0_from_slp3(void)
+{
+    if (g_sys_power_state == PWR_STATE_S0 && (ITE_GPIO_GPDRH & 0x10U) != 0U) {
+        ITE_GPIO_GPDRC = (uint8_t)(ITE_GPIO_GPDRC | 0x01U);
+    } else if (g_sys_power_state != PWR_STATE_STR) {
+        ITE_GPIO_GPDRC = (uint8_t)(ITE_GPIO_GPDRC & 0xfeU);
+    }
+}
+
+/* --------------------------------------------------------------------------
+ * gpio_config_gcr_mux_cbc9
+ * Original: BANK0::cbc9 (41 bytes)
+ * -------------------------------------------------------------------------- */
+void gpio_config_gcr_mux_cbc9(void)
+{
+    ITE_GPIO_GCR_16e5 = (uint8_t)(ITE_GPIO_GCR_16e5 & 0xfbU);
+    ITE_GPIO_GCR_16e5 = (uint8_t)(ITE_GPIO_GCR_16e5 & 0xfdU);
+    ITE_GPIO_GCR_16e4 = (uint8_t)(ITE_GPIO_GCR_16e4 & 0xdfU);
+    ITE_GPIO_GCR_16e4 = (uint8_t)(ITE_GPIO_GCR_16e4 & 0xefU);
+    ITE_GPIO_GCR14    = (uint8_t)(ITE_GPIO_GCR14 | 0x20U);
+    ITE_GPIO_GCR14    = (uint8_t)(ITE_GPIO_GCR14 | 0x10U);
+    ITE_GPIO_GCR_16e6 = (uint8_t)(ITE_GPIO_GCR_16e6 & 0x9fU);
+}
+
+static uint8_t pwr_stage_ok(uint8_t stage)
+{
+    g_pwr_seq_stage = stage;
+    return 1U;
+}
+
+static uint8_t pwr_stage_wait(uint8_t stage)
+{
+    g_pwr_seq_stage = stage;
+    return 0U;
+}
+
+/* Power-sequence GPIO stage checks (BANK0::cd7d..d788) */
+uint8_t gpio_stage_check_alw_pg_a4(void) /* Original: BANK0::cd7d (22 bytes) */
+{
+    return ((ITE_GPIO_GPDRJ & 0x08U) != 0U) ? pwr_stage_ok(0xa4U) : pwr_stage_wait(0x14U);
+}
+
+static uint8_t board_id_mismatch(void) /* Original: BANK0::d762 (14 bytes) */
+{
+    return (g_board_id_cur != g_board_id_in_flash) ? 1U : 0U;
+}
+
+uint8_t gpio_stage_board_id_check_a5(void) /* Original: BANK0::cd93 (73 bytes) */
+{
+    if (g_mem_cfg_found == 1U && g_board_id_checked == 0U) {
+        g_board_id_checked = 1U;
+        pca9535_init_defaults();
+        pca9535_read_board_id();
+        if (board_id_mismatch() != 0U) {
+            g_pwr_seq_stage = 0x15U;
+            NOP();
+            ext_flash_update_board_id(g_board_id_cur, g_board_id_in_flash, g_board_id_method);
+            g_board_id_dbg_stage = 0xbdU;
+            g_board_id_upd_flag  = 0x0aU;
+        }
+        g_pwr_seq_stage = 0x25U;
+    }
+    smfi_spi_bus_select_ext();
+    return pwr_stage_ok(0xa5U);
+}
+
+uint8_t gpio_stage_mark_a7(void) /* Original: BANK0::ce66 (6 bytes) */
+{
+    return pwr_stage_ok(0xa7U);
+}
+
+uint8_t gpio_stage_check_slp3_slp5_a8(void) /* Original: BANK0::ce6c (29 bytes) */
+{
+    if ((ITE_GPIO_GPDRH & 0x01U) == 0U && (ITE_GPIO_GPDRB & 0x20U) == 0U) {
+        return pwr_stage_ok(0xa8U);
+    }
+    return pwr_stage_wait(0x18U);
+}
+
+uint8_t gpio_stage_check_s0_pg_ad(void) /* Original: BANK0::cf10 (22 bytes) */
+{
+    return ((ITE_GPIO_GPDRH & 0x10U) != 0U) ? pwr_stage_ok(0xadU) : pwr_stage_wait(0x1dU);
+}
+
+uint8_t gpio_stage_check_pwr_ok_ae(void) /* Original: BANK0::cf26 (22 bytes) */
+{
+    return ((ITE_GPIO_GPDRD & 0x10U) == 0U) ? pwr_stage_ok(0xaeU) : pwr_stage_wait(0x1eU);
+}
+
+uint8_t gpio_stage_pulse_gpdrb6_af(void) /* Original: BANK0::cf3c (19 bytes) */
+{
+    ITE_GPIO_GPDRB = (uint8_t)(ITE_GPIO_GPDRB | 0x40U);
+    NOP();
+    NOP();
+    ITE_GPIO_GPDRB = (uint8_t)(ITE_GPIO_GPDRB & 0xbfU);
+    return pwr_stage_ok(0xafU);
+}
+
+uint8_t gpio_stage_mark_b0(void) /* Original: BANK0::cf4f (6 bytes) */
+{
+    return pwr_stage_ok(0xb0U);
+}
+
+uint8_t gpio_stage_check_alw_pg_d4(void) /* Original: BANK0::cfdd (22 bytes) */
+{
+    return ((ITE_GPIO_GPDRJ & 0x08U) != 0U) ? pwr_stage_ok(0xd4U) : pwr_stage_wait(0x34U);
+}
+
+uint8_t gpio_stage_board_id_check_d6(void) /* Original: BANK0::cff9 (49 bytes) */
+{
+    if (g_mem_cfg_found == 1U && g_board_id_checked == 0U) {
+        g_board_id_checked = 1U;
+        pca9535_init_defaults();
+        pca9535_read_board_id();
+        if (board_id_mismatch() != 0U) {
+            NOP();
+            ext_flash_update_board_id(g_board_id_cur, g_board_id_in_flash, g_board_id_method);
+        }
+    }
+    smfi_spi_bus_select_ext();
+    return pwr_stage_ok(0xd6U);
+}
+
+uint8_t gpio_stage_pulse_seq_d7(void) /* Original: BANK0::d02a (19 bytes) */
+{
+    pwr_seq_step_d73c();
+    delay_ms_busy(200U);
+    pwr_seq_step_d744();
+    return pwr_stage_ok(0xd7U);
+}
+
+uint8_t gpio_stage_check_slp3_slp5_d8(void) /* Original: BANK0::d03d (29 bytes) */
+{
+    if ((ITE_GPIO_GPDRH & 0x01U) == 0U && (ITE_GPIO_GPDRB & 0x20U) == 0U) {
+        return pwr_stage_ok(0xd8U);
+    }
+    return pwr_stage_wait(0x38U);
+}
+
+uint8_t gpio_stage_assert_j7_d0_d9(void) /* Original: BANK0::d05a (9 bytes); absorbs d753 */
+{
+    ITE_GPIO_GPDRJ = (uint8_t)(ITE_GPIO_GPDRJ | 0x80U);
+    ITE_GPIO_GPDRD = (uint8_t)(ITE_GPIO_GPDRD | 0x01U);
+    return pwr_stage_ok(0xd9U);
+}
+
+uint8_t gpio_stage_check_s0_pg_dc(void) /* Original: BANK0::d0f8 (22 bytes) */
+{
+    return ((ITE_GPIO_GPDRH & 0x10U) != 0U) ? pwr_stage_ok(0xdcU) : pwr_stage_wait(0x3cU);
+}
+
+uint8_t gpio_stage_check_pwr_ok_dd(void) /* Original: BANK0::d10e (22 bytes) */
+{
+    return ((ITE_GPIO_GPDRD & 0x10U) == 0U) ? pwr_stage_ok(0xddU) : pwr_stage_wait(0x3dU);
+}
+
+uint8_t gpio_stage_pulse_gpdrb6_de(void) /* Original: BANK0::d124 (22 bytes) */
+{
+    ITE_GPIO_GPDRB = (uint8_t)(ITE_GPIO_GPDRB | 0x40U);
+    NOP();
+    NOP();
+    ITE_GPIO_GPDRB = (uint8_t)(ITE_GPIO_GPDRB & 0xbfU);
+    return pwr_stage_ok(0xdeU);
+}
+
+/* ==========================================================================
+ * PART 5: [MISCLASSIFIED] KBC/HID/PS2 Init Helpers
+ *   bank0:8e8d, 987c, 98a5, 98ab, 98ce, 9d85, a1f8
+ * ========================================================================== */
+
+void kbc_noop_8e8d(void) /* Original: BANK0::8e8d (1 byte) */
+{
+}
+
+void kbc_clear_state_0026(void) /* Original: BANK0::98a5 (6 bytes) */
+{
+    g_kbc_state_0026 = 0U;
+}
+
+void kbc_clear_iram_and_xram(void) /* Original: BANK0::98ab (35 bytes) */
+{
+    uint8_t i;
+
+    for (i = 0U; i < 0x13U; i++) {
+        IDATA_REG(uint8_t, (uint8_t)(0x6dU + i)) = 0U;
+    }
+    for (i = 0U; i < 0x10U; i++) {
+        g_kbc_clear_buf_a[i] = 0U;
+    }
+    g_kbc_flag_4a = 0U;
+    g_kbc_flag_4e = 0U;
+    g_kbc_flag_4c = (uint8_t)(g_kbc_flag_4c & 0x80U);
+}
+
+void kbc_init_reload_regs(void) /* Original: BANK0::98ce (16 bytes) */
+{
+    g_kbc_flag_4e         = 0U;
+    g_kbc_timer_reload_hi = 0x3cU;
+    g_kbc_timer_reload_lo = 0x03U;
+}
+
+void kbc_clear_aux_flags(void) /* Original: BANK0::9d85 (8 bytes) */
+{
+    g_kbc_flag_4f = 0U;
+    g_kbc_flag_53 = 0U;
+    g_kbc_flag_54 = 0U;
+}
+
+void kbc_init_masks_a1f8(void) /* Original: BANK0::a1f8 (21 bytes) */
+{
+    g_kbc_mask_0027[0] = 0x35U;
+    g_kbc_mask_0027[1] = 0xfbU;
+    g_kbc_mask_0029[0] = 0x37U;
+    g_kbc_mask_0029[1] = 0x7bU;
+}
+
+void kbc_subsystem_init_987c(void) /* Original: BANK0::987c (51 bytes) */
+{
+    gpio_check_gpcrc_alt_pu();
+    kbc_init_stage_a();
+    kbc_init_masks_a1f8();
+    kbc_clear_state_0026();
+    g_kbc_flag_4d = 0U;
+    g_kbc_flag_49 = 0U;
+    kbc_clear_aux_flags();
+    kbc_noop_8e8d();
+    kbc_clear_iram_and_xram();
+    kbc_init_reload_regs();
+    kbc_init_stage_b();
+    kbc_init_stage_c();
+    kbc_clear_buf_e0();
+    kbc_init_stage_d();
+}
+
+/* ==========================================================================
+ * PART 6: [MISCLASSIFIED] SC8886 Charger & PD Power-Budget Management
+ *   bank0:9fed, a236, a25e, a68b, a7e5, a840..a915
+ * ========================================================================== */
+
+static void charger_reset_init_state(void) /* Original: BANK0::a915 (10 bytes) */
+{
+    g_chg_init_flags = 0U;
+    g_chg_init_step  = 0U;
+}
+
+static void charger_stage_i2c_payload(void) /* Original: BANK0::a87a (32 bytes) */
+{
+    g_i2c_xfer_hdr_byte = g_chg_cmd_sub;
+    g_i2c_xfer_data_hi  = (uint8_t)(g_chg_cmd_word >> 8);
+    g_i2c_xfer_data_lo  = (uint8_t)(g_chg_cmd_word & 0xffU);
+    g_i2c_xfer_pad      = 0U;
+}
+
+/* --------------------------------------------------------------------------
+ * charger_mirror_opt_regs
+ * Original: BANK0::a25e (172 bytes); absorbs bank0:a236 (byte-swap helper).
+ * -------------------------------------------------------------------------- */
+void charger_mirror_opt_regs(void)
+{
+    uint8_t i;
+
+    for (i = 0U; i < 9U; i++) {
+        g_chg_shadow_regs[i] = swap_u16_bytes(g_chg_opt_regs[i]);
+    }
+}
+
+/* --------------------------------------------------------------------------
+ * charger_sc8886_step_machine
+ * Original: BANK0::a68b (346 bytes)
+ * Note: Absorbs outlined fragments bank0:a869, a870, a871, a8b9, a8d2, a915.
+ * -------------------------------------------------------------------------- */
+void charger_sc8886_step_machine(void)
+{
+    uint8_t i;
+
+    if ((ITE_GPIO_GPDRB & 0x04U) != 0U) {
+        charger_reset_init_state();
+        for (i = 0U; i < 21U; i++) {
+            g_chg_reg_base_w[i] = 0U;
+        }
+        return;
+    }
+
+    if ((g_chg_init_flags & 0x01U) == 0U) {
+        if (g_chg_init_step >= 0x18U) {
+            if (g_chg_reg_word_8520 == 0U && g_chg_reg_word_8514 == 0U) {
+                charger_reset_init_state();
+                return;
+            }
+            g_chg_init_step  = 0U;
+            g_chg_init_flags = (uint8_t)(g_chg_init_flags | 0x01U);
+            return;
+        }
+        g_chg_cmd_byte = g_charger_init_a_tbl[g_chg_init_step].reg_cmd;
+        g_chg_cmd_sub  = g_charger_init_a_tbl[g_chg_init_step].sub_idx;
+        g_chg_cmd_word = be_addr_u16(g_charger_init_a_tbl[g_chg_init_step].dst_hi,
+                                     g_charger_init_a_tbl[g_chg_init_step].dst_lo);
+    } else {
+        if (g_chg_init_step >= 0x0aU) {
+            g_chg_init_step  = 0U;
+            g_chg_init_flags = (uint8_t)(g_chg_init_flags | 0x02U);
+        }
+        g_chg_cmd_byte = g_charger_init_b_tbl[g_chg_init_step].reg_cmd;
+        g_chg_cmd_sub  = g_charger_init_b_tbl[g_chg_init_step].sub_idx;
+        g_chg_cmd_word = be_addr_u16(g_charger_init_b_tbl[g_chg_init_step].dst_hi,
+                                     g_charger_init_b_tbl[g_chg_init_step].dst_lo);
+    }
+
+    if (g_chg_cmd_byte == 0x0cU || g_chg_cmd_byte == 0x8cU) {
+        charger_stage_i2c_payload();
+        i2c_master_cmd_xfer(CHARGER_I2C_CH, g_chg_cmd_byte, CHARGER_I2C_ADDR_W);
+    }
+    if (g_chg_cmd_byte == 0x14U) {
+        g_i2c_rd_cmd  = g_chg_cmd_sub;
+        g_i2c_rd_word = g_chg_cmd_word;
+        i2c_master_write_read(CHARGER_I2C_CH, 0x14U, CHARGER_I2C_ADDR_W);
+    }
+    g_chg_init_step++;
+}
+
+/* --------------------------------------------------------------------------
+ * charger_budget_and_rate_update
+ * Original: BANK0::9fed (550 bytes); absorbs bank0:a7e5, a840, a850, a89a,
+ * a8ac, a8da, a8f4, a90b.
+ * -------------------------------------------------------------------------- */
+void charger_budget_and_rate_update(void)
+{
+    charger_sc8886_step_machine();
+    charger_mirror_opt_regs();
+    charger_secondary_poll();
+
+    if ((ITE_GPIO_GPDRB & 0x01U) == 0U) {
+        if (g_pd_pwr_budget_a != 0U) {
+            g_chg_input_limit_reg = g_pd_pwr_budget_a;
+        }
+        if (g_pd_pwr_budget_p1 != 0U) {
+            g_chg_input_limit_reg = g_pd_pwr_budget_p1;
+        }
+        if (g_pd_pwr_budget_p2 != 0U) {
+            g_chg_input_limit_reg = g_pd_pwr_budget_p2;
+        }
+        if (g_pd_pwr_budget_sel != 0U) {
+            g_chg_input_limit_reg = g_pd_pwr_budget_sel;
+            if (g_pd_pwr_budget_p1 != 0U && g_pd_pwr_budget_p2 == 0U) {
+                g_pd_pwr_budget_sel = g_pd_pwr_budget_p1;
+            }
+            if (g_pd_pwr_budget_p1 == 0U && g_pd_pwr_budget_p2 != 0U) {
+                g_pd_pwr_budget_sel = g_pd_pwr_budget_p2;
+            }
+        }
+    }
+
+    if ((ITE_GPIO_GPDRB & 0x04U) == 0U) {
+        uint16_t raw = swap_u16_bytes(g_chg_reg_word_8504);
+        if (raw >= 0x0aaaU) {
+            g_chg_target_pct = (uint8_t)((uint16_t)(raw - 0x0aaaU) / 10U);
+        } else {
+            g_chg_target_pct = 0U;
+        }
+        if ((g_chg_rate_override & 0x80U) != 0U) {
+            g_chg_target_pct = (uint8_t)(g_chg_rate_override & 0x7fU);
+        }
+
+        g_chg_max_volt_reg = (g_chg_reg_word_8518 != 0U) ? g_chg_reg_word_8518 : 0x3390U;
+        g_charger_mode_reg = 0x0bb8U;
+
+        if (g_chg_target_pct <= 0x04U || g_chg_target_pct >= 0x3dU) {
+            g_charger_mode_reg = 0x0000U;
+            g_chg_max_volt_reg = 0x3390U;
+        } else if (g_chg_target_pct <= 0x0fU || g_chg_target_pct >= 0x2eU) {
+            g_charger_mode_reg = 0x035cU;
+            g_chg_max_volt_reg = 0x3390U;
+        } else if (g_chg_target_pct >= 0x10U && g_chg_target_pct <= 0x2dU) {
+            g_charger_mode_reg = 0x10ccU;
+            g_chg_max_volt_reg = 0x3390U;
+        }
+
+        if (g_chg_reg_word_8520 == 0U) {
+            g_charger_mode_reg = 0x035cU;
+            g_chg_max_volt_reg = 0x3390U;
+        }
+        if (g_chg_mode_override != 0U) {
+            g_charger_mode_reg = swap_u16_bytes(g_chg_mode_override);
+        }
+    }
+
+    if ((ITE_GPIO_GPDRB & 0x05U) != 0U) {
+        g_charger_timeout_reg = 0xe109U;
+    } else {
+        charger_pre_step_a900();
+        if ((swap_u16_bytes(g_bat_soc_cache) & 0x0020U) != 0U) {
+            g_charger_timeout_reg = 0xe109U;
+        }
+        if ((ITE_GPIO_GPDRB & 0x05U) == 0U &&
+            (swap_u16_bytes(g_bat_soc_cache) & 0x0040U) == 0U) {
+            g_chg_idle_tick_div++;
+            if (g_chg_idle_tick_div >= 0x14U) {
+                g_chg_idle_tick_div = 0U;
+                g_pwr_seq_hold_copy++;
+                if (g_pwr_seq_hold_copy >= CHG_HOLD_COUNT_MAX) {
+                    g_pwr_seq_hold_copy = CHG_HOLD_COUNT_MAX;
+                    g_chg_idle_tick_div = 0x14U;
+                }
+            }
+        }
+        if (g_pwr_seq_hold_copy >= CHG_HOLD_COUNT_MAX) {
+            g_charger_timeout_reg = 0xe109U;
+        }
+    }
+
+    if ((ITE_GPIO_GPDRB & 0x05U) != 0U) {
+        charger_post_step_a8e8();
+    }
+}
+
+/* ==========================================================================
+ * PART 7: [MISCLASSIFIED] SMBus Multi-Channel Reset, Quick Cmd & State Machine
+ *   common:1d40, 1d4e, 232c, 2694, 2732, 2740, 274d, 276a;
+ *   bank0:9fdf, b018 + 32 outlined descriptor fragments be70..c1ca.
+ * ========================================================================== */
+
+static void smbus_short_delay(void) /* Original: COMMON::1d40 (14 bytes) */
+{
+    uint8_t i;
+
+    for (i = 0U; i < 0xc8U; i++) {
+        g_smbus_spin_scratch++;
+    }
+}
+
+/* --------------------------------------------------------------------------
+ * smbus_channel_reset
+ * Original: COMMON::1d4e (382 bytes)
+ * Note: Absorbs outlined fragments common:2694, 2732, 2740, 274d, 276a.
+ * -------------------------------------------------------------------------- */
+void smbus_channel_reset(uint8_t ch)
+{
+    uint16_t addr;
+
+    if (ch >= SMBUS_CH_COUNT) {
+        return;
+    }
+
+    addr = be_addr_u16(g_smbus_chan_reg_tbl[ch].hosta_hi, g_smbus_chan_reg_tbl[ch].hosta_lo);
+    XDATA_REG(uint8_t, addr) = (uint8_t)(XDATA_REG(uint8_t, addr) | 0x02U);
+    XDATA_REG(uint8_t, addr) = (uint8_t)(XDATA_REG(uint8_t, addr) & 0xfdU);
+
+    addr = be_addr_u16(g_smbus_chan_reg_tbl[ch].hosta_hi, g_smbus_chan_reg_tbl[ch].hosta_lo);
+    XDATA_REG(uint8_t, addr) = 0xfeU;
+    addr = be_addr_u16(g_smbus_chan_reg_tbl[ch].hctl2_hi, g_smbus_chan_reg_tbl[ch].hctl2_lo);
+    XDATA_REG(uint8_t, addr) = 0x40U;
+    smbus_short_delay();
+
+    addr = be_addr_u16(g_smbus_chan_reg_tbl[ch].gpdr_hi, g_smbus_chan_reg_tbl[ch].gpdr_lo);
+    XDATA_REG(uint8_t, addr) = (uint8_t)(XDATA_REG(uint8_t, addr) | g_smbus_chan_reg_tbl[ch].pin_mask);
+    smbus_short_delay();
+
+    addr = be_addr_u16(g_smbus_chan_reg_tbl[ch].hctl2_hi, g_smbus_chan_reg_tbl[ch].hctl2_lo);
+    XDATA_REG(uint8_t, addr) = 0x00U;
+
+    if (ch == 3U) {
+        ITE_GPIO_GCR1 = (uint8_t)(ITE_GPIO_GCR1 | 0x20U);
+    } else if (ch == 4U) {
+        ITE_GPIO_GCR14 = (uint8_t)(ITE_GPIO_GCR14 | 0x10U);
+    } else if (ch == 5U) {
+        ITE_GPIO_GCR14 = (uint8_t)(ITE_GPIO_GCR14 | 0x20U);
+    }
+
+    addr = be_addr_u16(g_smbus_chan_reg_tbl[ch].srst_hi, g_smbus_chan_reg_tbl[ch].srst_lo);
+    XDATA_REG(uint8_t, addr) = 0x02U;
+    addr = be_addr_u16(g_smbus_chan_reg_tbl[ch].gpcra_hi, g_smbus_chan_reg_tbl[ch].gpcra_lo);
+    XDATA_REG(uint8_t, addr) = 0x03U;
+    smbus_short_delay();
+    XDATA_REG(uint8_t, addr) = 0x07U;
+    addr = be_addr_u16(g_smbus_chan_reg_tbl[ch].srst_hi, g_smbus_chan_reg_tbl[ch].srst_lo);
+    XDATA_REG(uint8_t, addr) = 0x01U;
+
+    addr = be_addr_u16(g_smbus_state_desc_tbl[ch].active_hi, g_smbus_state_desc_tbl[ch].active_lo);
+    XDATA_REG(uint8_t, addr) = 0x00U;
+
+    addr = be_addr_u16(g_smbus_ctl_tbl[ch].ier_hi, g_smbus_ctl_tbl[ch].ier_lo);
+    XDATA_REG(uint8_t, addr) = (uint8_t)(XDATA_REG(uint8_t, addr) & (uint8_t)(~g_smbus_ctl_tbl[ch].irq_mask));
+    addr = be_addr_u16(g_smbus_ctl_tbl[ch].isr_hi, g_smbus_ctl_tbl[ch].isr_lo);
+    XDATA_REG(uint8_t, addr) = g_smbus_ctl_tbl[ch].irq_mask;
+
+    addr = be_addr_u16(g_smbus_state_desc_tbl[ch].busy_hi, g_smbus_state_desc_tbl[ch].busy_lo);
+    XDATA_REG(uint8_t, addr) = 0x00U;
+
+    if (g_boot_zero_block_c[0] == 0xffU) {
+        g_boot_zero_block_a = 0U;
+        if (ch < 3U) {
+            g_boot_zero_block_b[ch] = 0U;
+        } else {
+            g_boot_zero_block_d[ch - 3U] = 0U;
+        }
+        g_boot_zero_block_c[1] = 0U;
+        g_boot_zero_block_c[0] = 0x44U;
+    }
+}
+
+/* --------------------------------------------------------------------------
+ * smbus_quick_cmd
+ * Original: COMMON::232c (192 bytes)
+ * -------------------------------------------------------------------------- */
+uint8_t smbus_quick_cmd(uint8_t ch, uint8_t slave_addr, uint8_t cmd)
+{
+    uint16_t hosta_addr;
+    uint16_t addr;
+    uint8_t  err_flag;
+    uint8_t  timed_out;
+
+    g_smb_quick_ch   = ch;
+    g_smb_quick_addr = slave_addr;
+    g_smb_quick_cmd  = cmd;
+
+    if (i2c_bus_wait_ready(ch, 1U) == 0U) {
+        g_smb_quick_err = 0U;
+        return 0U;
+    }
+
+    g_smb_quick_err = 0U;
+    addr = be_addr_u16(g_smbus_ctl_tbl[ch].hosaddr_hi, g_smbus_ctl_tbl[ch].hosaddr_lo);
+    XDATA_REG(uint8_t, addr) = slave_addr;
+    addr = be_addr_u16(g_smbus_ctl_tbl[ch].hocmd_hi, g_smbus_ctl_tbl[ch].hocmd_lo);
+    XDATA_REG(uint8_t, addr) = cmd;
+    hosta_addr = be_addr_u16(g_smbus_ctl_tbl[ch].hosta_hi, g_smbus_ctl_tbl[ch].hosta_lo);
+    XDATA_REG(uint8_t, hosta_addr) = 0xfeU;
+    addr = be_addr_u16(g_smbus_ctl_tbl[ch].hoctl_hi, g_smbus_ctl_tbl[ch].hoctl_lo);
+    XDATA_REG(uint8_t, addr) = 0x44U;
+
+    SBIT_TR1 = 0;
+    SBIT_ET1 = 0;
+    NOP();
+    NOP();
+    NOP();
+    NOP();
+    SFR_TH1 = 0xa6U;
+    SFR_TL1 = 0x29U;
+    SBIT_TF1 = 0;
+    SBIT_TR1 = 1;
+
+    while (!SBIT_TF1) {
+        g_smb_quick_sts = XDATA_REG(uint8_t, hosta_addr);
+        if ((g_smb_quick_sts & 0x7eU) != 0U) {
+            break;
+        }
+    }
+
+    timed_out = SBIT_TF1 ? 1U : 0U;
+    SBIT_TR1 = 0;
+    SBIT_TF1 = 0;
+    if (timed_out != 0U) {
+        smbus_channel_reset(ch);
+        err_flag = 0xeeU;
+    } else if ((g_smb_quick_sts & 0x7cU) != 0U) {
+        if ((g_smb_quick_sts & 0x18U) != 0U) {
+            smbus_channel_reset(ch);
+        }
+        err_flag = 0xeeU;
+    } else {
+        err_flag = 0x00U;
+    }
+
+    g_smb_quick_err = (err_flag == 0xeeU) ? 0U : 1U;
+    XDATA_REG(uint8_t, hosta_addr) = 0xfeU;
+    return g_smb_quick_err;
+}
+
+/* --------------------------------------------------------------------------
+ * smbus_poll_channel_advance
+ * Original: BANK0::9fdf (1324 bytes, core at a9af..aeba + b003..b017)
+ * Round-robin SMBus periodic polling state machine for channels 0..5.
+ * Note: Absorbs 32 outlined descriptor fragments bank0:be70..c1ca.
+ * -------------------------------------------------------------------------- */
+void smbus_poll_channel_advance(uint8_t arg)
+{
+    uint8_t  ch;
+    uint8_t  idx;
+    uint16_t ptr_active;
+    uint16_t ptr_count;
+    uint16_t ptr_idx;
+    uint16_t ptr_state;
+    uint16_t ptr_flag;
+    uint16_t isr_addr;
+    uint16_t ier_addr;
+    uint8_t  mask;
+
+    (void)arg;
+    gpio_update_gpc0_from_slp3();
+
+    g_smb_poll_chan++;
+    if (g_smb_poll_chan >= SMBUS_CH_COUNT) {
+        g_smb_poll_chan = 0U;
+    }
+    ch = g_smb_poll_chan;
+
+    ptr_idx    = be_addr_u16(g_smbus_state_desc_tbl[ch].poll_idx_hi, g_smbus_state_desc_tbl[ch].poll_idx_lo);
+    ptr_state  = be_addr_u16(g_smbus_state_desc_tbl[ch].state_hi,    g_smbus_state_desc_tbl[ch].state_lo);
+    ptr_flag   = be_addr_u16(g_smbus_state_desc_tbl[ch].flag_hi,     g_smbus_state_desc_tbl[ch].flag_lo);
+    ptr_active = be_addr_u16(g_smbus_state_desc_tbl[ch].active_hi,   g_smbus_state_desc_tbl[ch].active_lo);
+    ptr_count  = be_addr_u16(g_smbus_state_desc_tbl[ch].count_hi,    g_smbus_state_desc_tbl[ch].count_lo);
+    idx        = XDATA_REG(uint8_t, ptr_idx);
+
+    if (XDATA_REG(uint8_t, ptr_active) != 0U) {
+        XDATA_REG(uint8_t, ptr_flag)++;
+        if (XDATA_REG(uint8_t, ptr_flag) >= SMBUS_POLL_LIMIT) {
+            smbus_channel_reset(ch);
+            XDATA_REG(uint8_t, ptr_active) = 0U;
+            idx++;
+            if (idx >= XDATA_REG(uint8_t, ptr_count)) {
+                idx = 0U;
+            }
+        }
+        XDATA_REG(uint8_t, ptr_idx) = idx;
+        return;
+    }
+
+    XDATA_REG(uint8_t, ptr_flag) = 0U;
+    if (g_smbus_poll_desc_tbl[idx].flags == 0U) {
+        idx++;
+        if (idx >= XDATA_REG(uint8_t, ptr_count)) {
+            idx = 0U;
+        }
+        XDATA_REG(uint8_t, ptr_idx) = idx;
+        return;
+    }
+
+    XDATA_REG(uint8_t, ptr_active) = 1U;
+    ier_addr = be_addr_u16(g_smbus_ctl_tbl[ch].ier_hi, g_smbus_ctl_tbl[ch].ier_lo);
+    isr_addr = be_addr_u16(g_smbus_ctl_tbl[ch].isr_hi, g_smbus_ctl_tbl[ch].isr_lo);
+    mask     = g_smbus_ctl_tbl[ch].irq_mask;
+
+    XDATA_REG(uint8_t, ier_addr) = (uint8_t)(XDATA_REG(uint8_t, ier_addr) & (uint8_t)(~mask));
+    XDATA_REG(uint8_t, isr_addr) = mask;
+    XDATA_REG(uint8_t, ptr_state) = 1U;
+
+    {
+        uint16_t cb_addr = be_addr_u16(g_smbus_state_desc_tbl[ch].cb_hi, g_smbus_state_desc_tbl[ch].cb_lo);
+        smbus_cb_fn_t cb = (smbus_cb_fn_t)cb_addr;
+        if (cb_addr != 0U) {
+            cb();
+        }
+    }
+    XDATA_REG(uint8_t, ptr_idx) = idx;
+}
+
+/* --------------------------------------------------------------------------
+ * smbus_irq_poll_channel
+ * Original: BANK0::b018 (510 bytes)
+ * Polls completion of an active SMBus channel transaction with Timer 1 guard.
+ * -------------------------------------------------------------------------- */
+void smbus_irq_poll_channel(uint8_t ch)
+{
+    uint16_t ptr_idx;
+    uint16_t ptr_active;
+    uint16_t ptr_count;
+    uint16_t ptr_state;
+    uint16_t ier_addr;
+    uint16_t isr_addr;
+    uint8_t  mask;
+    uint8_t  idx;
+
+    if (ch >= SMBUS_CH_COUNT) {
+        return;
+    }
+
+    SBIT_TR1 = 0;
+    SBIT_ET1 = 0;
+    NOP();
+    NOP();
+    NOP();
+    NOP();
+    SFR_TH1 = 0xa6U;
+    SFR_TL1 = 0x29U;
+    SBIT_TF1 = 0;
+    SBIT_TR1 = 1;
+
+    ptr_idx    = be_addr_u16(g_smbus_state_desc_tbl[ch].poll_idx_hi, g_smbus_state_desc_tbl[ch].poll_idx_lo);
+    ptr_state  = be_addr_u16(g_smbus_state_desc_tbl[ch].state_hi,    g_smbus_state_desc_tbl[ch].state_lo);
+    ptr_active = be_addr_u16(g_smbus_state_desc_tbl[ch].active_hi,   g_smbus_state_desc_tbl[ch].active_lo);
+    ptr_count  = be_addr_u16(g_smbus_state_desc_tbl[ch].count_hi,    g_smbus_state_desc_tbl[ch].count_lo);
+    ier_addr   = be_addr_u16(g_smbus_ctl_tbl[ch].ier_hi, g_smbus_ctl_tbl[ch].ier_lo);
+    isr_addr   = be_addr_u16(g_smbus_ctl_tbl[ch].isr_hi, g_smbus_ctl_tbl[ch].isr_lo);
+    mask       = g_smbus_ctl_tbl[ch].irq_mask;
+    idx        = XDATA_REG(uint8_t, ptr_idx);
+
+    while (XDATA_REG(uint8_t, ptr_active) != 0U) {
+        if (XDATA_REG(uint8_t, ptr_state) == 1U ||
+            ((XDATA_REG(uint8_t, ier_addr) & mask) != 0U &&
+             (XDATA_REG(uint8_t, isr_addr) & mask) != 0U)) {
+            XDATA_REG(uint8_t, ier_addr) = (uint8_t)(XDATA_REG(uint8_t, ier_addr) & (uint8_t)(~mask));
+            XDATA_REG(uint8_t, isr_addr) = mask;
+            XDATA_REG(uint8_t, ptr_state) = 0U;
+            {
+                uint16_t cb_addr = be_addr_u16(g_smbus_state_desc_tbl[ch].cb_hi, g_smbus_state_desc_tbl[ch].cb_lo);
+                smbus_cb_fn_t cb = (smbus_cb_fn_t)cb_addr;
+                if (cb_addr != 0U) {
+                    cb();
+                }
+            }
+            continue;
+        }
+        if (SBIT_TF1) {
+            smbus_channel_reset(ch);
+            XDATA_REG(uint8_t, ptr_active) = 0U;
+            idx++;
+            if (idx >= XDATA_REG(uint8_t, ptr_count)) {
+                idx = 0U;
+            }
+            XDATA_REG(uint8_t, ptr_idx) = idx;
+            break;
+        }
+    }
+
+    SBIT_TR1 = 0;
+    SBIT_TF1 = 0;
+    SBIT_ET1 = 1;
+}

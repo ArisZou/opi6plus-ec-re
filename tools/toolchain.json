@@ -1,0 +1,42 @@
+{
+  "target": "ITE IT5570E (8051 core, 128 KiB, 32 KiB banking: COMMON, BANK0, BANK1, BANK2)",
+  "active_toolchain": "sdcc",
+  "detected": {
+    "sdcc": "/usr/bin/sdcc",
+    "sdcc_version": "SDCC 4.6.0 #16555 (Linux)",
+    "sdas8051": "/usr/bin/sdas8051",
+    "sdld": "/usr/bin/sdld",
+    "wine": "/usr/bin/wine",
+    "wine_version": "wine-10.0-20260425 (CachyOS)",
+    "keil_c51": {
+      "C51.EXE": null,
+      "A51.EXE": null,
+      "BL51.EXE": null,
+      "LX51.EXE": null
+    },
+    "ghidra_headless": "/opt/ghidra/support/analyzeHeadless",
+    "java": "/usr/bin/java",
+    "python3": "/usr/bin/python3"
+  },
+  "toolchains": {
+    "keil_c51_wine": {
+      "enabled": false,
+      "wrapper": "/usr/bin/wine",
+      "c51": "<path-to>/C51/BIN/C51.EXE",
+      "a51": "<path-to>/C51/BIN/A51.EXE",
+      "bl51": "<path-to>/C51/BIN/BL51.EXE",
+      "lx51": "<path-to>/C51/BIN/LX51.EXE",
+      "ohx51": "<path-to>/C51/BIN/OHX51.EXE",
+      "cflags": ["LARGE", "OPTIMIZE(8,SIZE)", "ROM(LARGE)", "INCDIR(include)"],
+      "notes": "Original firmware was built with Keil C51 (L51_BANK, ?C_INITSEG). Install/provide Keil C51 under ~/.wine or /opt and update paths above."
+    },
+    "sdcc": {
+      "enabled": true,
+      "cc": "/usr/bin/sdcc",
+      "as": "/usr/bin/sdas8051",
+      "ld": "/usr/bin/sdld",
+      "cflags": ["-mmcs51", "--model-large", "--std-c99", "--opt-code-size", "-Iinclude"],
+      "notes": "Active open-source 8051 compiler (SDCC 4.6.0). Compiles src/*.c to build/*.rel for syntax/type/codegen checks. Will not match Keil C51 codegen byte-for-byte without targeted adaptation."
+    }
+  }
+}

@@ -1,0 +1,24 @@
+build/
+*.obj
+*.o
+*.rel
+*.lst
+*.map
+*.m51
+*.bak
+ec_fw.bin
+ec_clean.gpr
+ec_clean.rep/
+
+__pycache__/
+*.pyc
+
+# Local RE workspace / Ghidra dumps (do not publish)
+*.bin
+*.rom
+asm/
+clean_out/
+out/
+dump.c
+ec_opi6plus.gpr
+ec_opi6plus.rep/
