@@ -133,9 +133,11 @@ extern void busy_wait_nop_loops(uint16_t loops);       /* bank0:c949 */
 extern void pwm_set_duty_pct(uint8_t channel, uint8_t duty_pct) BANKED; /* bank2:895b */
 
 /* --- Helpers --- */
-static void stage_i2c_word_xfer(uint8_t reg, uint8_t *buf)
+static __xdata uint8_t g_bat_i2c_stage[2];
+
+static void stage_i2c_word_xfer(uint8_t reg, __xdata uint8_t *buf)
 {
-    uint16_t addr = (uint16_t)(__xdata uint8_t *)buf;
+    uint16_t addr = (uint16_t)buf;
 
     g_i2c_xfer_cmd = reg;
     g_i2c_xfer_buf_hi = (uint8_t)(addr >> 8);
@@ -181,8 +183,12 @@ uint8_t rBatReg(uint8_t reg, uint8_t *buf)
 {
     uint8_t status;
 
-    stage_i2c_word_xfer(reg, buf);
+    g_bat_i2c_stage[0] = 0U;
+    g_bat_i2c_stage[1] = 0U;
+    stage_i2c_word_xfer(reg, g_bat_i2c_stage);
     status = i2c_master_cmd_xfer(BAT_I2C_CH, I2C_MODE_READ_WORD, BAT_SLAVE_ADDR);
+    buf[0] = g_bat_i2c_stage[0];
+    buf[1] = g_bat_i2c_stage[1];
     if (status != 1U) {
         ec_log_printf(1U, FMT_BAT_RD_FAIL, reg);
     }
@@ -194,7 +200,9 @@ uint8_t wBatReg(uint8_t reg, uint8_t *buf)
 {
     uint8_t status;
 
-    stage_i2c_word_xfer(reg, buf);
+    g_bat_i2c_stage[0] = buf[0];
+    g_bat_i2c_stage[1] = buf[1];
+    stage_i2c_word_xfer(reg, g_bat_i2c_stage);
     status = i2c_master_cmd_xfer(BAT_I2C_CH, I2C_MODE_WRITE_WORD, BAT_SLAVE_ADDR);
     if (status != 1U) {
         ec_log_printf(1U, FMT_BAT_WR_FAIL, reg);
@@ -482,7 +490,7 @@ void bat_poll_status_and_protect(void) BANKED
     }
 
     chg_status = bat_read_mode_stub();
-    if ((uint8_t)(chg_status & 0xffU) != g_bat_prev_status_lo) {
+    if ((uint8_t)(chg_status & 0xffU) != (uint8_t)(g_bat_prev_status_word & 0xffU)) {
         g_bat_prev_status_word = chg_status;
     }
 
@@ -516,7 +524,7 @@ void bat_poll_status_and_protect(void) BANKED
         g_pwr_init_flags &= (uint8_t)~0x0cU;
     }
 
-    if ((uint8_t)(chg_status & 0xffU) != g_bat_prev_status_lo) {
+    if ((uint8_t)(chg_status & 0xffU) != (uint8_t)(g_bat_prev_status_word & 0xffU)) {
         g_bat_prev_status_word = chg_status;
         if (g_sys_power_state == 0U) {
             acpi_int_event_set(0x00002000UL);
@@ -623,8 +631,12 @@ uint8_t rSCM3218_word(uint8_t reg, uint8_t *buf)
 {
     uint8_t status;
 
-    stage_i2c_word_xfer(reg, buf);
+    g_bat_i2c_stage[0] = 0U;
+    g_bat_i2c_stage[1] = 0U;
+    stage_i2c_word_xfer(reg, g_bat_i2c_stage);
     status = i2c_master_cmd_xfer(SCM3218_I2C_CH, I2C_MODE_READ_WORD, SCM3218_SLAVE_ADDR);
+    buf[0] = g_bat_i2c_stage[0];
+    buf[1] = g_bat_i2c_stage[1];
     if (status != 1U) {
         ec_log_printf(1U, FMT_SCM3218_RD_FAIL, reg);
     }
@@ -634,14 +646,13 @@ uint8_t rSCM3218_word(uint8_t reg, uint8_t *buf)
 /* bank1:bd6d..bdd6 / bed5..bee0 (118B); absorbs bank1:bf0d */
 uint8_t wSCM3218_word(uint8_t reg, uint16_t val)
 {
-    uint8_t buf[2];
     uint8_t status;
 
     /* Note: original firmware computes low byte via (val % 0x00ffU) at bank1:bd8e. */
-    buf[0] = (uint8_t)(val >> 8);
-    buf[1] = (uint8_t)(val % 0x00ffU);
+    g_bat_i2c_stage[0] = (uint8_t)(val >> 8);
+    g_bat_i2c_stage[1] = (uint8_t)(val % 0x00ffU);
 
-    stage_i2c_word_xfer(reg, buf);
+    stage_i2c_word_xfer(reg, g_bat_i2c_stage);
     status = i2c_master_cmd_xfer(SCM3218_I2C_CH, I2C_MODE_WRITE_WORD, SCM3218_SLAVE_ADDR);
     if (status != 1U) {
         ec_log_printf(1U, FMT_SCM3218_WR_FAIL, reg);

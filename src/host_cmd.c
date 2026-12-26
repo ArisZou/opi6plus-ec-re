@@ -32,8 +32,8 @@
 #define g_kbs_scan_ctrl           g_kbc_fifo_save
 
 /* --- Shared Keil overlay args for ec_log_printf --- */
-#define g_log_arg_u32_a           XDATA_REG(uint32_t, 0x96c1)
-#define g_log_arg_u32_b           XDATA_REG(uint32_t, 0x96c5)
+static __xdata uint32_t g_log_arg_u32_a;
+static __xdata uint32_t g_log_arg_u32_b;
 
 /* --- Protocol constants --- */
 #define HOST_CMD_MAGIC_VER        0xdaU
@@ -102,7 +102,7 @@ uint8_t ec_cmd_read_resp_byte(uint8_t idx) BANKED
         return g_ec_cmd_resp_hdr_buf[idx];
     }
 
-    resp_len = (uint16_t)(((uint16_t)g_ec_cmd_resp_len_hi << 8) | g_ec_cmd_resp_len_lo);
+    resp_len = g_ec_cmd_resp_len;
     if (resp_len == 0U) {
         return g_ec_cmd_resp_hdr_buf[idx];
     }

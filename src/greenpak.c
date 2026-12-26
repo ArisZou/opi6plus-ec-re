@@ -54,8 +54,10 @@ SBIT_AT(SBIT_ET1,          0xab); /* IE.3 */
 #define g_gp_erase_val            XDATA_REG(uint8_t, 0x942b)
 #define g_gp_delay_cnt            XDATA_REG(uint8_t, 0x9124)
 #define g_gp_cfg_ver_cache        XDATA_REG(uint8_t, 0x9386)
-#define g_gp_i2c_tx_ptr           XDATA_REG(uint16_t, 0x96b4)
-#define g_gp_i2c_rx_ptr           XDATA_REG(uint16_t, 0x96af)
+extern __xdata uint16_t g_smb_ext_buf_96b4;
+extern __xdata uint16_t g_smb_ext_buf_96af;
+#define g_gp_i2c_tx_ptr           g_smb_ext_buf_96b4
+#define g_gp_i2c_rx_ptr           g_smb_ext_buf_96af
 
 /* --- Format strings in CODE space (matching original bank1/common literals) --- */
 #define FMT_GP_VERIFY_MISMATCH    "Index:%bx, current:%bx != target:%bx \n"

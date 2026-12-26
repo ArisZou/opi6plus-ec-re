@@ -15,7 +15,7 @@
 /* --- External subsystem declarations --- */
 extern void ec_log_printf(uint8_t enable, const char *fmt, ...);
 extern void busy_wait_nop_loops(uint16_t loops);
-extern uint8_t smbus_csu_write_cmd(uint8_t channel, uint8_t addr, uint8_t *buf, uint16_t len) BANKED;
+extern uint8_t smbus_csu_write_cmd(uint8_t channel, uint8_t addr, const uint8_t *buf, uint16_t len) BANKED;
 extern uint8_t rCsuPM(uint16_t *out_value);
 
 extern float adc_read_temp_channel(uint8_t channel);
@@ -521,9 +521,11 @@ void fan_pid_set_duty(void)
  * -------------------------------------------------------------------------- */
 uint16_t rPVT_TEMP(void)
 {
-    uint8_t cmd_buf[2] = { 0x00U, 0x20U };
+    static __xdata uint8_t cmd_buf[2];
     uint16_t sample = 0U;
 
+    cmd_buf[0] = 0x00U;
+    cmd_buf[1] = 0x20U;
     if (smbus_csu_write_cmd(2U, 0x08U, cmd_buf, 2U) != 1U) {
         ec_log_printf(1U, "rPVT_TEMP w fail!\n");
     }

@@ -59,45 +59,47 @@ SBIT_AT(SBIT_ET1, 0xab); /* IE.3 */
 #define g_i2c_wr_buf_lo           XDATA_REG(uint8_t, 0x96ba)
 #define g_i2c_wr_len              XDATA_REG(uint8_t, 0x96bb)
 #define g_i2c_wr_pec_or_cnt       XDATA_REG(uint8_t, 0x96bc)
-#define g_smb_ext_addr_96b1       XDATA_REG(uint8_t, 0x96b1)
-#define g_smb_ext_len_96b2        XDATA_REG(uint16_t, 0x96b2)
-#define g_smb_ext_buf_96b4        XDATA_REG(uint16_t, 0x96b4)
-#define g_smb_ext_pec_96b5        XDATA_REG(uint8_t, 0x96b5)
-#define g_smb_ext_len_96ad        XDATA_REG(uint16_t, 0x96ad)
-#define g_smb_ext_buf_96af        XDATA_REG(uint16_t, 0x96af)
-#define g_smb_ext_pec_96be        XDATA_REG(uint8_t, 0x96be)
-#define g_smb_ext_len_96ba        XDATA_REG(uint16_t, 0x96ba)
-#define g_smb_ext_buf_96bc        XDATA_REG(uint16_t, 0x96bc)
+/* --- Non-overlapping SDCC-allocated SMBus extended transfer parameters --- */
+__xdata uint8_t  g_smb_ext_addr_96b1;
+__xdata uint16_t g_smb_ext_len_96b2;
+__xdata uint16_t g_smb_ext_buf_96b4;
+__xdata uint8_t  g_smb_ext_pec_96b5;
+__xdata uint16_t g_smb_ext_len_96ad;
+__xdata uint16_t g_smb_ext_buf_96af;
+__xdata uint8_t  g_smb_ext_pec_96be;
+__xdata uint16_t g_smb_ext_len_96ba;
+__xdata uint16_t g_smb_ext_buf_96bc;
 #define g_smb_async_cmd_96a2      XDATA_REG(uint8_t, 0x96a2)
 #define g_smb_async_d0_96a3       XDATA_REG(uint8_t, 0x96a3)
 #define g_smb_async_d1_96a4       XDATA_REG(uint8_t, 0x96a4)
 #define g_smb_probe_out           XDATA_REG(uint8_t, 0x96aa)
 #define g_smb_probe_idx           XDATA_REG(uint8_t, 0x96ab)
 #define g_smb_probe_status        XDATA_REG(uint8_t, 0x96ac)
-#define g_smb_probe_ptr           XDATA_REG(uint16_t, 0x96b0)
+static __xdata uint8_t *__xdata g_smb_probe_ptr;
 
-/* --- Slave generic-pointer / callback state block (bank2:949a..96a4) --- */
+/* --- Slave offset & callback state block (typed SDCC pointers; no raw casts) --- */
+typedef void (*smbus_cb_fn_t)(void);
 #define g_smba_rx_off             XDATA_REG(uint32_t, 0x965b)
 #define g_smbb_rx_off             XDATA_REG(uint32_t, 0x965f)
 #define g_smbe_rx_off             XDATA_REG(uint32_t, 0x9663)
 #define g_smba_tx_off             XDATA_REG(uint32_t, 0x9667)
 #define g_smbb_tx_off             XDATA_REG(uint32_t, 0x966b)
 #define g_smbe_tx_off             XDATA_REG(uint32_t, 0x966f)
-#define g_smba_rx_buf_addr        XDATA_REG(uint16_t, 0x9673)
-#define g_smbb_rx_buf_addr        XDATA_REG(uint16_t, 0x9676)
-#define g_smbe_rx_buf_addr        XDATA_REG(uint16_t, 0x9679)
-#define g_smba_tx_buf_addr        XDATA_REG(uint16_t, 0x967c)
-#define g_smbb_tx_buf_addr        XDATA_REG(uint16_t, 0x967f)
-#define g_smbe_tx_buf_addr        XDATA_REG(uint16_t, 0x9682)
-#define g_smba_stop_cb_wr         XDATA_REG(uint16_t, 0x9685)
-#define g_smbb_stop_cb_wr         XDATA_REG(uint16_t, 0x9687)
-#define g_smbe_stop_cb_wr         XDATA_REG(uint16_t, 0x9689)
-#define g_smba_stop_cb_rd         XDATA_REG(uint16_t, 0x968b)
-#define g_smbb_stop_cb_rd         XDATA_REG(uint16_t, 0x968d)
-#define g_smbe_stop_cb_rd         XDATA_REG(uint16_t, 0x968f)
-#define g_smba_err_cb             XDATA_REG(uint16_t, 0x9691)
-#define g_smbb_err_cb             XDATA_REG(uint16_t, 0x9693)
-#define g_smbe_err_cb             XDATA_REG(uint16_t, 0x9695)
+static __xdata uint8_t *__xdata g_smba_rx_buf_ptr;
+static __xdata uint8_t *__xdata g_smbb_rx_buf_ptr;
+static __xdata uint8_t *__xdata g_smbe_rx_buf_ptr;
+static __xdata uint8_t *__xdata g_smba_tx_buf_ptr;
+static __xdata uint8_t *__xdata g_smbb_tx_buf_ptr;
+static __xdata uint8_t *__xdata g_smbe_tx_buf_ptr;
+static __xdata smbus_cb_fn_t g_smba_stop_cb_wr_fn;
+static __xdata smbus_cb_fn_t g_smbb_stop_cb_wr_fn;
+static __xdata smbus_cb_fn_t g_smbe_stop_cb_wr_fn;
+static __xdata smbus_cb_fn_t g_smba_stop_cb_rd_fn;
+static __xdata smbus_cb_fn_t g_smbb_stop_cb_rd_fn;
+static __xdata smbus_cb_fn_t g_smbe_stop_cb_rd_fn;
+static __xdata smbus_cb_fn_t g_smba_err_cb_fn;
+static __xdata smbus_cb_fn_t g_smbb_err_cb_fn;
+static __xdata smbus_cb_fn_t g_smbe_err_cb_fn;
 
 /* --- ROM format strings --- */
 #define FMT_SLAVE_PROBE           "Slave (8bit)address:0x%bx = 0x%bx, %s.\n"
@@ -144,7 +146,6 @@ static const __code uint8_t g_hid_desc_rpt_21[138] = {
 #define SMBUS_SLAVE_RX_MAX        0x4bU
 
 /* --- Function pointer type for SMBus callbacks --- */
-typedef void (*smbus_cb_fn_t)(void);
 typedef void (*smbus_pkt_cb_fn_t)(uint8_t status);
 
 /* --- External declarations (functions residing in other modules) --- */
@@ -243,12 +244,21 @@ uint8_t smbus_block_read_ch(uint8_t ch, uint8_t addr, uint8_t reg, uint8_t len)
 /*
  * smbus_csu_write_cmd
  * Typed wrapper around ite_smbus_ext_helper (bank2:83bf) for CSU writes.
+ * Accepts any generic pointer (stack/XDATA/CODE) and stages into XDATA.
  */
-uint8_t smbus_csu_write_cmd(uint8_t channel, uint8_t addr, uint8_t *buf, uint16_t len) BANKED
+static __xdata uint8_t g_smb_csu_wr_stage[16];
+
+uint8_t smbus_csu_write_cmd(uint8_t channel, uint8_t addr, const uint8_t *buf, uint16_t len) BANKED
 {
+    uint16_t copy_len = (len > sizeof(g_smb_csu_wr_stage)) ? sizeof(g_smb_csu_wr_stage) : len;
+    uint16_t i;
+
+    for (i = 0U; i < copy_len; i++) {
+        g_smb_csu_wr_stage[i] = buf[i];
+    }
     g_smb_ext_addr_96b1 = addr;
-    g_smb_ext_buf_96b4 = (uint16_t)(__xdata uint8_t *)buf;
-    g_smb_ext_len_96b2 = len;
+    g_smb_ext_buf_96b4 = (uint16_t)&g_smb_csu_wr_stage[0];
+    g_smb_ext_len_96b2 = copy_len;
     g_smb_ext_pec_96b5 = 0U;
     return ite_smbus_ext_helper(channel);
 }
@@ -791,8 +801,8 @@ uint8_t ite_smbus_ext_xfer(uint8_t ch, uint8_t slave_addr) BANKED
         *hoctl |= SMBUS_HOCTL_LAST_BYTE;
     }
     *hoctl = 0x5cU;
-    SBIT_TR1 = 1;
     SBIT_ET1 = 0;
+    smbus_timer1_arm();
 
     while (!SBIT_TF1) {
         status = *hosta;
@@ -803,13 +813,11 @@ uint8_t ite_smbus_ext_xfer(uint8_t ch, uint8_t slave_addr) BANKED
             if ((status & SMBUS_HOSTA_TIMEOUT_MASK) != 0U) {
                 smbus_channel_reset(ch);
             }
-            SBIT_TR1 = 0;
-            SBIT_TF1 = 0;
+            smbus_timer1_stop();
             break;
         }
         if ((status & 0x80U) == 0U) {
-            SBIT_TR1 = 0;
-            SBIT_TF1 = 0;
+            smbus_timer1_stop();
             if (rem == 0U) {
                 ok = 1U;
             }
@@ -835,6 +843,8 @@ uint8_t ite_smbus_ext_xfer(uint8_t ch, uint8_t slave_addr) BANKED
     if (SBIT_TF1) {
         smbus_channel_reset(ch);
     }
+    smbus_timer1_stop();
+    SBIT_ET1 = 0;
     smbus_write_chan_cmd_11((const uint8_t *)&g_smbus_chan_reg_tbl[ch]);
     (void)hoctl2;
     return ok;
@@ -867,8 +877,8 @@ uint8_t ite_smbus_ext_helper(uint8_t ch) BANKED
     *hosaddr = g_smb_ext_addr_96b1;
     *hobdb = *buf;
     *hoctl = 0x5cU;
-    SBIT_TR1 = 1;
     SBIT_ET1 = 0;
+    smbus_timer1_arm();
 
     while (!SBIT_TF1) {
         status = *hosta;
@@ -879,12 +889,12 @@ uint8_t ite_smbus_ext_helper(uint8_t ch) BANKED
             if ((status & SMBUS_HOSTA_TIMEOUT_MASK) != 0U) {
                 smbus_channel_reset(ch);
             }
+            smbus_timer1_stop();
             ok = 0U;
             break;
         }
         if ((status & SMBUS_HOSTA_INTR) != 0U) {
-            SBIT_TR1 = 0;
-            SBIT_TF1 = 0;
+            smbus_timer1_stop();
             if (rem == 0U) {
                 ok = 1U;
             }
@@ -908,6 +918,8 @@ uint8_t ite_smbus_ext_helper(uint8_t ch) BANKED
     if (SBIT_TF1) {
         smbus_channel_reset(ch);
     }
+    smbus_timer1_stop();
+    SBIT_ET1 = 0;
     smbus_write_chan_cmd_11((const uint8_t *)&g_smbus_chan_reg_tbl[ch]);
     return ok;
 }
@@ -944,8 +956,8 @@ uint8_t ite_smbus_ext_poll(uint8_t ch, uint8_t slave_addr)
     *hosaddr = (uint8_t)(slave_addr & 0xfeU);
     *hobdb = *wr_buf;
     *hoctl = 0x5cU;
-    SBIT_TR1 = 1;
     SBIT_ET1 = 0;
+    smbus_timer1_arm();
 
     while (!SBIT_TF1) {
         status = *hosta;
@@ -956,11 +968,12 @@ uint8_t ite_smbus_ext_poll(uint8_t ch, uint8_t slave_addr)
             if ((status & SMBUS_HOSTA_TIMEOUT_MASK) != 0U) {
                 smbus_channel_reset(ch);
             }
+            smbus_timer1_stop();
+            SBIT_ET1 = 0;
             return 0U;
         }
         if ((status & SMBUS_HOSTA_INTR) != 0U) {
-            SBIT_TR1 = 0;
-            SBIT_TF1 = 0;
+            smbus_timer1_stop();
             continue;
         }
         if (wr_rem == 0U) {
@@ -985,6 +998,8 @@ uint8_t ite_smbus_ext_poll(uint8_t ch, uint8_t slave_addr)
     }
 
     if (phase_ok == 0U) {
+        smbus_timer1_stop();
+        SBIT_ET1 = 0;
         return 0U;
     }
 
@@ -1163,6 +1178,8 @@ static void smbus_poll_dispatch_cb(uint8_t cb_id)
  * bf92, bfa6, bfa8, bfb1, bfc5, bfd9, c035, c15a, c15c, c165, c168, c16f,
  * c172, c1b5, c1d4, c1db, c1e2, c1e9, c1f0, c1f7.
  */
+static __xdata uint8_t g_smb_slave_blk_idx[6];
+
 static void smbus_ch_slave_irq_common(uint8_t ch, uint8_t *blk_buf)
 {
     /* Non-ISR-reachable (main-only): keep locals in XRAM to shrink SSEG frame. */
@@ -1211,6 +1228,7 @@ static void smbus_ch_slave_irq_common(uint8_t ch, uint8_t *blk_buf)
                 if (g_smb_slave_blk_len[ch] == 0U) {
                     uint8_t len;
                     blk_buf[0] = *hobdb;
+                    g_smb_slave_blk_idx[ch] = 1U;
                     len = *d0reg;
                     if (len >= SMBUS_MAX_BLOCK_LEN) {
                         len = SMBUS_MAX_BLOCK_LEN;
@@ -1219,7 +1237,7 @@ static void smbus_ch_slave_irq_common(uint8_t ch, uint8_t *blk_buf)
                     g_smb_last_xfer_len = len;
                     g_smb_slave_blk_len[ch]--;
                 } else {
-                    blk_buf[1] = *hobdb;
+                    blk_buf[g_smb_slave_blk_idx[ch]++] = *hobdb;
                     g_smb_slave_blk_len[ch]--;
                     if (g_smb_slave_blk_len[ch] == 1U) {
                         *hoctl |= SMBUS_HOCTL_LAST_BYTE;
@@ -1239,7 +1257,8 @@ static void smbus_ch_slave_irq_common(uint8_t ch, uint8_t *blk_buf)
             } else if (g_smb_slave_blk_len[ch] == 0U) {
                 *irq_state |= ok_bit;
             } else {
-                *hobdb = blk_buf[0];
+                *hobdb = blk_buf[g_smb_slave_blk_idx[ch]++];
+                g_smb_slave_blk_len[ch]--;
                 *hosta = SMBUS_HOSTA_CLR_ALL;
                 *ier |= desc->irq_mask;
             }
@@ -1426,25 +1445,23 @@ static void smbus_slave_isr_common(volatile __xdata uint8_t *slsta,
                                    volatile __xdata uint8_t *slda,
                                    __xdata uint32_t *rx_off,
                                    __xdata uint32_t *tx_off,
-                                   uint16_t rx_buf_addr,
-                                   uint16_t tx_buf_addr,
-                                   uint16_t cb_wr_addr,
-                                   uint16_t cb_rd_addr,
-                                   uint16_t cb_err_addr,
+                                   __xdata uint8_t *rx_buf,
+                                   __xdata uint8_t *tx_buf,
+                                   smbus_cb_fn_t cb_wr,
+                                   smbus_cb_fn_t cb_rd,
+                                   smbus_cb_fn_t cb_err,
                                    uint8_t is_match)
 {
     uint8_t sts = *slsta;
 
     if ((sts & SMBUS_SLSTA_ACTIVE) != 0U) {
         if ((sts & SMBUS_SLSTA_DIR_READ) != 0U) {
-            __xdata uint8_t *tx = (__xdata uint8_t *)tx_buf_addr;
-            *slda = tx[*tx_off];
+            *slda = tx_buf[*tx_off];
             *slsta = SMBUS_SLSTA_ACTIVE;
             *slda = 0U;
             (*tx_off)++;
         } else {
-            __xdata uint8_t *rx = (__xdata uint8_t *)rx_buf_addr;
-            rx[*rx_off] = *slda;
+            rx_buf[*rx_off] = *slda;
             *slsta = SMBUS_SLSTA_ACTIVE;
             (void)*slda;
             (*rx_off)++;
@@ -1453,10 +1470,9 @@ static void smbus_slave_isr_common(volatile __xdata uint8_t *slsta,
     }
 
     if ((sts & SMBUS_SLSTA_STOP) != 0U) {
-        uint16_t cb_addr = (is_match == 1U) ? cb_rd_addr : cb_wr_addr;
+        smbus_cb_fn_t cb = (is_match == 1U) ? cb_rd : cb_wr;
         *slsta = SMBUS_SLSTA_STOP;
-        if (cb_addr != 0U) {
-            smbus_cb_fn_t cb = (smbus_cb_fn_t)cb_addr;
+        if (cb != 0) {
             cb();
         }
         *rx_off = 0UL;
@@ -1466,9 +1482,8 @@ static void smbus_slave_isr_common(volatile __xdata uint8_t *slsta,
 
     if ((sts & SMBUS_SLSTA_NACK) != 0U) {
         *slsta = SMBUS_SLSTA_NACK;
-        if (cb_err_addr != 0U) {
-            smbus_cb_fn_t cb = (smbus_cb_fn_t)cb_err_addr;
-            cb();
+        if (cb_err != 0) {
+            cb_err();
         }
         *rx_off = 0UL;
         *tx_off = 0UL;
@@ -1476,65 +1491,46 @@ static void smbus_slave_isr_common(volatile __xdata uint8_t *slsta,
 }
 
 /* --- SMBus slave callback registration structs (bank2:926b, 92ab, 92eb) --- */
-/* Layout matches Keil C51: 3-byte generic tx_buf ptr + three 2-byte fn ptrs */
+/* Typed SDCC pointers/callbacks; replaces Keil 3-byte generic ptr + u16 fn ptrs. */
 typedef struct {
-    uint8_t  tx_buf_ptr[3];
-    uint16_t cb_stop_wr;
-    uint16_t cb_stop_rd;
-    uint16_t cb_err;
+    __xdata uint8_t *tx_buf;
+    smbus_cb_fn_t    cb_stop_wr;
+    smbus_cb_fn_t    cb_stop_rd;
+    smbus_cb_fn_t    cb_err;
 } smbus_slave_cb_cfg_t;
 
-#define g_smba_cb_cfg_9631        XDATA_REG(smbus_slave_cb_cfg_t, 0x9631)
-#define g_smbb_cb_cfg_963d        XDATA_REG(smbus_slave_cb_cfg_t, 0x963d)
-#define g_smbe_cb_cfg_9649        XDATA_REG(smbus_slave_cb_cfg_t, 0x9649)
-#define g_smba_rx_ptr_9673        XDATA_ARR(uint8_t, 0x9673)
-#define g_smbb_rx_ptr_9676        XDATA_ARR(uint8_t, 0x9676)
-#define g_smbe_rx_ptr_9679        XDATA_ARR(uint8_t, 0x9679)
-#define g_smba_tx_ptr_967c        XDATA_ARR(uint8_t, 0x967c)
-#define g_smbb_tx_ptr_967f        XDATA_ARR(uint8_t, 0x967f)
-#define g_smbe_tx_ptr_9682        XDATA_ARR(uint8_t, 0x9682)
-
-static void smbus_copy_ptr3(volatile __xdata uint8_t *dst, const volatile __xdata uint8_t *src)
-{
-    dst[0] = src[0];
-    dst[1] = src[1];
-    dst[2] = src[2];
-}
+static __xdata smbus_slave_cb_cfg_t g_smba_cb_cfg;
+static __xdata smbus_slave_cb_cfg_t g_smbb_cb_cfg;
+static __xdata smbus_slave_cb_cfg_t g_smbe_cb_cfg;
 
 /* Original: BANK2::926b (64 bytes) */
-void smba_slave_register_callbacks(const __xdata uint8_t *rx_buf_ptr)
+void smba_slave_register_callbacks(__xdata uint8_t *rx_buf_ptr)
 {
-    g_smba_rx_ptr_9673[0] = 0x01U; /* XDATA memspace tag */
-    g_smba_rx_ptr_9673[1] = (uint8_t)((uint16_t)rx_buf_ptr >> 8);
-    g_smba_rx_ptr_9673[2] = (uint8_t)((uint16_t)rx_buf_ptr & 0xffU);
-    smbus_copy_ptr3(g_smba_tx_ptr_967c, g_smba_cb_cfg_9631.tx_buf_ptr);
-    g_smba_stop_cb_wr = g_smba_cb_cfg_9631.cb_stop_wr;
-    g_smba_stop_cb_rd = g_smba_cb_cfg_9631.cb_stop_rd;
-    g_smba_err_cb     = g_smba_cb_cfg_9631.cb_err;
+    g_smba_rx_buf_ptr     = rx_buf_ptr;
+    g_smba_tx_buf_ptr     = g_smba_cb_cfg.tx_buf;
+    g_smba_stop_cb_wr_fn  = g_smba_cb_cfg.cb_stop_wr;
+    g_smba_stop_cb_rd_fn  = g_smba_cb_cfg.cb_stop_rd;
+    g_smba_err_cb_fn      = g_smba_cb_cfg.cb_err;
 }
 
 /* Original: BANK2::92ab (64 bytes) */
-void smbb_slave_register_callbacks(const __xdata uint8_t *rx_buf_ptr)
+void smbb_slave_register_callbacks(__xdata uint8_t *rx_buf_ptr)
 {
-    g_smbb_rx_ptr_9676[0] = 0x01U;
-    g_smbb_rx_ptr_9676[1] = (uint8_t)((uint16_t)rx_buf_ptr >> 8);
-    g_smbb_rx_ptr_9676[2] = (uint8_t)((uint16_t)rx_buf_ptr & 0xffU);
-    smbus_copy_ptr3(g_smbb_tx_ptr_967f, g_smbb_cb_cfg_963d.tx_buf_ptr);
-    g_smbb_stop_cb_wr = g_smbb_cb_cfg_963d.cb_stop_wr;
-    g_smbb_stop_cb_rd = g_smbb_cb_cfg_963d.cb_stop_rd;
-    g_smbb_err_cb     = g_smbb_cb_cfg_963d.cb_err;
+    g_smbb_rx_buf_ptr     = rx_buf_ptr;
+    g_smbb_tx_buf_ptr     = g_smbb_cb_cfg.tx_buf;
+    g_smbb_stop_cb_wr_fn  = g_smbb_cb_cfg.cb_stop_wr;
+    g_smbb_stop_cb_rd_fn  = g_smbb_cb_cfg.cb_stop_rd;
+    g_smbb_err_cb_fn      = g_smbb_cb_cfg.cb_err;
 }
 
 /* Original: BANK2::92eb (64 bytes) */
-void smbe_slave_register_callbacks(const __xdata uint8_t *rx_buf_ptr)
+void smbe_slave_register_callbacks(__xdata uint8_t *rx_buf_ptr)
 {
-    g_smbe_rx_ptr_9679[0] = 0x01U;
-    g_smbe_rx_ptr_9679[1] = (uint8_t)((uint16_t)rx_buf_ptr >> 8);
-    g_smbe_rx_ptr_9679[2] = (uint8_t)((uint16_t)rx_buf_ptr & 0xffU);
-    smbus_copy_ptr3(g_smbe_tx_ptr_9682, g_smbe_cb_cfg_9649.tx_buf_ptr);
-    g_smbe_stop_cb_wr = g_smbe_cb_cfg_9649.cb_stop_wr;
-    g_smbe_stop_cb_rd = g_smbe_cb_cfg_9649.cb_stop_rd;
-    g_smbe_err_cb     = g_smbe_cb_cfg_9649.cb_err;
+    g_smbe_rx_buf_ptr     = rx_buf_ptr;
+    g_smbe_tx_buf_ptr     = g_smbe_cb_cfg.tx_buf;
+    g_smbe_stop_cb_wr_fn  = g_smbe_cb_cfg.cb_stop_wr;
+    g_smbe_stop_cb_rd_fn  = g_smbe_cb_cfg.cb_stop_rd;
+    g_smbe_err_cb_fn      = g_smbe_cb_cfg.cb_err;
 }
 
 /* Original: BANK2::949a (157 bytes) */
@@ -1542,8 +1538,8 @@ void ite_smba_slave_init(uint8_t is_match)
 {
     smbus_slave_isr_common(&ITE_SMBA_SLSTA, &ITE_SMBA_SLDA,
                            &g_smba_rx_off, &g_smba_tx_off,
-                           g_smba_rx_buf_addr, g_smba_tx_buf_addr,
-                           g_smba_stop_cb_wr, g_smba_stop_cb_rd, g_smba_err_cb,
+                           g_smba_rx_buf_ptr, g_smba_tx_buf_ptr,
+                           g_smba_stop_cb_wr_fn, g_smba_stop_cb_rd_fn, g_smba_err_cb_fn,
                            is_match);
 }
 
@@ -1559,8 +1555,8 @@ void ite_smbb_slave_init(uint8_t is_match)
 {
     smbus_slave_isr_common(&ITE_SMBB_SLSTA, &ITE_SMBB_SLDA,
                            &g_smbb_rx_off, &g_smbb_tx_off,
-                           g_smbb_rx_buf_addr, g_smbb_tx_buf_addr,
-                           g_smbb_stop_cb_wr, g_smbb_stop_cb_rd, g_smbb_err_cb,
+                           g_smbb_rx_buf_ptr, g_smbb_tx_buf_ptr,
+                           g_smbb_stop_cb_wr_fn, g_smbb_stop_cb_rd_fn, g_smbb_err_cb_fn,
                            is_match);
 }
 
@@ -1576,8 +1572,8 @@ void ite_smbe_slave_init(uint8_t is_match)
 {
     smbus_slave_isr_common(&ITE_SMB_1c52, &ITE_SMB_1c5b,
                            &g_smbe_rx_off, &g_smbe_tx_off,
-                           g_smbe_rx_buf_addr, g_smbe_tx_buf_addr,
-                           g_smbe_stop_cb_wr, g_smbe_stop_cb_rd, g_smbe_err_cb,
+                           g_smbe_rx_buf_ptr, g_smbe_tx_buf_ptr,
+                           g_smbe_stop_cb_wr_fn, g_smbe_stop_cb_rd_fn, g_smbe_err_cb_fn,
                            is_match);
 }
 
@@ -1667,6 +1663,7 @@ void smba_slave_protocol_poll(void)
     }
 
     g_smb_slave_rx_buf[g_smba_slave_rx_idx++] = g_smb_slave_io_a;
+    /* Faithful to ROM common:11ca..11d7: dead <1 check + reads rx_buf[1] on byte 0. */
     if (g_smba_slave_rx_idx < 1U) {
         return;
     }
@@ -1876,6 +1873,7 @@ void smbb_slave_hw_isr(void) BANKED
  * i2c_ch5_write_byte
  * Original: BANK1::bf15 (29 bytes)
  * Absorbs outlined fragment bank1:c178.
+ * Note: ROM leaves R3 (slave_addr) unset from caller; passing reg matches existing C signature.
  */
 uint8_t i2c_ch5_write_byte(uint8_t reg, uint8_t value) BANKED
 {
@@ -1891,6 +1889,7 @@ uint8_t i2c_ch5_write_byte(uint8_t reg, uint8_t value) BANKED
  * i2c_ch5_read_byte
  * Original: BANK1::bf32 (40 bytes)
  * Absorbs outlined fragment bank1:c179.
+ * Note: ROM leaves R3 (slave_addr) unset from caller; passing reg matches existing C signature.
  */
 uint8_t i2c_ch5_read_byte(uint8_t reg, __xdata uint8_t *out_val) BANKED
 {
@@ -1930,8 +1929,8 @@ void charger_sc8886_init(void) BANKED
     g_chg_staged_val_hi = (uint8_t)(g_chg_input_limit_reg >> 8);
     g_chg_staged_val_lo = (uint8_t)(g_chg_input_limit_reg & 0xffU);
     g_i2c_xfer_cmd = 0x3fU;
-    g_i2c_xfer_buf_hi = 0x86U;
-    g_i2c_xfer_buf_lo = 0x00U;
+    g_i2c_xfer_buf_hi = (uint8_t)((uint16_t)&g_chg_staged_val_hi >> 8);
+    g_i2c_xfer_buf_lo = (uint8_t)((uint16_t)&g_chg_staged_val_hi & 0xffU);
     g_i2c_xfer_pec_en = 0U;
     i2c_master_cmd_xfer(4U, 0x8cU, 0x12U);
 
@@ -1963,7 +1962,7 @@ uint16_t i2c_check_slave_addr(void)
     g_smb_probe_status = 1U;
     for (g_smb_probe_idx = 0U; g_smb_probe_idx < 0x0fU; g_smb_probe_idx++) {
         uint8_t addr_7bit = (uint8_t)((g_smb_probe_idx << 3) & 0xf8U);
-        g_smb_probe_ptr = (uint16_t)&g_smb_probe_out;
+        g_smb_probe_ptr = (__xdata uint8_t *)&g_smb_probe_out;
         g_smb_probe_status = rRenByte(0U, addr_7bit, 0xcaU, &g_smb_probe_out);
         if (g_smb_probe_status == 1U) {
             ec_log_printf(1U, FMT_SLAVE_PROBE,

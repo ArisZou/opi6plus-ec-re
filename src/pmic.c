@@ -82,11 +82,11 @@
 #define g_i2c_xfer_buf_hi         XDATA_REG(uint8_t, 0x96c1)
 #define g_i2c_xfer_buf_lo         XDATA_REG(uint8_t, 0x96c2)
 #define g_i2c_xfer_pec_en         XDATA_REG(uint8_t, 0x96c3)
-#define g_smb_ext_len_96b2        XDATA_REG(uint16_t, 0x96b2)
-#define g_smb_ext_buf_96b4        XDATA_REG(uint16_t, 0x96b4)
-#define g_smb_ext_len_96ba        XDATA_REG(uint16_t, 0x96ba)
-#define g_smb_ext_buf_96bc        XDATA_REG(uint16_t, 0x96bc)
-#define g_smb_ext_pec_96be        XDATA_REG(uint8_t, 0x96be)
+extern __xdata uint16_t g_smb_ext_len_96b2;
+extern __xdata uint16_t g_smb_ext_buf_96b4;
+extern __xdata uint16_t g_smb_ext_len_96ba;
+extern __xdata uint16_t g_smb_ext_buf_96bc;
+extern __xdata uint8_t  g_smb_ext_pec_96be;
 
 /* --- ROM format strings --- */
 #define FMT_PMIC_UPD_FAIL_FLG     "PMIC update fail, flg:%bd,%bd,%bd.\n"
@@ -244,12 +244,13 @@ uint8_t check_board_id_sku(void);
 
 /* --- Internal staging helpers --- */
 static __xdata uint8_t g_pmic_wr_byte_tmp;
+static __xdata uint8_t g_pmic_rd_byte_tmp;
 static __xdata uint8_t g_csu_pm_tx_buf[4];
 static __xdata uint8_t g_csu_pm_rx_buf[2];
 
-static void stage_i2c_byte_xfer(uint8_t reg, uint8_t *buf)
+static void stage_i2c_byte_xfer(uint8_t reg, __xdata uint8_t *buf)
 {
-    uint16_t addr = (uint16_t)(__xdata uint8_t *)buf;
+    uint16_t addr = (uint16_t)buf;
 
     g_i2c_xfer_cmd = reg;
     g_i2c_xfer_buf_hi = (uint8_t)(addr >> 8);
@@ -265,8 +266,13 @@ static uint8_t ren_build_slave_addr8(uint8_t slave_idx, uint8_t sub_addr)
 
 static uint8_t pmic_read_reg_raw(uint8_t ch, uint8_t reg, uint8_t *out_val)
 {
-    stage_i2c_byte_xfer(reg, out_val);
-    return i2c_master_cmd_xfer(ch, I2C_MODE_READ_BYTE, PMIC_I2C_ADDR_8BIT);
+    uint8_t status;
+
+    g_pmic_rd_byte_tmp = 0U;
+    stage_i2c_byte_xfer(reg, &g_pmic_rd_byte_tmp);
+    status = i2c_master_cmd_xfer(ch, I2C_MODE_READ_BYTE, PMIC_I2C_ADDR_8BIT);
+    *out_val = g_pmic_rd_byte_tmp;
+    return status;
 }
 
 static uint8_t pmic_write_reg_raw(uint8_t ch, uint8_t reg, uint8_t val)
@@ -380,8 +386,10 @@ uint8_t rRenByte(uint8_t slave_idx, uint8_t sub_addr, uint8_t reg, uint8_t *out_
     uint8_t slave_addr8 = ren_build_slave_addr8(slave_idx, sub_addr);
     uint8_t status;
 
-    stage_i2c_byte_xfer(reg, out_val);
+    g_pmic_rd_byte_tmp = 0U;
+    stage_i2c_byte_xfer(reg, &g_pmic_rd_byte_tmp);
     status = i2c_master_cmd_xfer(REN_I2C_CH, I2C_MODE_READ_BYTE, slave_addr8);
+    *out_val = g_pmic_rd_byte_tmp;
     if (status == 0U) {
         ec_log_printf(1U, FMT_REN_READ_FAIL, slave_addr8);
     }

@@ -731,6 +731,7 @@ uint8_t pca9535_read_board_id(void) BANKED
 
     g_board_id_encoded = encoded;
     g_board_id_word    = (uint16_t)encoded;
+    g_board_id_cur     = encoded;
     ec_log_printf(1U, FMT_PCA_ID, g_board_id_word, 0U, encoded);
     return (uint8_t)(encoded & 0x3fU);
 }
