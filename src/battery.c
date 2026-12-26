@@ -335,8 +335,13 @@ uint16_t bat_read_mode_clear_cap(void)
 /* bank1:b6e6 (137B); absorbs bank1:bcf4, bd45 */
 void bat_set_shipping_mode(uint8_t enter)
 {
-    uint8_t enter_seq[4] = { 0x00U, 0x00U, 0x00U, 0x10U };
-    uint8_t exit_seq[4]  = { 0x00U, 0x20U, 0x00U, 0x40U };
+    static __xdata uint8_t enter_seq[4];
+    static __xdata uint8_t exit_seq[4];
+
+    enter_seq[0] = 0x00U; enter_seq[1] = 0x00U;
+    enter_seq[2] = 0x00U; enter_seq[3] = 0x10U;
+    exit_seq[0]  = 0x00U; exit_seq[1]  = 0x20U;
+    exit_seq[2]  = 0x00U; exit_seq[3]  = 0x40U;
 
     ec_log_printf(1U, FMT_BAT_SHIP_MODE,
                   (enter != 0U) ? STR_BAT_ENTER : STR_BAT_EXIT);
@@ -405,9 +410,13 @@ void bat_refresh_static_info(void) BANKED
 /* bank1:bc1b (186B); absorbs bank1:bcd5, bced, bcf4 */
 uint8_t bat_quit_low_power_mode(void)
 {
-    uint8_t buf_ship[2] = { 0U, 0U };
-    uint8_t buf_shdn[2] = { 0U, 0U };
-    uint8_t ok = 1U;
+    static __xdata uint8_t buf_ship[2];
+    static __xdata uint8_t buf_shdn[2];
+    static __xdata uint8_t ok;
+
+    buf_ship[0] = 0U; buf_ship[1] = 0U;
+    buf_shdn[0] = 0U; buf_shdn[1] = 0U;
+    ok = 1U;
 
     if (((ITE_GPIO_GPDRB & 0x01U) != 0U) || ((ITE_GPIO_GPDRB & 0x04U) != 0U)) {
         g_bat_quit_shdn_tries = 0U;
@@ -446,15 +455,18 @@ uint8_t bat_quit_low_power_mode(void)
 /* bank1:b875 (934B); absorbs bank1:bd23, bd4c, bd58 */
 void bat_poll_status_and_protect(void) BANKED
 {
-    uint16_t chg_status = 0U;
-    int16_t curr_ma;
-    uint16_t bat_mode_swapped;
-    uint16_t bat_stat;
-    uint16_t temp_c;
-    uint16_t bat_mode_reg;
-    uint8_t ac_present;
-    uint8_t chg_active;
-    uint8_t lid_open;
+    /* Non-ISR-reachable (main-only): keep locals in XRAM to stay well inside SSEG. */
+    static __xdata uint16_t chg_status;
+    static __xdata int16_t curr_ma;
+    static __xdata uint16_t bat_mode_swapped;
+    static __xdata uint16_t bat_stat;
+    static __xdata uint16_t temp_c;
+    static __xdata uint16_t bat_mode_reg;
+    static __xdata uint8_t ac_present;
+    static __xdata uint8_t chg_active;
+    static __xdata uint8_t lid_open;
+
+    chg_status = 0U;
 
     g_bat_rsoc_curr = bat_read_rsoc();
     g_bat_volt_mv = bat_read_voltage_mv();
@@ -579,21 +591,24 @@ void bat_poll_status_and_protect(void) BANKED
     bat_mode_reg = bat_read_mode_clear_cap();
     lid_open = ((ITE_GPIO_GPDRB & 0x04U) == 0U) ? 1U : 0U;
 
-    ec_log_printf(1U, FMT_BAT_STATUS_LOG,
+    ec_log_printf(1U, "%s, sChg:%02x(%s), FCC:%d mAh, RmnC:%d mAh, ",
                   g_pwr_state_names[g_sys_power_state],
                   chg_status,
                   (chg_active != 0U) ? STR_BAT_CHGING : STR_BAT_DISCHGING,
                   g_bat_full_cap_mah,
-                  g_bat_rem_cap_mah,
+                  g_bat_rem_cap_mah);
+    ec_log_printf(1U, "RSOC:%bd, V:%d mV, I:%d mA, temp:%d C, ",
                   g_bat_rsoc_curr,
                   g_bat_volt_mv,
                   curr_ma,
-                  temp_c,
+                  temp_c);
+    ec_log_printf(1U, "BAT(ol:%bd, expt V:%d mV, I:%d mA. sta:%04x, mode:%04x). ",
                   lid_open,
                   g_bat_exp_volt_mv,
                   g_bat_exp_curr_ma,
                   bat_stat,
-                  bat_mode_reg,
+                  bat_mode_reg);
+    ec_log_printf(1U, "Lid:%s. (PCT:%d,CT:%d).\n",
                   STR_LID_OPEN,
                   g_bat_prechg_timeout_cnt,
                   g_bat_chg_timeout_cnt);

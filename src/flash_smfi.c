@@ -1125,9 +1125,14 @@ uint8_t ext_flash_read_id(void)
  * -------------------------------------------------------------------------- */
 uint8_t ext_flash_parse_fw_header(uint32_t start_addr)
 {
-    uint32_t addr = start_addr;
-    uint8_t  entry_count;
-    uint8_t  idx;
+    /* Non-ISR-reachable (main-only): keep locals in XRAM to shrink SSEG frame. */
+    static __xdata uint32_t addr;
+    static __xdata uint8_t  entry_count;
+    static __xdata uint8_t  idx;
+    static __xdata uint16_t off;
+    static __xdata uint32_t mem_addr;
+
+    addr = start_addr;
 
     g_smfi_cmd_mode = SMFI_AR3_EXTERNAL;
     for (;;) {
@@ -1155,9 +1160,8 @@ uint8_t ext_flash_parse_fw_header(uint32_t start_addr)
     ec_log_printf(1U, FMT_ENTRY_NUM, entry_count);
 
     for (idx = 1U; idx <= entry_count; idx++) {
-        uint16_t off = (uint16_t)((uint16_t)idx * 16U);
+        off = (uint16_t)((uint16_t)idx * 16U);
         if (g_flash_page_buf[off] == 0x03U) {
-            uint32_t mem_addr;
             mem_addr  = ((uint32_t)g_flash_page_buf[off + 7U] << 24);
             mem_addr |= ((uint32_t)g_flash_page_buf[off + 6U] << 16);
             mem_addr |= ((uint32_t)g_flash_page_buf[off + 5U] << 8);

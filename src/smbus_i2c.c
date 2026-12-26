@@ -394,20 +394,36 @@ uint8_t i2c_bus_wait_ready(uint8_t ch, uint8_t issue_quick_cmd) BANKED
  */
 uint8_t i2c_master_cmd_xfer(uint8_t ch, uint8_t mode, uint8_t slave_addr) BANKED
 {
-    const __code smbus_ctl_desc_t *desc = &g_smbus_ctl_tbl[ch];
-    __xdata uint8_t *buf = (__xdata uint8_t *)read_u16_be(g_i2c_xfer_buf_hi, g_i2c_xfer_buf_lo);
-    volatile __xdata uint8_t *hoctl = reg_ptr_u8(desc->hoctl_hi, desc->hoctl_lo);
-    volatile __xdata uint8_t *hosaddr = reg_ptr_u8(desc->hosaddr_hi, desc->hosaddr_lo);
-    volatile __xdata uint8_t *hocmd = reg_ptr_u8(desc->hocmd_hi, desc->hocmd_lo);
-    volatile __xdata uint8_t *hosta = reg_ptr_u8(desc->hosta_hi, desc->hosta_lo);
-    volatile __xdata uint8_t *d0reg = reg_ptr_u8(desc->d0reg_hi, desc->d0reg_lo);
-    volatile __xdata uint8_t *d1reg = reg_ptr_u8(desc->d1reg_hi, desc->d1reg_lo);
-    volatile __xdata uint8_t *hobdb = reg_ptr_u8(desc->hobdb_hi, desc->hobdb_lo);
-    uint8_t is_write = (uint8_t)((mode & 0x80U) != 0U ? 1U : 0U);
-    uint8_t proto = (uint8_t)(mode & 0x7fU);
-    uint8_t pec = g_i2c_xfer_pec_en;
-    uint8_t status = 0U;
-    uint8_t err_flag = 0xeeU;
+    /* Non-ISR-reachable (main-only): keep locals in XRAM to shrink SSEG frame. */
+    static const __code smbus_ctl_desc_t * __xdata desc;
+    static uint8_t * __xdata buf;
+    static volatile __xdata uint8_t * __xdata hoctl;
+    static volatile __xdata uint8_t * __xdata hosaddr;
+    static volatile __xdata uint8_t * __xdata hocmd;
+    static volatile __xdata uint8_t * __xdata hosta;
+    static volatile __xdata uint8_t * __xdata d0reg;
+    static volatile __xdata uint8_t * __xdata d1reg;
+    static volatile __xdata uint8_t * __xdata hobdb;
+    static __xdata uint8_t is_write;
+    static __xdata uint8_t proto;
+    static __xdata uint8_t pec;
+    static __xdata uint8_t status;
+    static __xdata uint8_t err_flag;
+
+    desc = &g_smbus_ctl_tbl[ch];
+    buf = (__xdata uint8_t *)read_u16_be(g_i2c_xfer_buf_hi, g_i2c_xfer_buf_lo);
+    hoctl = reg_ptr_u8(desc->hoctl_hi, desc->hoctl_lo);
+    hosaddr = reg_ptr_u8(desc->hosaddr_hi, desc->hosaddr_lo);
+    hocmd = reg_ptr_u8(desc->hocmd_hi, desc->hocmd_lo);
+    hosta = reg_ptr_u8(desc->hosta_hi, desc->hosta_lo);
+    d0reg = reg_ptr_u8(desc->d0reg_hi, desc->d0reg_lo);
+    d1reg = reg_ptr_u8(desc->d1reg_hi, desc->d1reg_lo);
+    hobdb = reg_ptr_u8(desc->hobdb_hi, desc->hobdb_lo);
+    is_write = (uint8_t)((mode & 0x80U) != 0U ? 1U : 0U);
+    proto = (uint8_t)(mode & 0x7fU);
+    pec = g_i2c_xfer_pec_en;
+    status = 0U;
+    err_flag = 0xeeU;
 
     if (i2c_bus_wait_ready(ch, 1U) == 0U) {
         return 0U;
@@ -1149,19 +1165,34 @@ static void smbus_poll_dispatch_cb(uint8_t cb_id)
  */
 static void smbus_ch_slave_irq_common(uint8_t ch, uint8_t *blk_buf)
 {
-    const __code smbus_ctl_desc_t *desc = &g_smbus_ctl_tbl[ch];
-    const __code smbus_poll_desc_t *pdesc = &g_smbus_poll_desc_tbl[g_smb_poll_idx[ch]];
-    volatile __xdata uint8_t *hosta = reg_ptr_u8(desc->hosta_hi, desc->hosta_lo);
-    volatile __xdata uint8_t *hoctl = reg_ptr_u8(desc->hoctl_hi, desc->hoctl_lo);
-    volatile __xdata uint8_t *d0reg = reg_ptr_u8(desc->d0reg_hi, desc->d0reg_lo);
-    volatile __xdata uint8_t *d1reg = reg_ptr_u8(desc->d1reg_hi, desc->d1reg_lo);
-    volatile __xdata uint8_t *hobdb = reg_ptr_u8(desc->hobdb_hi, desc->hobdb_lo);
-    volatile __xdata uint8_t *ier = reg_ptr_u8(desc->ier_hi, desc->ier_lo);
-    volatile __xdata uint8_t *irq_state = (ch < 4U) ? &g_smb_ad_irq_state : &g_smb_ef_irq_state;
-    uint8_t shift = (uint8_t)((ch & 0x03U) * 2U);
-    uint8_t ok_bit = (uint8_t)(1U << shift);
-    uint8_t err_bit = (uint8_t)(2U << shift);
-    uint8_t clear_mask = (uint8_t)~(ok_bit | err_bit);
+    /* Non-ISR-reachable (main-only): keep locals in XRAM to shrink SSEG frame. */
+    static const __code smbus_ctl_desc_t * __xdata desc;
+    static const __code smbus_poll_desc_t * __xdata pdesc;
+    static volatile __xdata uint8_t * __xdata hosta;
+    static volatile __xdata uint8_t * __xdata hoctl;
+    static volatile __xdata uint8_t * __xdata d0reg;
+    static volatile __xdata uint8_t * __xdata d1reg;
+    static volatile __xdata uint8_t * __xdata hobdb;
+    static volatile __xdata uint8_t * __xdata ier;
+    static volatile __xdata uint8_t * __xdata irq_state;
+    static __xdata uint8_t shift;
+    static __xdata uint8_t ok_bit;
+    static __xdata uint8_t err_bit;
+    static __xdata uint8_t clear_mask;
+
+    desc = &g_smbus_ctl_tbl[ch];
+    pdesc = &g_smbus_poll_desc_tbl[g_smb_poll_idx[ch]];
+    hosta = reg_ptr_u8(desc->hosta_hi, desc->hosta_lo);
+    hoctl = reg_ptr_u8(desc->hoctl_hi, desc->hoctl_lo);
+    d0reg = reg_ptr_u8(desc->d0reg_hi, desc->d0reg_lo);
+    d1reg = reg_ptr_u8(desc->d1reg_hi, desc->d1reg_lo);
+    hobdb = reg_ptr_u8(desc->hobdb_hi, desc->hobdb_lo);
+    ier = reg_ptr_u8(desc->ier_hi, desc->ier_lo);
+    irq_state = (ch < 4U) ? &g_smb_ad_irq_state : &g_smb_ef_irq_state;
+    shift = (uint8_t)((ch & 0x03U) * 2U);
+    ok_bit = (uint8_t)(1U << shift);
+    err_bit = (uint8_t)(2U << shift);
+    clear_mask = (uint8_t)~(ok_bit | err_bit);
 
     if (g_smb_ch_active[ch] != 0U) {
         uint8_t status;

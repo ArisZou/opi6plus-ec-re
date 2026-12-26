@@ -41,7 +41,7 @@ SDCC_LDFLAGS ?= -mmcs51 --model-large --stack-auto \
 	-Wl-bBANK1=0x28000 \
 	-Wl-bBANK2=0x38000
 
-.PHONY: help check-oracle progress dirty export-asm compile-c link check-syntax clean-build
+.PHONY: help check-oracle check-stack progress dirty export-asm compile-c link check-syntax clean-build
 
 help:
 	@echo "Targets:"
@@ -49,6 +49,7 @@ help:
 	@echo "  link          Assemble ite_bank.asm, link 4-bank IHX, and pack $(BIN_OUT)"
 	@echo "  check-syntax  Alias for compile-c (SDCC syntax/type check of src/*.c)"
 	@echo "  clean-build   Remove generated files in $(BUILD_DIR)/"
+	@echo "  check-stack   Run static stack analyzer and enforce >= 32B SSEG margin"
 	@echo "  check-oracle  Verify ec_fw.bin SHA-256 and all function hashes"
 	@echo "  progress      Show Tier 1-3 cleanliness and oracle matching progress"
 	@echo "  dirty         Show top 10 dirtiest C files in src/ by Tier 3 %"
@@ -80,6 +81,9 @@ check-syntax: compile-c
 clean-build:
 	rm -rf $(BUILD_DIR)/*.asm $(BUILD_DIR)/*.lst $(BUILD_DIR)/*.rel $(BUILD_DIR)/*.rst $(BUILD_DIR)/*.sym \
 		$(BUILD_DIR)/*.ihx $(BUILD_DIR)/*.map $(BUILD_DIR)/*.mem $(BUILD_DIR)/*.lk $(BUILD_DIR)/*.bin
+
+check-stack:
+	$(PYTHON) tools/stack_audit.py
 
 check-oracle:
 	$(PYTHON) tools/verify.py --check-oracle

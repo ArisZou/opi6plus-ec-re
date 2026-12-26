@@ -516,14 +516,22 @@ uint16_t swap_u16_bytes(uint16_t val) BANKED
  * -------------------------------------------------------------------------- */
 void gpio_dump_gpcr(uint16_t gpdr_addr, char port_letter)
 {
-    uint8_t pin;
+    /* Non-ISR-reachable (main-only): keep locals in XRAM to shrink SSEG frame. */
+    static __xdata uint8_t pin;
+    static __xdata uint8_t gpcr;
+    static __xdata uint8_t mode;
+    static const char __code * __xdata pull_up;
+    static const char __code * __xdata pull_down;
+    static __xdata uint8_t level;
+    static __xdata uint8_t gpot;
+    static const char __code * __xdata od_str;
 
     for (pin = 0U; pin < 8U; pin++) {
-        uint8_t gpcr = XDATA_REG(uint8_t, gpdr_addr + pin);
-        uint8_t mode = (uint8_t)(gpcr & 0xc0U);
-        const char __code *pull_up   = ((gpcr & 0x04U) != 0U) ? STR_PU : STR_SPACE2;
-        const char __code *pull_down = ((gpcr & 0x02U) != 0U) ? STR_PD : STR_SPACE2;
-        uint8_t level = ((XDATA_REG(uint8_t, gpdr_addr) & (uint8_t)(1U << pin)) != 0U) ? 1U : 0U;
+        gpcr = XDATA_REG(uint8_t, gpdr_addr + pin);
+        mode = (uint8_t)(gpcr & 0xc0U);
+        pull_up   = ((gpcr & 0x04U) != 0U) ? STR_PU : STR_SPACE2;
+        pull_down = ((gpcr & 0x02U) != 0U) ? STR_PD : STR_SPACE2;
+        level = ((XDATA_REG(uint8_t, gpdr_addr) & (uint8_t)(1U << pin)) != 0U) ? 1U : 0U;
 
         if (mode == 0x40U) {
             if (port_letter == 'C' || port_letter == 'G' ||
@@ -531,8 +539,8 @@ void gpio_dump_gpcr(uint16_t gpdr_addr, char port_letter)
                 ec_log_printf(1U, FMT_GPCR_NA, port_letter, pin, gpcr,
                               STR_OUTPUT, pull_up, pull_down, level);
             } else {
-                uint8_t gpot = XDATA_REG(uint8_t, (uint16_t)(ITE_GPIO_GPOT_CHAR_BASE + (uint8_t)port_letter));
-                const char __code *od_str = ((gpot & (uint8_t)(1U << pin)) != 0U) ? STR_OD : STR_PUSHPULL;
+                gpot = XDATA_REG(uint8_t, (uint16_t)(ITE_GPIO_GPOT_CHAR_BASE + (uint8_t)port_letter));
+                od_str = ((gpot & (uint8_t)(1U << pin)) != 0U) ? STR_OD : STR_PUSHPULL;
                 ec_log_printf(1U, FMT_GPCR_OT, port_letter, pin, gpcr,
                               STR_OUTPUT, pull_up, pull_down, level, od_str);
             }
@@ -1646,7 +1654,8 @@ static void smbus_short_delay(void) /* Original: COMMON::1d40 (14 bytes) */
  * -------------------------------------------------------------------------- */
 void smbus_channel_reset(uint8_t ch) BANKED
 {
-    uint16_t addr;
+    /* Non-ISR-reachable (main-only): keep addr in XRAM to shrink SSEG frame. */
+    static __xdata uint16_t addr;
 
     if (ch >= SMBUS_CH_COUNT) {
         return;
@@ -1856,14 +1865,15 @@ void smbus_poll_channel_advance(uint8_t arg) BANKED
  * -------------------------------------------------------------------------- */
 void smbus_irq_poll_channel(uint8_t ch) BANKED
 {
-    uint16_t ptr_idx;
-    uint16_t ptr_active;
-    uint16_t ptr_count;
-    uint16_t ptr_state;
-    uint16_t ier_addr;
-    uint16_t isr_addr;
-    uint8_t  mask;
-    uint8_t  idx;
+    /* Non-ISR-reachable (main-only): keep locals in XRAM to shrink SSEG frame. */
+    static __xdata uint16_t ptr_idx;
+    static __xdata uint16_t ptr_active;
+    static __xdata uint16_t ptr_count;
+    static __xdata uint16_t ptr_state;
+    static __xdata uint16_t ier_addr;
+    static __xdata uint16_t isr_addr;
+    static __xdata uint8_t  mask;
+    static __xdata uint8_t  idx;
 
     if (ch >= SMBUS_CH_COUNT) {
         return;
