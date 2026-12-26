@@ -458,7 +458,7 @@ void pd_parse_src_pdo(uint8_t port_addr) BANKED
     rlen = rPDTransProtocol(port_addr, 0x08U, g_pd_tx_buf, 2U);
 
     for (i = 0U; i < rlen; i++) {
-        ec_log_printf(1U, FMT_PD_SRC_PDO_BYTE, i, g_pd_rx_buf[i]);
+        ec_log_printf(1U, FMT_PD_SRC_PDO_BYTE, rlen, i, g_pd_rx_buf[i]);
     }
 
     pdo_count = (uint8_t)(rlen >> 2);

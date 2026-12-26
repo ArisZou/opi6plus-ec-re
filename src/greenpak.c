@@ -220,7 +220,7 @@ void wGreenPakChip(uint8_t addr, uint8_t ch, const __code uint8_t *image)
     uint8_t slave_addr;
     uint8_t status;
 
-    ec_log_printf(1U, FMT_GP_WRITE_START, GREENPAK_CTRL_BASE_ADDR);
+    ec_log_printf(1U, FMT_GP_WRITE_START);
     for (page = 0U; page < GREENPAK_NVM_PAGES; page++) {
         for (i = 0U; i < GREENPAK_WRITE_BYTES; i++) {
             g_gp_tx_buf[i] = image[(uint16_t)page * GREENPAK_WRITE_BYTES + i];

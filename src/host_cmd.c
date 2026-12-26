@@ -702,7 +702,9 @@ void os_host_cmd_handler(void) BANKED
         os_set_fan_duty((uint16_t)rpm);
         g_log_arg_u32_a = rpm;
         g_log_arg_u32_b = rpm;
-        ec_log_printf(1U, (const char *)FMT_OS_SET_RPM, rpm);
+        ec_log_printf(1U, (const char *)FMT_OS_SET_RPM, rpm,
+                      (uint8_t)(rpm >> 24), (uint8_t)(rpm >> 16),
+                      (uint8_t)(rpm >> 8), (uint8_t)(rpm & 0xffU));
     }
 
     if ((g_pwr_irq_flags_a & 0x04U) != 0U) {
@@ -830,10 +832,14 @@ static void sanity_cmd_dump_gpio_port(void)
             }
 
             level = (uint8_t)(((*dr & bit) != 0U) ? 1U : 0U);
-            g_log_printf_arg0 = g_sanity_gpio_val;
-            g_log_printf_arg1 = g_sanity_gpio_pin;
-            ec_log_printf(1U, (const char *)STR_SANITY_SPACE,
-                          g_log_printf_arg0, g_log_printf_arg1, cfg, level);
+            {
+                const char *pull_str = ((cfg & 0x04U) != 0U) ? STR_SANITY_PU :
+                                       (((cfg & 0x02U) != 0U) ? STR_SANITY_PD : STR_SANITY_SPACE);
+                g_log_printf_arg0 = g_sanity_gpio_val;
+                g_log_printf_arg1 = g_sanity_gpio_pin;
+                ec_log_printf(1U, "GPCR%C%bd:%bx OUTPUT %s		val:%bd.\n",
+                              g_log_printf_arg0, g_log_printf_arg1, cfg, pull_str, level);
+            }
         }
     }
     ec_log_printf(1U, (const char *)STR_SANITY_CRLF);

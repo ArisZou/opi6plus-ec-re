@@ -94,7 +94,7 @@
 #define FMT_BAT_RD_FAIL           "rBatReg fail(%bx)\n"
 #define FMT_BAT_WR_FAIL           "wBatReg fail(%bx)\n"
 #define FMT_BAT_DESIGN_CAP        "Design capacity: (%bx, %bx)%dmAh.\n"
-#define FMT_BAT_DESIGN_VOLT       "Design voltage: (%bx, %bx)%mV.\n"
+#define FMT_BAT_DESIGN_VOLT       "Design voltage: (%bx, %bx)%dmV.\n"
 #define FMT_BAT_CYCLES            "BAT Cycles: (%bx, %bx)%d.\n"
 #define FMT_BAT_CHG_CURR_FAIL     "rBATChargingCurrent fail, use pre-charger current.\n"
 #define FMT_BAT_SHIP_MODE         "Battery %s shipping mode.\n"

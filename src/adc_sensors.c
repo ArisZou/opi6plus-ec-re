@@ -225,21 +225,29 @@ void adc_post_enable_init(uint8_t arg) BANKED
  * -------------------------------------------------------------------------- */
 float adc_read_temp_channel(uint8_t channel)
 {
-    uint16_t raw = adc_read_raw_channel(channel);
-    float raw_f;
-    float r_ntc;
-    float temp_k_inv;
-    float temp_c;
-    float voltage;
+    /* Non-ISR-reachable (main-only): keep locals in XRAM and split printf to shrink SSEG frame. */
+    static __xdata uint16_t raw;
+    static __xdata float raw_f;
+    static __xdata float r_ntc;
+    static __xdata float temp_k_inv;
+    static __xdata float temp_k;
+    static __xdata float temp_c;
+    static __xdata float voltage;
 
+    raw = adc_read_raw_channel(channel);
     g_adc_raw_cache = raw;
     raw_f = (float)raw;
+    /* Faithful to stock ec_fw.bin bank0:e81b..e849 (uses unnormalized raw_f). */
     r_ntc = (24.0f * raw_f) / (1.0f - raw_f);
     temp_k_inv = logf(r_ntc / 100.0f) / 4250.0f + (1.0f / 298.5f);
-    temp_c = (1.0f / temp_k_inv) - 273.5f;
+    temp_k = 1.0f / temp_k_inv;
+    temp_c = temp_k - 273.5f;
     voltage = (raw_f * 3.3f) / 1023.0f;
 
-    ec_log_printf(1U, FMT_ADC_TEMP_LOG, channel, raw, voltage, temp_c, r_ntc);
+    ec_log_printf(1U, "Channel%bd: (%bx, %bx)%.3fV ",
+                  channel, (uint8_t)(raw >> 8), (uint8_t)(raw & 0xffU), voltage);
+    ec_log_printf(1U, "T:%.3f(%.1f C) Rt:%.3f.\n",
+                  temp_k, temp_c, r_ntc);
     return temp_c;
 }
 
