@@ -79,21 +79,28 @@ extern void check_power_on_reason(void);                              /* bank0:d
 extern void ec_main_loop_dispatch(void);                              /* common:1a37 (uart_log.c) */
 extern void ec_log_printf(uint8_t enable, const char *fmt, ...);      /* bank0:ca02  (uart_log.c) */
 
-extern void ext_flash_find_mem_cfg(void);                             /* bank1:b246  (flash_smfi.c) */
+extern void ext_flash_find_mem_cfg(void) BANKED;                             /* bank1:b246  (flash_smfi.c) */
 extern void ext_flash_update_board_id(uint8_t cur_id,
                                       uint8_t flash_id,
-                                      uint8_t method);                /* bank1:b293  (flash_smfi.c) */
+                                      uint8_t method) BANKED;                /* bank1:b293  (flash_smfi.c) */
 
-extern uint8_t ioexp_check_present(void);                             /* bank1:ae91  (gpio.c) */
-extern void pca9535_init_defaults(void);                              /* bank1:ae2d  (gpio.c) */
-extern uint8_t pca9535_read_board_id(void);                           /* bank1:aec5  (gpio.c) */
-extern void gpio_enable_port_c_outputs(void);                         /* bank1:cf6e  (gpio.c) */
+extern uint8_t ioexp_check_present(void) BANKED;                             /* bank1:ae91  (gpio.c) */
+extern void pca9535_init_defaults(void) BANKED;                              /* bank1:ae2d  (gpio.c) */
+extern uint8_t pca9535_read_board_id(void) BANKED;                           /* bank1:aec5  (gpio.c) */
+extern void gpio_enable_port_c_outputs(void) BANKED;                         /* bank1:cf6e  (gpio.c) */
 
-extern void rSCM3218_reg(void);                                       /* bank1:bee1  (battery.c) */
+extern void rSCM3218_reg(void) BANKED;                                       /* bank1:bee1  (battery.c) */
 
-extern void pd_init_port(uint8_t port_addr);                          /* bank1:9d35  (pd.c) */
+extern void pd_init_port(uint8_t port_addr) BANKED;                          /* bank1:9d35  (pd.c) */
 extern void pd_read_ic_status_and_ver(uint8_t port_addr,
-                                      uint8_t port_idx);              /* bank1:9c8d  (pd.c) */
+                                      uint8_t port_idx) BANKED;              /* bank1:9c8d  (pd.c) */
+
+/* --- Interrupt service routine prototypes (generate IVT at 0x0000..0x002D) --- */
+extern void isr_timer0(void) INTERRUPT(1) USING_BANK(2);              /* common:0598 (timers.c) */
+extern void isr_ext1_intc(void) INTERRUPT(2) USING_BANK(2);           /* common:05f6 (intc_gctrl.c) */
+extern void isr_timer1(void) INTERRUPT(3) USING_BANK(2);              /* common:065f (timers.c) */
+extern void isr_uart0_clear_flags(void) INTERRUPT(4);                 /* common:0687 (uart_log.c) */
+extern void isr_timer2(void) INTERRUPT(5) USING_BANK(2);              /* common:0692 (timers.c) */
 
 /* --------------------------------------------------------------------------
  * early_pin_init_2a0a
@@ -347,4 +354,9 @@ void ec_main_entry(void)
             SFR_PCON = 0x01U;
         }
     }
+}
+
+void main(void)
+{
+    ec_main_entry();
 }

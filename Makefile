@@ -6,18 +6,47 @@ PROJECT_DIR ?= $(CURDIR)
 PROJECT_NAME ?= ec_clean
 PROGRAM_NAME ?= ec_fw.bin
 
-# SDCC 4.6.0 (active toolchain for syntax/compile checks of src/*.c)
+# SDCC 4.6.0 (active toolchain for compile & banked IT5570 linking)
 SDCC ?= sdcc
-SDCC_CFLAGS ?= -mmcs51 --model-large --std-c99 --opt-code-size -Iinclude
+SDAS ?= sdas8051
+SDCC_CFLAGS ?= -mmcs51 --model-large --stack-auto --norestartseqatomics --std-c99 --opt-code-size -Iinclude
+SDAS_FLAGS ?= -plosgff
 BUILD_DIR ?= build
 SRC_C := $(wildcard src/*.c)
 REL_OBJ := $(patsubst src/%.c,$(BUILD_DIR)/%.rel,$(SRC_C))
+ASM_OBJ := $(BUILD_DIR)/ite_bank.rel
+IHX_OUT := $(BUILD_DIR)/ec_fw_sdcc.ihx
+BIN_OUT := $(BUILD_DIR)/ec_fw_sdcc.bin
 
-.PHONY: help check-oracle progress dirty export-asm compile-c check-syntax clean-build
+# 4-bank IT5570 partition (COMMON = 0x0070..0x7FFF; BANK0/1/2 = P1[2:0] 1/2/3)
+BANK0_MODS := smbus_i2c pd greenpak
+BANK1_MODS := gpio kbc_hid host_cmd
+BANK2_MODS := pmic fan_thermal flash_smfi battery adc_sensors
+
+# Keep ec_main.rel first so SDCC places __interrupt_vect at 0x0000
+LINK_ORDER := $(BUILD_DIR)/ec_main.rel \
+	$(filter-out $(BUILD_DIR)/ec_main.rel,$(REL_OBJ)) \
+	$(ASM_OBJ)
+
+# Linker flags:
+#   - XRAM at 0x0200..0x0FFF (avoids 0x0000..0x01FF, MMIO 0x1000..0x2FFF, 0x8000..0x97FF)
+#   - HOME stays at 0x0000 (__interrupt_vect only, 0x0000..0x002D)
+#   - ITEHDR is ABS at 0x0040..0x006F (from src/ite_bank.asm)
+#   - GSINIT0..XINIT start at 0x0070; BANK0/1/2 map to P1[2:0] = 1/2/3
+SDCC_LDFLAGS ?= -mmcs51 --model-large --stack-auto \
+	--xram-loc 0x0200 --xram-size 0x0e00 \
+	-Wl-r \
+	-Wl-bGSINIT0=0x0070 \
+	-Wl-bBANK0=0x18000 \
+	-Wl-bBANK1=0x28000 \
+	-Wl-bBANK2=0x38000
+
+.PHONY: help check-oracle progress dirty export-asm compile-c link check-syntax clean-build
 
 help:
 	@echo "Targets:"
 	@echo "  compile-c     Compile src/*.c into $(BUILD_DIR)/*.rel with SDCC"
+	@echo "  link          Assemble ite_bank.asm, link 4-bank IHX, and pack $(BIN_OUT)"
 	@echo "  check-syntax  Alias for compile-c (SDCC syntax/type check of src/*.c)"
 	@echo "  clean-build   Remove generated files in $(BUILD_DIR)/"
 	@echo "  check-oracle  Verify ec_fw.bin SHA-256 and all function hashes"
@@ -28,16 +57,29 @@ help:
 $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR)
 
+# Per-bank --codeseg assignment (COMMON modules use default CSEG)
+$(patsubst %,$(BUILD_DIR)/%.rel,$(BANK0_MODS)): CODESEG_FLAG := --codeseg BANK0
+$(patsubst %,$(BUILD_DIR)/%.rel,$(BANK1_MODS)): CODESEG_FLAG := --codeseg BANK1
+$(patsubst %,$(BUILD_DIR)/%.rel,$(BANK2_MODS)): CODESEG_FLAG := --codeseg BANK2
+
 $(BUILD_DIR)/%.rel: src/%.c | $(BUILD_DIR)
-	$(SDCC) $(SDCC_CFLAGS) -c $< -o $@
+	$(SDCC) $(SDCC_CFLAGS) $(CODESEG_FLAG) -c $< -o $@
+
+$(ASM_OBJ): src/ite_bank.asm | $(BUILD_DIR)
+	$(SDAS) $(SDAS_FLAGS) -o $@ $<
 
 compile-c: $(REL_OBJ)
 	@if [ -z "$(SRC_C)" ]; then echo "No .c files in src/"; else echo "Compiled $(words $(REL_OBJ)) file(s) into $(BUILD_DIR)/"; fi
 
+link: $(REL_OBJ) $(ASM_OBJ)
+	$(SDCC) $(SDCC_LDFLAGS) $(LINK_ORDER) -o $(IHX_OUT)
+	$(PYTHON) tools/ihx2ecbin.py $(IHX_OUT) $(BIN_OUT) $(ORACLE)
+
 check-syntax: compile-c
 
 clean-build:
-	rm -rf $(BUILD_DIR)/*.asm $(BUILD_DIR)/*.lst $(BUILD_DIR)/*.rel $(BUILD_DIR)/*.rst $(BUILD_DIR)/*.sym
+	rm -rf $(BUILD_DIR)/*.asm $(BUILD_DIR)/*.lst $(BUILD_DIR)/*.rel $(BUILD_DIR)/*.rst $(BUILD_DIR)/*.sym \
+		$(BUILD_DIR)/*.ihx $(BUILD_DIR)/*.map $(BUILD_DIR)/*.mem $(BUILD_DIR)/*.lk $(BUILD_DIR)/*.bin
 
 check-oracle:
 	$(PYTHON) tools/verify.py --check-oracle

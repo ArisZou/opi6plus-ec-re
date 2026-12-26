@@ -136,11 +136,11 @@
 
 /* --- External declarations --- */
 extern void ec_log_printf(uint8_t enable, const char *fmt, ...);
-extern uint8_t i2c_master_cmd_xfer(uint8_t ch, uint8_t mode, uint8_t slave_addr);
-extern uint8_t ite_smbus_ext_xfer(uint8_t ch, uint8_t slave_addr);
-extern uint8_t ite_smbus_ext_helper(uint8_t ch);
+extern uint8_t i2c_master_cmd_xfer(uint8_t ch, uint8_t mode, uint8_t slave_addr) BANKED;
+extern uint8_t ite_smbus_ext_xfer(uint8_t ch, uint8_t slave_addr) BANKED;
+extern uint8_t ite_smbus_ext_helper(uint8_t ch) BANKED;
 extern void power_smbus_regs_init_b(void);          /* bank0:c7a9 (in power.c) */
-extern void greenpak_update(void);                  /* bank1:8494 (greenpak module) */
+extern void greenpak_update(void) BANKED;                  /* bank1:8494 (greenpak module) */
 extern void timer1_delay_ms(uint16_t ms);           /* common:2809 */
 extern void busy_wait_nop_loops(uint16_t loops);    /* bank0:c949 */
 
@@ -280,7 +280,7 @@ uint8_t pmic_update_sku_exit_s0(void)
  * ========================================================================== */
 
 /* bank1:8001 (78B); absorbs bank1:850e, 8538 */
-uint8_t rRenByte(uint8_t slave_idx, uint8_t sub_addr, uint8_t reg, uint8_t *out_val)
+uint8_t rRenByte(uint8_t slave_idx, uint8_t sub_addr, uint8_t reg, uint8_t *out_val) BANKED
 {
     uint8_t slave_addr8 = ren_build_slave_addr8(slave_idx, sub_addr);
     uint8_t status;
@@ -294,7 +294,7 @@ uint8_t rRenByte(uint8_t slave_idx, uint8_t sub_addr, uint8_t reg, uint8_t *out_
 }
 
 /* bank1:804f (76B); absorbs bank1:850e, 8538 */
-uint8_t wRenByte(uint8_t slave_idx, uint8_t sub_addr, uint8_t reg, uint8_t val)
+uint8_t wRenByte(uint8_t slave_idx, uint8_t sub_addr, uint8_t reg, uint8_t val) BANKED
 {
     uint8_t slave_addr8 = ren_build_slave_addr8(slave_idx, sub_addr);
 
@@ -327,7 +327,7 @@ uint8_t wPMIC15475_byte(uint8_t reg, uint8_t val)
 }
 
 /* bank1:85b7 (63B); absorbs bank1:91b0, 91eb, 9274 */
-uint8_t rPMIC15475_byte(uint8_t reg, uint8_t *out_val)
+uint8_t rPMIC15475_byte(uint8_t reg, uint8_t *out_val) BANKED
 {
     uint8_t status = pmic_read_reg_raw(PMIC_I2C_CH_1, reg, out_val);
     if ((status != 1U) && (reg != PMIC_VER_REG_52)) {
@@ -347,7 +347,7 @@ uint8_t wPMIC25475_byte(uint8_t reg, uint8_t val)
 }
 
 /* bank1:8629 (64B); absorbs bank1:91b0, 91eb, 9274 */
-uint8_t rPMIC25475_byte(uint8_t reg, uint8_t *out_val)
+uint8_t rPMIC25475_byte(uint8_t reg, uint8_t *out_val) BANKED
 {
     uint8_t status = pmic_read_reg_raw(PMIC_I2C_CH_2, reg, out_val);
     if ((status != 1U) && (reg != PMIC_VER_REG_52)) {

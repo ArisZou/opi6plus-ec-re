@@ -233,6 +233,16 @@ uint8_t timer2_sw_dispatch(void)
 }
 
 /* --------------------------------------------------------------------------
+ * charge_mode_timer_cb
+ * Original: BANK1::c1bf (7 bytes) — placed in COMMON so the 2-byte software
+ * timer callback pointer passed to sw_timer_start() is valid from isr_timer2.
+ * -------------------------------------------------------------------------- */
+void charge_mode_timer_cb(void)
+{
+    g_charge_tick_flag = 1U;
+}
+
+/* --------------------------------------------------------------------------
  * isr_timer0
  * Original: COMMON::0598 (94 bytes)
  * -------------------------------------------------------------------------- */

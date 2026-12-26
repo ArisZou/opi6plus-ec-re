@@ -87,9 +87,9 @@
 /* --- External subsystem declarations --- */
 extern void ec_log_printf(uint8_t enable, const char *fmt, ...);
 extern void adc_channels_enable_mask(uint8_t mask);
-extern uint8_t i2c_ch5_write_byte(uint8_t reg, uint8_t value);
-extern uint8_t i2c_ch5_read_byte(uint8_t reg, __xdata uint8_t *out_val);
-extern void pwm_set_duty_pct(uint8_t channel, uint8_t duty_pct);
+extern uint8_t i2c_ch5_write_byte(uint8_t reg, uint8_t value) BANKED;
+extern uint8_t i2c_ch5_read_byte(uint8_t reg, __xdata uint8_t *out_val) BANKED;
+extern void pwm_set_duty_pct(uint8_t channel, uint8_t duty_pct) BANKED;
 
 /* --------------------------------------------------------------------------
  * adc_read_raw_channel
@@ -154,7 +154,7 @@ void adc_hw_chip_setup(void)
  * Original: bank0:cac1 (41B)
  * Resets the ADC block, enables channels 0..5, and arms scan enable mask.
  * -------------------------------------------------------------------------- */
-void ite_adc_init(void)
+void ite_adc_init(void) BANKED
 {
     adc_hw_reset_pulse();
     adc_channels_enable_mask(0x01U);
@@ -182,7 +182,7 @@ uint16_t adc_table_read_word(uint8_t idx)
  * Original: bank2:8129 (189B; absorbs bank2:8225, 8236)
  * Advances round-robin ADC channel initialization for enabled mask bits.
  * -------------------------------------------------------------------------- */
-void adc_post_enable_init(uint8_t arg)
+void adc_post_enable_init(uint8_t arg) BANKED
 {
     g_adc_init_mask = arg;
     if ((ITE_ADC_ADCCFG & 0x01U) == 0U || g_adc_init_mask == 0U) {

@@ -29,6 +29,9 @@
 #ifndef REENTRANT
 #define REENTRANT __reentrant
 #endif
+#ifndef BANKED
+#define BANKED __banked
+#endif
 
 #define SFR_AT(name, addr)      __sfr __at(addr) name
 #define SBIT_AT(name, addr)     __sbit __at(addr) name
@@ -76,6 +79,9 @@
 #ifndef REENTRANT
 #define REENTRANT reentrant
 #endif
+#ifndef BANKED
+#define BANKED
+#endif
 
 #define SFR_AT(name, addr)      sfr name = addr
 #define SBIT_AT(name, addr)     sbit name = addr
@@ -121,6 +127,9 @@
 #endif
 #ifndef REENTRANT
 #define REENTRANT
+#endif
+#ifndef BANKED
+#define BANKED
 #endif
 
 #define SFR_AT(name, addr)      extern volatile uint8_t name

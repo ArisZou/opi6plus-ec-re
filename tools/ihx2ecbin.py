@@ -1,0 +1,214 @@
+#!/usr/bin/env python3
+"""Pack extended Intel HEX (SDCC -Wl-r) into a 128 KiB IT5570 banked EC binary.
+
+Hardware bank mapping verified against stock ec_fw.bin (L51_SWITCH @ 0x2a00):
+  - COMMON: linear 0x00000..0x07FFF -> file 0x00000..0x07FFF (always mapped)
+  - BANK0 : linear 0x18000..0x1FFFF -> file 0x08000..0x0FFFF (P1[2:0] = 0b001)
+  - BANK1 : linear 0x28000..0x2FFFF -> file 0x10000..0x17FFF (P1[2:0] = 0b010)
+  - BANK2 : linear 0x38000..0x3FFFF -> file 0x18000..0x1FFFF (P1[2:0] = 0b011)
+"""
+
+import os
+import sys
+
+IMAGE_SIZE = 131072  # 4 x 32 KiB
+BANK_SIZE = 32768
+
+# (name, linear_start, linear_end_excl, file_offset)
+BANK_WINDOWS = [
+    ("COMMON", 0x00000, 0x08000, 0x00000),
+    ("BANK0",  0x18000, 0x20000, 0x08000),
+    ("BANK1",  0x28000, 0x30000, 0x10000),
+    ("BANK2",  0x38000, 0x40000, 0x18000),
+]
+
+EXPECTED_ITE_HDR = (
+    bytes.fromhex("a5a5a5a5a5a5a59585125a5aaa7e5555")
+    + b"ITE EC-V00.1   \x00"
+    + b"ITE 128K       \x00"
+)
+assert len(EXPECTED_ITE_HDR) == 48
+
+REQUIRED_LJMP_VECTORS = {
+    0x0000: "RESET",
+    0x000B: "TIMER0 (int 1)",
+    0x0013: "EXT1/INTC (int 2)",
+    0x001B: "TIMER1 (int 3)",
+    0x0023: "UART0 (int 4)",
+    0x002B: "TIMER2 (int 5)",
+}
+
+
+def map_linear_addr(addr):
+    for name, start, end, foff in BANK_WINDOWS:
+        if start <= addr < end:
+            return name, foff + (addr - start)
+    return None, None
+
+
+def parse_ihx(path):
+    """Parse Intel HEX records (00, 01, 02, 04) into (linear_addr, byte_val) stream."""
+    image = bytearray([0xFF] * IMAGE_SIZE)
+    written = bytearray(IMAGE_SIZE)  # overlap detector (1 = written)
+    bank_bounds = {name: [None, None, 0] for name, _, _, _ in BANK_WINDOWS}
+    sub_bounds = {"IVT": [None, None, 0], "ITEHDR": [None, None, 0], "CODE": [None, None, 0]}
+
+    base_addr = 0
+    saw_eof = False
+
+    with open(path, "r", encoding="ascii") as f:
+        for lineno, raw in enumerate(f, 1):
+            line = raw.strip()
+            if not line:
+                continue
+            if not line.startswith(":"):
+                raise ValueError(f"{path}:{lineno}: invalid IHX line")
+            rec = bytes.fromhex(line[1:])
+            if len(rec) < 5:
+                raise ValueError(f"{path}:{lineno}: truncated IHX record")
+            length = rec[0]
+            offset = (rec[1] << 8) | rec[2]
+            rtype = rec[3]
+            payload = rec[4:4 + length]
+            if len(payload) != length or len(rec) != length + 5:
+                raise ValueError(f"{path}:{lineno}: length mismatch")
+            if (sum(rec) & 0xFF) != 0:
+                raise ValueError(f"{path}:{lineno}: checksum error")
+
+            if rtype == 0x00:
+                for i, b in enumerate(payload):
+                    laddr = base_addr + offset + i
+                    bname, foff = map_linear_addr(laddr)
+                    if bname is None:
+                        raise ValueError(
+                            f"{path}:{lineno}: address 0x{laddr:05X} outside valid 4x32 KiB bank windows "
+                            "(bank overflow or unmapped area)"
+                        )
+                    if written[foff]:
+                        raise ValueError(
+                            f"{path}:{lineno}: overlap at linear 0x{laddr:05X} (file offset 0x{foff:05X})"
+                        )
+                    written[foff] = 1
+                    image[foff] = b
+
+                    # Track bank extents
+                    bb = bank_bounds[bname]
+                    if bb[0] is None or laddr < bb[0]:
+                        bb[0] = laddr
+                    if bb[1] is None or laddr > bb[1]:
+                        bb[1] = laddr
+                    bb[2] += 1
+
+                    # Track common-area subregions
+                    if bname == "COMMON":
+                        if laddr < 0x0040:
+                            sb = sub_bounds["IVT"]
+                        elif laddr < 0x0070:
+                            sb = sub_bounds["ITEHDR"]
+                        else:
+                            sb = sub_bounds["CODE"]
+                        if sb[0] is None or laddr < sb[0]:
+                            sb[0] = laddr
+                        if sb[1] is None or laddr > sb[1]:
+                            sb[1] = laddr
+                        sb[2] += 1
+            elif rtype == 0x01:
+                saw_eof = True
+                break
+            elif rtype == 0x02:
+                if length != 2:
+                    raise ValueError(f"{path}:{lineno}: bad type 02 length")
+                base_addr = ((payload[0] << 8) | payload[1]) << 4
+            elif rtype == 0x04:
+                if length != 2:
+                    raise ValueError(f"{path}:{lineno}: bad type 04 length")
+                base_addr = ((payload[0] << 8) | payload[1]) << 16
+            elif rtype in (0x03, 0x05):
+                continue
+            else:
+                raise ValueError(f"{path}:{lineno}: unsupported IHX record type 0x{rtype:02X}")
+
+    if not saw_eof:
+        raise ValueError(f"{path}: missing EOF record (:00000001FF)")
+
+    return image, written, bank_bounds, sub_bounds
+
+
+def validate_image(image, written, bank_bounds, sub_bounds, oracle_path):
+    errors = []
+
+    # 1. Bank bounds checks
+    for name, start, end, _ in BANK_WINDOWS:
+        lo, hi, cnt = bank_bounds[name]
+        if cnt > BANK_SIZE:
+            errors.append(f"{name}: {cnt} bytes exceeds 32 KiB limit")
+        if lo is not None and (lo < start or hi >= end):
+            errors.append(f"{name}: range 0x{lo:05X}..0x{hi:05X} out of window 0x{start:05X}..0x{end-1:05X}")
+
+    # Common subregion non-overlap / containment
+    ivt_lo, ivt_hi, _ = sub_bounds["IVT"]
+    hdr_lo, hdr_hi, hdr_cnt = sub_bounds["ITEHDR"]
+    if ivt_hi is not None and ivt_hi >= 0x0040:
+        errors.append(f"IVT spills past 0x003F (max=0x{ivt_hi:04X})")
+    if hdr_cnt != 48 or hdr_lo != 0x0040 or hdr_hi != 0x006F:
+        errors.append(f"ITEHDR must occupy exactly 0x0040..0x006F (48B), got {hdr_cnt}B")
+
+    # 2. IVT vector checks (0x0000..0x003F)
+    for vec_addr, label in REQUIRED_LJMP_VECTORS.items():
+        if not (written[vec_addr] and written[vec_addr + 1] and written[vec_addr + 2]):
+            errors.append(f"IVT {label} @ 0x{vec_addr:04X}: missing bytes")
+            continue
+        op = image[vec_addr]
+        target = (image[vec_addr + 1] << 8) | image[vec_addr + 2]
+        if op != 0x02:
+            errors.append(f"IVT {label} @ 0x{vec_addr:04X}: expected LJMP (0x02), got 0x{op:02X}")
+        elif target >= 0x8000:
+            errors.append(f"IVT {label} @ 0x{vec_addr:04X}: target 0x{target:04X} is in banked space!")
+
+    # 3. ITE mirror signature check (0x0040..0x006F)
+    actual_hdr = bytes(image[0x0040:0x0070])
+    if actual_hdr != EXPECTED_ITE_HDR:
+        errors.append("ITE mirror signature mismatch at 0x0040..0x006F")
+    if oracle_path and os.path.isfile(oracle_path):
+        with open(oracle_path, "rb") as f:
+            f.seek(0x0040)
+            stock_hdr = f.read(48)
+        if actual_hdr != stock_hdr:
+            errors.append(f"ITE mirror signature does not match {oracle_path} @ 0x0040..0x006F")
+
+    if errors:
+        for e in errors:
+            print(f"ERROR: {e}", file=sys.stderr)
+        sys.exit(1)
+
+
+def main():
+    if len(sys.argv) < 3 or len(sys.argv) > 4:
+        print(f"Usage: {sys.argv[0]} <input.ihx> <output.bin> [ec_fw.bin]", file=sys.stderr)
+        sys.exit(2)
+
+    ihx_path = sys.argv[1]
+    out_path = sys.argv[2]
+    oracle_path = sys.argv[3] if len(sys.argv) == 4 else "ec_fw.bin"
+
+    image, written, bank_bounds, sub_bounds = parse_ihx(ihx_path)
+    validate_image(image, written, bank_bounds, sub_bounds, oracle_path)
+
+    with open(out_path, "wb") as f:
+        f.write(image)
+
+    print(f"Packed {out_path}: {len(image)} bytes (0x{len(image):05X})")
+    for name, _, _, _ in BANK_WINDOWS:
+        lo, hi, cnt = bank_bounds[name]
+        if lo is None:
+            print(f"  {name:<6}: empty (0 / {BANK_SIZE} bytes)")
+        else:
+            span = hi - lo + 1
+            pct = 100.0 * span / BANK_SIZE
+            print(f"  {name:<6}: 0x{lo:05X}..0x{hi:05X}  used={cnt:5d} B  span={span:5d} B ({pct:5.1f}% of 32 KiB)")
+    print("  IVT   : 0x0000..0x003F validated (RESET + INT1..INT5 LJMPs in unbanked COMMON)")
+    print("  ITEHDR: 0x0040..0x006F verified byte-for-byte against stock 48-byte signature")
+
+
+if __name__ == "__main__":
+    main()

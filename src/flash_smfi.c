@@ -80,7 +80,7 @@ extern void spi_flash_exit_8936(void);
  * Original: bank0:89e6 (17B)
  * Selects external (0x0f) or internal (0x4f) SPI flash mode at XDATA 0x009f.
  * -------------------------------------------------------------------------- */
-void smfi_set_mode_flag(uint8_t mode)
+void smfi_set_mode_flag(uint8_t mode) BANKED
 {
     SMFI_TRAMP_MODE_REG = (mode == 0U) ? 0x4fU : 0x0fU;
 }
@@ -730,7 +730,7 @@ void smfi_ec_ram_map_init(void)
  * Original: BANK0::d708 (22 bytes)
  * Note: Also updates GPIO port J.5 (set) and port E.2 (clear).
  * -------------------------------------------------------------------------- */
-void smfi_spi_bus_select_ext(void)
+void smfi_spi_bus_select_ext(void) BANKED
 {
     ITE_SMFI_FLHCTRL3 = (uint8_t)(ITE_SMFI_FLHCTRL3 | 0x01U);
     ITE_GPIO_GPDRJ    = (uint8_t)(ITE_GPIO_GPDRJ | 0x20U);
@@ -839,7 +839,7 @@ void smfi_ec_mirror_disarm(void)
  * smfi_spi_flash_update_wait
  * Original: BANK0::f0c2 (136 bytes, non-contiguous 2 ranges)
  * -------------------------------------------------------------------------- */
-void smfi_spi_flash_update_wait(void)
+void smfi_spi_flash_update_wait(void) BANKED
 {
     if (ITE_SMFI_1057 != 0x18U) {
         ITE_INTC_ISR7 = 0x08U;
@@ -991,7 +991,7 @@ void smfi_pmc1_flash_boot_loop(void)
  * Applies 18 {addr_hi, addr_lo, val} records from g_smfi_sys_init_tbl (0x2952)
  * and clears bit 3 of ITE_SMFI_1032.
  * -------------------------------------------------------------------------- */
-void smfi_sys_reg_init_tbl(void)
+void smfi_sys_reg_init_tbl(void) BANKED
 {
     uint8_t i;
 
@@ -1124,7 +1124,7 @@ static void ext_flash_program_byte_seq(uint32_t addr, uint8_t value)
  * ext_flash_find_mem_cfg
  * Original: BANK1::b246 (77 bytes)
  * -------------------------------------------------------------------------- */
-void ext_flash_find_mem_cfg(void)
+void ext_flash_find_mem_cfg(void) BANKED
 {
     ITE_GPIO_GPDRJ = (uint8_t)(ITE_GPIO_GPDRJ & 0xdfU);
     NOP();
@@ -1147,7 +1147,7 @@ void ext_flash_find_mem_cfg(void)
  * Original: BANK1::b293 (153 bytes)
  * Note: Absorbs compiler-outlined helpers bank1:b32c and bank1:b38c.
  * -------------------------------------------------------------------------- */
-void ext_flash_update_board_id(uint8_t cur_id, uint8_t flash_id, uint8_t method)
+void ext_flash_update_board_id(uint8_t cur_id, uint8_t flash_id, uint8_t method) BANKED
 {
     ITE_GPIO_GPDRJ = (uint8_t)(ITE_GPIO_GPDRJ & 0xdfU);
     NOP();

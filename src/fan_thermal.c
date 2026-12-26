@@ -15,16 +15,16 @@
 /* --- External subsystem declarations --- */
 extern void ec_log_printf(uint8_t enable, const char *fmt, ...);
 extern void busy_wait_nop_loops(uint16_t loops);
-extern uint8_t smbus_csu_write_cmd(uint8_t channel, uint8_t addr, uint8_t *buf, uint16_t len);
+extern uint8_t smbus_csu_write_cmd(uint8_t channel, uint8_t addr, uint8_t *buf, uint16_t len) BANKED;
 extern uint8_t rCsuPM(uint16_t *out_value);
 
 extern float adc_read_temp_channel(uint8_t channel);
 extern void ec_backup_regs_sync(uint32_t code_value);
 extern void ite_etwd_watchdog_init(uint32_t timeout_ms);
 extern void ec_power_state_handler(void);
-extern void bat_poll_status_and_protect(void);
+extern void bat_poll_status_and_protect(void) BANKED;
 extern void wPM_reg(uint8_t reg_addr);
-extern uint8_t kbc_scancode_fifo_pop(void);
+extern uint8_t kbc_scancode_fifo_pop(void) BANKED;
 
 /* --- ITE IT5570E PWM descriptor tables in BANK2 CODE space --- */
 #define PWM_CHAN_DESC_BASE         0x638eU /* stride 9: DCR(3), PCFSR(3), CKS(3) */
@@ -46,7 +46,7 @@ static __xdata volatile uint8_t *pwm_desc_ptr(uint16_t base, uint8_t idx, uint8_
  * Original: bank2:895b (109B)
  * Programs PWM duty cycle percentage (0..100) for channel 0..7.
  * -------------------------------------------------------------------------- */
-void pwm_set_duty_pct(uint8_t channel, uint8_t duty_pct)
+void pwm_set_duty_pct(uint8_t channel, uint8_t duty_pct) BANKED
 {
     volatile __xdata uint8_t *pcfsr;
     volatile __xdata uint8_t *dcr;
@@ -313,7 +313,7 @@ uint32_t pwm_set_frequency_div100(uint8_t channel, uint8_t freq_hz)
  * fan0_pwm_init
  * Original: BANK0::caea (63 bytes, previously fan_b0_caea)
  * -------------------------------------------------------------------------- */
-void fan0_pwm_init(void)
+void fan0_pwm_init(void) BANKED
 {
     pwm_set_duty_pct(FAN_PWM_CH0, 50U);
     pwm_set_clock_sel(FAN_PWM_CH0, 0U);
@@ -329,7 +329,7 @@ void fan0_pwm_init(void)
  * fan1_pwm_init
  * Original: BANK1::c315 (48 bytes, previously fan_b1_c315)
  * -------------------------------------------------------------------------- */
-void fan1_pwm_init(void)
+void fan1_pwm_init(void) BANKED
 {
     pwm_set_duty_pct(FAN_PWM_CH2, 50U);
     pwm_set_clock_sel(FAN_PWM_CH2, 2U);
@@ -344,7 +344,7 @@ void fan1_pwm_init(void)
  * fan_get_pwm_duty
  * Original: BANK1::c3af (6 bytes)
  * -------------------------------------------------------------------------- */
-uint8_t fan_get_pwm_duty(void)
+uint8_t fan_get_pwm_duty(void) BANKED
 {
     return ITE_PWM_DCR2;
 }
@@ -353,7 +353,7 @@ uint8_t fan_get_pwm_duty(void)
  * fan_set_pwm_duty
  * Original: BANK1::c3b5 (6 bytes)
  * -------------------------------------------------------------------------- */
-void fan_set_pwm_duty(uint8_t duty)
+void fan_set_pwm_duty(uint8_t duty) BANKED
 {
     ITE_PWM_DCR2 = duty;
 }
@@ -381,7 +381,7 @@ uint16_t fan_read_tach_rpm(void)
  * os_set_fan_duty
  * Original: BANK1::c3bb (155 bytes)
  * -------------------------------------------------------------------------- */
-void os_set_fan_duty(uint16_t target_rpm)
+void os_set_fan_duty(uint16_t target_rpm) BANKED
 {
     uint16_t duty_raw;
     uint8_t duty;
@@ -569,7 +569,7 @@ uint8_t thermal_update_tstate(uint8_t temp_c)
  * Absorbs Keil C51 outlined helpers:
  *   BANK0::e90b, BANK0::e90f, BANK0::e940, BANK0::e94e
  * -------------------------------------------------------------------------- */
-void fan_control_update(void)
+void fan_control_update(void) BANKED
 {
     uint8_t ch;
     uint8_t idx;
@@ -730,7 +730,7 @@ uint8_t hid_key_buffer_update(uint8_t is_release, uint8_t usage)
  * Original: COMMON::14cf (190 bytes, previously fan_c_14cf; grouped with fan_thermal
  * in subsystem_map.json, semantically belongs to kbc_hid.c)
  * -------------------------------------------------------------------------- */
-uint8_t ps2_translate_scancode(uint8_t scancode)
+uint8_t ps2_translate_scancode(uint8_t scancode) BANKED
 {
     uint8_t usage;
     uint8_t meta;

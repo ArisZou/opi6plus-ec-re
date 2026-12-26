@@ -75,8 +75,8 @@ SBIT_AT(SBIT_ET1,          0xab); /* IE.3 */
 
 /* --- External subsystem declarations --- */
 extern void ec_log_printf(uint8_t enable, const char *fmt, ...);
-extern uint8_t rRenByte(uint8_t slave_idx, uint8_t sub_addr, uint8_t reg, uint8_t *out_val);
-extern uint8_t wRenByte(uint8_t slave_idx, uint8_t sub_addr, uint8_t reg, uint8_t val);
+extern uint8_t rRenByte(uint8_t slave_idx, uint8_t sub_addr, uint8_t reg, uint8_t *out_val) BANKED;
+extern uint8_t wRenByte(uint8_t slave_idx, uint8_t sub_addr, uint8_t reg, uint8_t val) BANKED;
 extern uint16_t i2c_check_slave_addr(void);
 extern uint8_t smbus_block_write_ch(uint8_t ch, uint8_t addr, uint8_t len);
 extern uint8_t smbus_block_read_ch(uint8_t ch, uint8_t addr, uint8_t reg, uint8_t len);
@@ -272,7 +272,7 @@ uint8_t greenpak_get_version(uint8_t addr, uint8_t ch)
  * Original: bank1:8494 (80B)
  * Probes GreenPAK slave address and caches its firmware version byte.
  * -------------------------------------------------------------------------- */
-void greenpak_update(void)
+void greenpak_update(void) BANKED
 {
     uint16_t probe_addr = i2c_check_slave_addr();
 

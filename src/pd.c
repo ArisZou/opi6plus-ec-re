@@ -160,7 +160,7 @@
 
 /* --- External declarations --- */
 extern void ec_log_printf(uint8_t enable, const char *fmt, ...);
-extern uint8_t i2c_master_write_read(uint8_t ch, uint8_t proto, uint8_t slave_addr);
+extern uint8_t i2c_master_write_read(uint8_t ch, uint8_t proto, uint8_t slave_addr) BANKED;
 extern uint8_t i2c_master_block_xfer(uint8_t ch, uint8_t mode, uint8_t slave_addr);
 extern uint8_t i2c_master_read(uint8_t ch, uint8_t slave_addr, uint8_t *out_val);
 extern void busy_wait_nop_loops(uint16_t loops);
@@ -444,7 +444,7 @@ void pd_prepare_and_select_switch(void)
 /* bank1:9923 (522B); absorbs bank1:9b2d, a2db, a2eb, a310, a330, a345, a374,
  * a395, a399, a39e, a3aa, a3c5, a3c6, a3f5, a40d, a417, a43e, a444, a45a,
  * a477, a486, a498, a50e, a520, a533, a54d */
-void pd_parse_src_pdo(uint8_t port_addr)
+void pd_parse_src_pdo(uint8_t port_addr) BANKED
 {
     uint8_t rlen;
     uint8_t pdo_count;
@@ -523,7 +523,7 @@ void pd_parse_src_pdo(uint8_t port_addr)
  * ========================================================================== */
 
 /* bank1:9b37 (52B); absorbs a4a5 */
-uint8_t pd_trigger_interrupt_slave(void)
+uint8_t pd_trigger_interrupt_slave(void) BANKED
 {
     uint8_t slave_addr = 0U;
 
@@ -592,7 +592,7 @@ uint8_t pd_read_rtk_status(uint8_t port_addr)
 }
 
 /* bank1:c9c5 (22B): LX51 outlined attach check for Port 1 (called by gpio.c) */
-uint8_t pd_get_port1_attached(void)
+uint8_t pd_get_port1_attached(void) BANKED
 {
     uint8_t attached = pd_read_rtk_status(PD_ADDR_PORT1);
     pd_ack_rtk_status(PD_ADDR_PORT1);
@@ -600,7 +600,7 @@ uint8_t pd_get_port1_attached(void)
 }
 
 /* bank1:c9e9 (22B): LX51 outlined attach check for Port 2 (called by gpio.c) */
-uint8_t pd_get_port2_attached(void)
+uint8_t pd_get_port2_attached(void) BANKED
 {
     uint8_t attached = pd_read_rtk_status(PD_ADDR_PORT2);
     pd_ack_rtk_status(PD_ADDR_PORT2);
@@ -608,7 +608,7 @@ uint8_t pd_get_port2_attached(void)
 }
 
 /* bank1:9c8d (168B); absorbs a30c, a324, a374, a418, a469, a477, a517, a540, a555, a55d */
-void pd_read_ic_status_and_ver(uint8_t port_addr, uint8_t port_idx)
+void pd_read_ic_status_and_ver(uint8_t port_addr, uint8_t port_idx) BANKED
 {
     uint8_t rlen;
     uint8_t i;
@@ -638,7 +638,7 @@ void pd_read_ic_status_and_ver(uint8_t port_addr, uint8_t port_idx)
 }
 
 /* bank1:9d35 (231B); absorbs a30c, a41c, a517 */
-void pd_init_port(uint8_t port_addr)
+void pd_init_port(uint8_t port_addr) BANKED
 {
     uint8_t trig_addr = 0U;
     uint8_t attached;
@@ -703,7 +703,7 @@ void pd_poll_ports_ce_d0(void)
  * ========================================================================== */
 
 /* bank1:9f0d (247B); absorbs a540, a55d */
-void pd_prog_flash_chunk(void)
+void pd_prog_flash_chunk(void) BANKED
 {
     uint16_t cur_addr;
     uint8_t dlen;
@@ -739,7 +739,7 @@ void pd_prog_flash_chunk(void)
 
 /* bank1:a004 (549B); absorbs a229, a238, a245, a24d, a25d, a267, a2f8, a306,
  * a308, a324, a366, a41c, a469, a474, a517, a59d */
-uint8_t pd_fw_update(uint8_t port_addr, uint8_t port_idx, uint8_t is_start)
+uint8_t pd_fw_update(uint8_t port_addr, uint8_t port_idx, uint8_t is_start) BANKED
 {
     uint8_t status;
     uint8_t rlen;

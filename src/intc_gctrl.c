@@ -55,7 +55,7 @@ extern void intc_pre_dispatch_hook(void);
 extern void intc_post_dispatch_hook(void);
 extern void intc_isr3_bit0_hook(void);
 extern void intc_isr3_bit3_hook(void);
-extern void adc_post_enable_init(uint8_t arg);
+extern void adc_post_enable_init(uint8_t arg) BANKED;
 
 typedef void (*intc_ivect_fn_t)(void);
 

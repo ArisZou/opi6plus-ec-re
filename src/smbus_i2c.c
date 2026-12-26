@@ -148,18 +148,18 @@ typedef void (*smbus_pkt_cb_fn_t)(uint8_t status);
 
 /* --- External declarations (functions residing in other modules) --- */
 extern void ec_log_printf(uint8_t enable, const char *fmt, ...);
-extern void smbus_channel_reset(uint8_t ch);                  /* common:1d4e (in gpio.c) */
-extern void smbus_irq_poll_channel(uint8_t ch);             /* bank0:b018 (in gpio.c) */
+extern void smbus_channel_reset(uint8_t ch) BANKED;                  /* common:1d4e (in gpio.c) */
+extern void smbus_irq_poll_channel(uint8_t ch) BANKED;             /* bank0:b018 (in gpio.c) */
 extern uint8_t smbus_write_chan_cmd_11(const uint8_t *chan);  /* bank2:86f4 (in uart_log.c) */
-extern void ec_cmd_rx_byte(uint8_t idx, uint8_t byte_val);     /* bank0:e072 (in host_cmd.c) */
-extern uint8_t ec_cmd_read_resp_byte(uint8_t idx);            /* bank0:e186 (in host_cmd.c) */
-extern void charger_pre_step_a900(void);                      /* bank0:a900 (in gpio.c) */
-extern void charger_post_step_a8e8(void);                     /* bank0:a8e8 (in gpio.c) */
+extern void ec_cmd_rx_byte(uint8_t idx, uint8_t byte_val) BANKED;     /* bank0:e072 (in host_cmd.c) */
+extern uint8_t ec_cmd_read_resp_byte(uint8_t idx) BANKED;            /* bank0:e186 (in host_cmd.c) */
+extern void charger_pre_step_a900(void) BANKED;                      /* bank0:a900 (in gpio.c) */
+extern void charger_post_step_a8e8(void) BANKED;                     /* bank0:a8e8 (in gpio.c) */
 extern void charger_secondary_poll(void);                     /* bank0:a3dc (in gpio.c) */
-extern uint8_t rRenByte(uint8_t slave_idx, uint8_t sub_addr, uint8_t reg, uint8_t *out_val); /* bank1:8001 */
+extern uint8_t rRenByte(uint8_t slave_idx, uint8_t sub_addr, uint8_t reg, uint8_t *out_val) BANKED; /* bank1:8001 */
 extern void rGreenPakChip(uint8_t addr, uint8_t ch);          /* bank1:81d7 */
 extern uint8_t ec_mode_get_05_c36c(uint8_t slot);             /* bank0:c36c (in ec_misc.c) */
-uint8_t ite_smbus_ext_helper(uint8_t ch);
+uint8_t ite_smbus_ext_helper(uint8_t ch) BANKED;
 uint8_t ite_smbus_ext_poll(uint8_t ch, uint8_t slave_addr);
 
 /* --- Additional SMBus slave/HID/debug XDATA state --- */
@@ -243,7 +243,7 @@ uint8_t smbus_block_read_ch(uint8_t ch, uint8_t addr, uint8_t reg, uint8_t len)
  * smbus_csu_write_cmd
  * Typed wrapper around ite_smbus_ext_helper (bank2:83bf) for CSU writes.
  */
-uint8_t smbus_csu_write_cmd(uint8_t channel, uint8_t addr, uint8_t *buf, uint16_t len)
+uint8_t smbus_csu_write_cmd(uint8_t channel, uint8_t addr, uint8_t *buf, uint16_t len) BANKED
 {
     g_smb_ext_addr_96b1 = addr;
     g_smb_ext_buf_96b4 = (uint16_t)(__xdata uint8_t *)buf;
@@ -349,7 +349,7 @@ uint8_t smbus_check_pin_idle(uint8_t ch)
  * Externally declared in src/gpio.c.
  * Absorbs outlined fragments common:2692, 26ae, 278f.
  */
-uint8_t i2c_bus_wait_ready(uint8_t ch, uint8_t issue_quick_cmd)
+uint8_t i2c_bus_wait_ready(uint8_t ch, uint8_t issue_quick_cmd) BANKED
 {
     const __code smbus_chan_reg_desc_t *desc;
     uint8_t retries;
@@ -391,7 +391,7 @@ uint8_t i2c_bus_wait_ready(uint8_t ch, uint8_t issue_quick_cmd)
  * Absorbs outlined fragments common:2682, 2687, 269f, 26bf, 26cb, 26ce,
  * 26da, 26db, 26e7, 26ee, 26fc, 2717, 2727, 275a, 2777, 2783.
  */
-uint8_t i2c_master_cmd_xfer(uint8_t ch, uint8_t mode, uint8_t slave_addr)
+uint8_t i2c_master_cmd_xfer(uint8_t ch, uint8_t mode, uint8_t slave_addr) BANKED
 {
     const __code smbus_ctl_desc_t *desc = &g_smbus_ctl_tbl[ch];
     __xdata uint8_t *buf = (__xdata uint8_t *)read_u16_be(g_i2c_xfer_buf_hi, g_i2c_xfer_buf_lo);
@@ -501,7 +501,7 @@ uint8_t i2c_master_cmd_xfer(uint8_t ch, uint8_t mode, uint8_t slave_addr)
  * Externally declared in src/gpio.c. Reads SMBus block into g_i2c_wr_buf_hi/lo.
  * Absorbs outlined fragments common:26a3, 26bb, 26f0, 270b.
  */
-uint8_t i2c_master_write_read(uint8_t ch, uint8_t proto, uint8_t slave_addr)
+uint8_t i2c_master_write_read(uint8_t ch, uint8_t proto, uint8_t slave_addr) BANKED
 {
     const __code smbus_ctl_desc_t *desc = &g_smbus_ctl_tbl[ch];
     __xdata uint8_t *buf = (__xdata uint8_t *)read_u16_be(g_i2c_wr_buf_hi, g_i2c_wr_buf_lo);
@@ -749,7 +749,7 @@ uint8_t i2c_master_read(uint8_t ch, uint8_t slave_addr, uint8_t *out_val)
  * Absorbs outlined fragments bank2:870d, 8710, 8713, 8736, 8739, 8747, 874e,
  * 875a, 876f, 877b, 8786, 878d, 8794, 87a4, 87ad, 87b7, 87d1.
  */
-uint8_t ite_smbus_ext_xfer(uint8_t ch, uint8_t slave_addr)
+uint8_t ite_smbus_ext_xfer(uint8_t ch, uint8_t slave_addr) BANKED
 {
     const __code smbus_ctl_desc_t *desc = &g_smbus_ctl_tbl[ch];
     volatile __xdata uint8_t *hoctl = reg_ptr_u8(desc->hoctl_hi, desc->hoctl_lo);
@@ -829,7 +829,7 @@ uint8_t ite_smbus_ext_xfer(uint8_t ch, uint8_t slave_addr)
  * Extended SMBus multi-byte write helper.
  * Absorbs outlined fragments bank2:8730, 8733, 875c, 8766, 87c4, 87dd.
  */
-uint8_t ite_smbus_ext_helper(uint8_t ch)
+uint8_t ite_smbus_ext_helper(uint8_t ch) BANKED
 {
     const __code smbus_ctl_desc_t *desc = &g_smbus_ctl_tbl[ch];
     volatile __xdata uint8_t *hoctl = reg_ptr_u8(desc->hoctl_hi, desc->hoctl_lo);
@@ -1341,7 +1341,7 @@ void smbe_slave_addr_cfg(uint8_t addr1, uint8_t addr2)
 }
 
 /* Original: BANK2::932b (72 bytes) */
-void smbus_slave_ab_init(uint8_t sub_a, uint8_t sub_b, uint8_t addr_arg)
+void smbus_slave_ab_init(uint8_t sub_a, uint8_t sub_b, uint8_t addr_arg) BANKED
 {
     (void)addr_arg;
     ite_smbus_intc_setup(0U, sub_a);
@@ -1826,7 +1826,7 @@ void smbb_slave_hw_isr(void)
  * Original: BANK1::bf15 (29 bytes)
  * Absorbs outlined fragment bank1:c178.
  */
-uint8_t i2c_ch5_write_byte(uint8_t reg, uint8_t value)
+uint8_t i2c_ch5_write_byte(uint8_t reg, uint8_t value) BANKED
 {
     g_i2c_ch5_tx_byte = value;
     g_i2c_xfer_cmd = reg;
@@ -1841,7 +1841,7 @@ uint8_t i2c_ch5_write_byte(uint8_t reg, uint8_t value)
  * Original: BANK1::bf32 (40 bytes)
  * Absorbs outlined fragment bank1:c179.
  */
-uint8_t i2c_ch5_read_byte(uint8_t reg, __xdata uint8_t *out_val)
+uint8_t i2c_ch5_read_byte(uint8_t reg, __xdata uint8_t *out_val) BANKED
 {
     g_i2c_ch5_rx_ptr = (uint16_t)out_val;
     g_i2c_xfer_cmd = reg;
@@ -1857,7 +1857,7 @@ uint8_t i2c_ch5_read_byte(uint8_t reg, __xdata uint8_t *out_val)
  * Externally declared in src/power.c.
  * Absorbs outlined fragments bank0:a828, a82b, a8a2, a8a4, a8ca.
  */
-void charger_sc8886_init(void)
+void charger_sc8886_init(void) BANKED
 {
     uint16_t max_volt;
 

@@ -58,21 +58,21 @@ SBIT_AT(SBIT_TI,  0x99); /* SCON.1 */
 #define SANITY_CMD_BUF_LEN        7U
 
 /* --- External subsystem declarations --- */
-extern void gpio_poll_port_j_alw_pg(void);
-extern void os_host_cmd_handler(void);
-extern void sanity_cmd_handler(void);
-extern void kbc_periodic_poll(void);
-extern void hid_log_packet(void);
-extern uint8_t kbc_read_status_byte(void);
+extern void gpio_poll_port_j_alw_pg(void) BANKED;
+extern void os_host_cmd_handler(void) BANKED;
+extern void sanity_cmd_handler(void) BANKED;
+extern void kbc_periodic_poll(void) BANKED;
+extern void hid_log_packet(void) BANKED;
+extern uint8_t kbc_read_status_byte(void) BANKED;
 extern void kbc_dispatch_pending_byte(uint8_t val);
-extern void kbc_timer_tick_handler(void);
-extern void smfi_spi_flash_update_wait(void);
+extern void kbc_timer_tick_handler(void) BANKED;
+extern void smfi_spi_flash_update_wait(void) BANKED;
 extern void main_loop_hook_a033(void);
 extern void main_loop_hook_a037(void);
 extern void tick_pre_hook_9f61(void);
-extern void smbus_poll_channel_advance(uint8_t arg);
+extern void smbus_poll_channel_advance(uint8_t arg) BANKED;
 extern void tick_even_preamble_9fec(void);
-extern void charger_budget_and_rate_update(void);
+extern void charger_budget_and_rate_update(void) BANKED;
 extern void tick_phase4_handler(void);
 extern void tick_phase6_handler(void);
 extern void ec_state_flag_tick(void);

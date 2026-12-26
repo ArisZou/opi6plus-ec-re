@@ -121,11 +121,11 @@
 /* --- External declarations (functions residing in other modules) --- */
 extern void ec_log_printf(uint8_t enable, const char *fmt, ...);
 extern void kbs_debounce_step(void);                 /* bank0:968a (in host_cmd.c) */
-extern uint8_t ps2_translate_scancode(uint8_t code); /* common:14cf (in fan_thermal.c) */
+extern uint8_t ps2_translate_scancode(uint8_t code) BANKED; /* common:14cf (in fan_thermal.c) */
 extern void ps2_ch1_irq_handler(void);               /* bank0:eb16 (in ec_stubs.c) */
 extern void ps2_ch2_irq_handler(void);               /* bank0:eb15 (in ec_stubs.c) */
 extern void ps2_ch3_irq_handler(void);               /* bank0:eb14 (in ec_stubs.c) */
-extern void pwm_set_duty_pct(uint8_t channel, uint8_t duty_pct); /* bank2:895b */
+extern void pwm_set_duty_pct(uint8_t channel, uint8_t duty_pct) BANKED; /* bank2:895b */
 extern void flash_boot_jump_entry(void);             /* target 0x0200 */
 
 void kbs_select_ext_row(uint8_t row);
@@ -219,7 +219,7 @@ void kbc_timer1_hw_arm(void)
 }
 
 /* Original: common:1a15 (14B) — sets GPF4 and strobes 0x200b twice */
-uint8_t kbc_read_status_byte(void)
+uint8_t kbc_read_status_byte(void) BANKED
 {
     KBC_GPF4_STATUS_REG |= 0x10U;
     KBC_KSO_SCAN_200B = 0U;
@@ -313,7 +313,7 @@ void kbs_dispatch_hotkey(uint8_t idx, uint8_t event);
 void Hook_Fn_Key_Make(uint8_t mask, uint8_t event);
 void Hook_Fn_Key_Break(void);
 uint8_t kbc_scancode_fifo_push(uint8_t byte);
-uint8_t kbc_scancode_fifo_pop(void);
+uint8_t kbc_scancode_fifo_pop(void) BANKED;
 uint8_t kbc_scancode_fifo_push_str(const uint8_t __code *seq);
 uint8_t kbc_scancode_fifo_almost_full(void);
 void kbs_select_row(uint8_t row);
@@ -374,7 +374,7 @@ void kbc_fifo_save_tail(void)
  * Pops next scancode byte from 16-byte ring buffer, or returns 0xff if empty.
  * Absorbs outlined fragments bank0:9ea9, 9f26.
  */
-uint8_t kbc_scancode_fifo_pop(void)
+uint8_t kbc_scancode_fifo_pop(void) BANKED
 {
     uint8_t tail = (uint8_t)((g_kbc_fifo_idx >> 4) & 0x0fU);
     uint8_t head = (uint8_t)(g_kbc_fifo_idx & 0x0fU);
@@ -1038,7 +1038,7 @@ static uint8_t kbs_scan_ext_rows(void)
  * Original: BANK0::992a (86 bytes)
  * Externally declared in src/uart_log.c.
  */
-void kbc_timer_tick_handler(void)
+void kbc_timer_tick_handler(void) BANKED
 {
     uint8_t any_active;
 
@@ -1590,7 +1590,7 @@ void kbs_matrix_dispatch(uint8_t key_code, uint8_t event)
  * Original: COMMON::1b57 (57 bytes)
  * Externally declared in src/uart_log.c.
  */
-void kbc_periodic_poll(void)
+void kbc_periodic_poll(void) BANKED
 {
     uint8_t tail = (uint8_t)((g_kbc_fifo_idx >> 4) & 0x0fU);
     uint8_t head = (uint8_t)(g_kbc_fifo_idx & 0x0fU);
@@ -1615,7 +1615,7 @@ void kbc_periodic_poll(void)
  * Original: COMMON::158d (360 bytes)
  * Externally declared in src/uart_log.c.
  */
-void hid_log_packet(void)
+void hid_log_packet(void) BANKED
 {
     uint8_t changed = 0U;
     uint8_t scancode;

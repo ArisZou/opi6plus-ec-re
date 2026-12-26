@@ -83,14 +83,14 @@
 /* --- External subsystem declarations --- */
 extern void ec_log_printf(uint8_t enable, const char *fmt, ...);
 extern void busy_wait_nop_loops(uint16_t loops);
-extern void os_set_fan_duty(uint16_t target_rpm);
-extern void fan_set_pwm_duty(uint8_t duty);
-extern uint8_t fan_get_pwm_duty(void);
-extern void OS_WGPIO(uint8_t pin_id, uint8_t value);
+extern void os_set_fan_duty(uint16_t target_rpm) BANKED;
+extern void fan_set_pwm_duty(uint8_t duty) BANKED;
+extern uint8_t fan_get_pwm_duty(void) BANKED;
+extern void OS_WGPIO(uint8_t pin_id, uint8_t value) BANKED;
 extern uint8_t OS_RGPIO(uint8_t pin_id);
 extern void ec_backup_set_auto_pwr_on(uint8_t enable);
-extern uint8_t pd_fw_update(uint8_t port_addr, uint8_t port_idx, uint8_t is_start);
-extern void pd_prog_flash_chunk(void);
+extern uint8_t pd_fw_update(uint8_t port_addr, uint8_t port_idx, uint8_t is_start) BANKED;
+extern void pd_prog_flash_chunk(void) BANKED;
 extern void pmc2_isr3_bit1_hook(void);
 extern void kbs_select_row(uint8_t row);
 extern void kbs_scan_prep_8ff3(void);
@@ -98,7 +98,7 @@ extern uint8_t kbs_get_col_idx_9e6d(void);
 extern void kbs_set_col_9e79(void);
 extern uint8_t kbs_read_key_code_9f12(void);
 extern void kbs_log_key_event(void);
-extern void smfi_set_mode_flag(uint8_t mode);
+extern void smfi_set_mode_flag(uint8_t mode) BANKED;
 extern void spi_rom_call_tramp(uint16_t fn_addr);
 
 /* --- Shared response buffer & sanity GPIO helpers --- */
@@ -113,7 +113,7 @@ extern void spi_rom_call_tramp(uint16_t fn_addr);
  * Original: bank0:e186 (55B)
  * Reads response header/body byte for SMBus slave B host-command read phase.
  * -------------------------------------------------------------------------- */
-uint8_t ec_cmd_read_resp_byte(uint8_t idx)
+uint8_t ec_cmd_read_resp_byte(uint8_t idx) BANKED
 {
     uint16_t resp_len;
 
@@ -649,7 +649,7 @@ void ec_cmd_dispatch(const uint8_t *unused_ctx)
  * Receives one byte of a host command frame, validates magic/version/checksum,
  * dispatches the command, and fills the response header + checksum.
  * -------------------------------------------------------------------------- */
-void ec_cmd_rx_byte(uint8_t idx, uint8_t byte_val)
+void ec_cmd_rx_byte(uint8_t idx, uint8_t byte_val) BANKED
 {
     uint16_t payload_len;
     uint8_t rx_csum;
@@ -709,7 +709,7 @@ void ec_cmd_rx_byte(uint8_t idx, uint8_t byte_val)
  * Executes deferred host command requests flagged in g_pwr_irq_flags_a (0x09)
  * and g_pwr_irq_flags_b (0x0a).
  * -------------------------------------------------------------------------- */
-void os_host_cmd_handler(void)
+void os_host_cmd_handler(void) BANKED
 {
     if ((g_pwr_irq_flags_a & 0x01U) != 0U) {
         g_pwr_irq_flags_a &= (uint8_t)~0x01U;
@@ -797,7 +797,7 @@ void os_host_cmd_handler(void)
  * ORs bit_mask into g_pwr_init_elapsed (ACPI event bitfield) when in S0 and
  * host event suppression flags are clear.
  * -------------------------------------------------------------------------- */
-void acpi_int_event_set(uint32_t bit_mask)
+void acpi_int_event_set(uint32_t bit_mask) BANKED
 {
     if ((g_sys_power_state >= 1U) ||
         (g_host_evt_suppress_a == 1U) ||
@@ -863,7 +863,7 @@ static void sanity_cmd_dump_gpio_port(void)
  * Original: BANK1::a9c1 (range 2: 58 bytes; switch case bodies 0xaa28..0xab8a
  * live in other subsystem buckets — dispatched via sanity_dispatch_case).
  * -------------------------------------------------------------------------- */
-void sanity_cmd_handler(void)
+void sanity_cmd_handler(void) BANKED
 {
     sanity_cmd_load_byte0(g_sanity_cmd_buf);
     g_log_printf_arg1 = g_sanity_cmd_buf[1];

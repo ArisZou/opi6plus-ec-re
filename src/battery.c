@@ -117,20 +117,20 @@
 
 /* --- External declarations --- */
 extern void ec_log_printf(uint8_t enable, const char *fmt, ...);
-extern uint8_t i2c_master_cmd_xfer(uint8_t ch, uint8_t mode, uint8_t slave_addr);
-extern void acpi_int_event_set(uint32_t bit_mask);     /* bank0:e40a (host_cmd.c) */
+extern uint8_t i2c_master_cmd_xfer(uint8_t ch, uint8_t mode, uint8_t slave_addr) BANKED;
+extern void acpi_int_event_set(uint32_t bit_mask) BANKED;     /* bank0:e40a (host_cmd.c) */
 extern void OS_Shutdown(void);                         /* bank0:d42e (power.c) */
 extern void ec_self_shutdown_hold(void);               /* bank0:d458 (power.c) */
 extern void timer2_hw_stop(void);                      /* bank1:930b (timers.c) */
 extern void sw_timer_start(uint16_t target_ticks, void (*callback)(void));
-extern void pd_init_port(uint8_t port_addr);           /* bank1:9d35 (pd module) */
-extern void gpio_poll_port_j_alw_pg(void);             /* bank1:cf47 (gpio.c) */
+extern void pd_init_port(uint8_t port_addr) BANKED;           /* bank1:9d35 (pd module) */
+extern void gpio_poll_port_j_alw_pg(void) BANKED;             /* bank1:cf47 (gpio.c) */
 extern void fan_rpm_poll_tick(void);                   /* bank0:ccc1 (fan_thermal.c) */
 extern void fan_control_tick(void);                    /* bank0:cc8b (fan_thermal.c) */
-extern void charger_budget_and_rate_update(void);      /* bank0:9fed (gpio.c) */
-extern uint16_t swap_u16_bytes(uint16_t val);          /* bank0:a236 (gpio.c) */
+extern void charger_budget_and_rate_update(void) BANKED;      /* bank0:9fed (gpio.c) */
+extern uint16_t swap_u16_bytes(uint16_t val) BANKED;          /* bank0:a236 (gpio.c) */
 extern void busy_wait_nop_loops(uint16_t loops);       /* bank0:c949 */
-extern void pwm_set_duty_pct(uint8_t channel, uint8_t duty_pct); /* bank2:895b */
+extern void pwm_set_duty_pct(uint8_t channel, uint8_t duty_pct) BANKED; /* bank2:895b */
 
 /* --- Helpers --- */
 static void stage_i2c_word_xfer(uint8_t reg, uint8_t *buf)
@@ -221,7 +221,7 @@ uint16_t bat_read_voltage_mv(void)
 }
 
 /* bank1:b4b3 (34B); absorbs bank1:bced, bcf4 */
-uint8_t bat_read_rsoc(void)
+uint8_t bat_read_rsoc(void) BANKED
 {
     uint8_t buf[2] = { 0U, 0U };
 
@@ -360,7 +360,7 @@ void bat_enter_shipping_mode_wrap(void)
  * ========================================================================== */
 
 /* bank1:b7a1 (212B) */
-void bat_refresh_static_info(void)
+void bat_refresh_static_info(void) BANKED
 {
     uint8_t i;
 
@@ -444,7 +444,7 @@ uint8_t bat_quit_low_power_mode(void)
 }
 
 /* bank1:b875 (934B); absorbs bank1:bd23, bd4c, bd58 */
-void bat_poll_status_and_protect(void)
+void bat_poll_status_and_protect(void) BANKED
 {
     uint16_t chg_status = 0U;
     int16_t curr_ma;
@@ -657,7 +657,7 @@ uint16_t rSCM3218_raw(void)
 }
 
 /* bank1:be8f..bed3 / bee1..bee6 (75B) */
-void rSCM3218_reg(void)
+void rSCM3218_reg(void) BANKED
 {
     uint8_t reg;
     uint8_t buf[2];
@@ -684,11 +684,8 @@ void bat_scm3218_als_poll(void)
  * PART 4: Charge-mode entry, timer callback & periodic loop
  * ========================================================================== */
 
-/* bank1:c1bf (7B) */
-void charge_mode_timer_cb(void)
-{
-    g_charge_tick_flag = 1U;
-}
+/* bank1:c1bf (7B) — defined in COMMON (src/timers.c) for safe 2-byte ISR callback */
+extern void charge_mode_timer_cb(void);
 
 /* bank0:cddc (138B) */
 uint8_t enter_charge_mode(void)
@@ -729,7 +726,7 @@ uint8_t enter_charge_mode(void)
 }
 
 /* bank1:c195 (42B) */
-void charge_mode_periodic(void)
+void charge_mode_periodic(void) BANKED
 {
     if ((ITE_GPIO_GPDRB & 0x01U) != 0U) {
         ec_log_printf(1U, FMT_CHG_MODE_AC_OUT);

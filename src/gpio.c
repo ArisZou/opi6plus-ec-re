@@ -167,26 +167,26 @@ SBIT_AT(SBIT_ET1, 0xab); /* IE.3 */
 
 /* --- External subsystem declarations --- */
 extern void ec_log_printf(uint8_t enable, const char *fmt, ...);
-extern uint8_t i2c_master_cmd_xfer(uint8_t ch, uint8_t mode, uint8_t addr);
-extern uint8_t i2c_master_write_read(uint8_t ch, uint8_t addr_r, uint8_t addr_w);
-extern uint8_t i2c_bus_wait_ready(uint8_t ch, uint8_t timeout_mode);
-extern void acpi_int_event_set(uint32_t event_mask);
+extern uint8_t i2c_master_cmd_xfer(uint8_t ch, uint8_t mode, uint8_t addr) BANKED;
+extern uint8_t i2c_master_write_read(uint8_t ch, uint8_t addr_r, uint8_t addr_w) BANKED;
+extern uint8_t i2c_bus_wait_ready(uint8_t ch, uint8_t timeout_mode) BANKED;
+extern void acpi_int_event_set(uint32_t event_mask) BANKED;
 extern void led_blink_update(void);
-extern void bat_poll_status_and_protect(void);
-extern uint8_t pd_trigger_interrupt_slave(void);
-extern uint8_t pd_get_port1_attached(void);
-extern uint8_t pd_get_port2_attached(void);
-extern void pd_parse_src_pdo(uint8_t reg_addr);
+extern void bat_poll_status_and_protect(void) BANKED;
+extern uint8_t pd_trigger_interrupt_slave(void) BANKED;
+extern uint8_t pd_get_port1_attached(void) BANKED;
+extern uint8_t pd_get_port2_attached(void) BANKED;
+extern void pd_parse_src_pdo(uint8_t reg_addr) BANKED;
 extern void delay_ms_busy(uint16_t ms);
-extern void pwm_set_duty_pct(uint8_t channel, uint8_t duty_pct);
+extern void pwm_set_duty_pct(uint8_t channel, uint8_t duty_pct) BANKED;
 extern void ec_backup_regs_sync(uint32_t power_off_reason);
-extern void smfi_spi_bus_select_ext(void);
-extern void ext_flash_update_board_id(uint8_t cur_id, uint8_t flash_id, uint8_t method);
+extern void smfi_spi_bus_select_ext(void) BANKED;
+extern void ext_flash_update_board_id(uint8_t cur_id, uint8_t flash_id, uint8_t method) BANKED;
 extern void kbs_clear_kso_idle(void);
 extern void kbs_clear_kso_and_enable_irq(void);
 extern void kbc_scan_post_clear(void);
 extern void kbc_clear_buf_e0(void);
-extern uint8_t i2c_master_cmd_xfer(uint8_t ch, uint8_t mode, uint8_t slave_addr);
+extern uint8_t i2c_master_cmd_xfer(uint8_t ch, uint8_t mode, uint8_t slave_addr) BANKED;
 
 /* --- ITE IT5570E WUC descriptor table in BANK2 CODE space --- */
 #define WUC_DESC_BASE              0x64d1U /* stride 18: WUEMR(3), WUESR(3), INTC(3), MASK(1), IER(3), IER_MASK(1) */
@@ -205,7 +205,7 @@ static __xdata volatile uint8_t *wuc_desc_ptr(uint8_t wuc_id, uint8_t off)
  * Original: bank2:90fa (143B)
  * Configures edge sensitivity, clears pending status, and enables WUC/INTC.
  * -------------------------------------------------------------------------- */
-void ite_wuc_enable_pin(uint8_t wuc_id, uint8_t edge_mode, uint8_t intc_en)
+void ite_wuc_enable_pin(uint8_t wuc_id, uint8_t edge_mode, uint8_t intc_en) BANKED
 {
     const __code uint8_t *entry = CODE_ARR(uint8_t, WUC_DESC_BASE) + (uint16_t)wuc_id * 18U;
     uint8_t pin_mask = entry[9];
@@ -255,7 +255,7 @@ void ite_wuc_write_reg_and_ier(uint8_t wuc_id, uint8_t reg_off,
  * Original: bank0:a8e8 (12B)
  * Clears charger scratch bytes 0x8312..0x8314.
  * -------------------------------------------------------------------------- */
-void charger_post_step_a8e8(void)
+void charger_post_step_a8e8(void) BANKED
 {
     XDATA_REG(uint8_t, 0x8312) = 0U;
     XDATA_REG(uint8_t, 0x8313) = 0U;
@@ -267,7 +267,7 @@ void charger_post_step_a8e8(void)
  * Original: bank0:a900 (11B)
  * Seeds SC8886 option register 0x8580..0x8581 to 0xe108.
  * -------------------------------------------------------------------------- */
-void charger_pre_step_a900(void)
+void charger_pre_step_a900(void) BANKED
 {
     XDATA_REG(uint8_t, 0x8580) = 0xe1U;
     XDATA_REG(uint8_t, 0x8581) = 0x08U;
@@ -333,7 +333,7 @@ static uint16_t be_addr_u16(uint8_t hi, uint8_t lo)
     return (uint16_t)(((uint16_t)hi << 8) | lo);
 }
 
-uint16_t swap_u16_bytes(uint16_t val)
+uint16_t swap_u16_bytes(uint16_t val) BANKED
 {
     return (uint16_t)(((val & 0x00ffU) << 8) | ((val >> 8) & 0x00ffU));
 }
@@ -432,7 +432,8 @@ uint8_t pca9535_read_reg(uint8_t reg, uint8_t __xdata *out_val)
 uint8_t pca9535_write_pin(uint8_t port, uint8_t pin, uint8_t value)
 {
     uint8_t reg = (port == 0U) ? 0x02U : 0x03U;
-    uint8_t cur = 0U;
+    static __xdata uint8_t cur;
+    cur = 0U;
 
     g_pca9535_op_args[0] = port;
     g_pca9535_op_args[1] = pin;
@@ -459,7 +460,8 @@ uint8_t pca9535_write_pin(uint8_t port, uint8_t pin, uint8_t value)
 static uint8_t pca9535_read_pin(uint8_t port, uint8_t pin)
 {
     uint8_t reg = (port == 0U) ? 0x00U : 0x01U;
-    uint8_t val = 0U;
+    static __xdata uint8_t val;
+    val = 0U;
 
     pca9535_read_reg(reg, &val);
     return ((val & (uint8_t)(1U << pin)) != 0U) ? 1U : 0U;
@@ -496,9 +498,9 @@ void pca9535_dump_all_regs(void)
  * Original: BANK1::ae2d (81 bytes)
  * Note: Absorbs outlined helper bank1:ae7e (writes 0xff to reg 6 and reg 7).
  * -------------------------------------------------------------------------- */
-void pca9535_init_defaults(void)
+void pca9535_init_defaults(void) BANKED
 {
-    uint8_t dummy[2];
+    static __xdata uint8_t dummy[2];
 
     dummy[0] = 0U;
     dummy[1] = 0U;
@@ -514,7 +516,7 @@ void pca9535_init_defaults(void)
  * Original: BANK1::ae91 (52 bytes)
  * Note: Absorbs outlined fragment bank1:b3d8.
  * -------------------------------------------------------------------------- */
-uint8_t ioexp_check_present(void)
+uint8_t ioexp_check_present(void) BANKED
 {
     uint8_t ok;
 
@@ -534,12 +536,14 @@ uint8_t ioexp_check_present(void)
  * Original: BANK1::aec5 (153 bytes)
  * Reads PCA9535 inputs and encodes GPDRJ[1:0]/GPDRF[1:0] board-ID straps.
  * -------------------------------------------------------------------------- */
-uint8_t pca9535_read_board_id(void)
+uint8_t pca9535_read_board_id(void) BANKED
 {
-    uint8_t port0_val = 0U;
-    uint8_t port1_val = 0U;
+    static __xdata uint8_t port0_val;
+    static __xdata uint8_t port1_val;
     uint8_t raw_straps;
     uint8_t encoded;
+    port0_val = 0U;
+    port1_val = 0U;
 
     pca9535_read_reg(0U, &port0_val);
     pca9535_read_reg(1U, &port1_val);
@@ -872,7 +876,7 @@ void gpio_poll_dock_plug(void)
  * Top-level GPIO edge event dispatcher called from main super-loop.
  * Note: Absorbs outlined fragment bank1:d2ab.
  * -------------------------------------------------------------------------- */
-void gpio_poll_port_j_alw_pg(void)
+void gpio_poll_port_j_alw_pg(void) BANKED
 {
     gpio_poll_port_a_pd_int();
     if ((g_gpio_evt_1f & 0x03U) == 0x03U) {
@@ -934,7 +938,7 @@ uint8_t OS_RGPIO(uint8_t pin_id)
  * Original: BANK1::d0ac (345 bytes)
  * Note: Absorbs outlined fragments bank1:d257, d265, d27e, d29a, d2db, d2ed.
  * -------------------------------------------------------------------------- */
-void OS_WGPIO(uint8_t pin_id, uint8_t value)
+void OS_WGPIO(uint8_t pin_id, uint8_t value) BANKED
 {
     uint8_t i;
     uint8_t allowed = 0U;
@@ -982,7 +986,7 @@ void OS_WGPIO(uint8_t pin_id, uint8_t value)
  * gpio_enable_port_c_outputs
  * Original: BANK1::cf6e (29 bytes)
  * -------------------------------------------------------------------------- */
-void gpio_enable_port_c_outputs(void)
+void gpio_enable_port_c_outputs(void) BANKED
 {
     ITE_GPIO_GPDRC = (uint8_t)(ITE_GPIO_GPDRC | 0x40U);
     OS_WGPIO(0xcdU, 1U);
@@ -1046,7 +1050,7 @@ void gpio_update_gpc0_from_slp3(void)
  * gpio_config_gcr_mux_cbc9
  * Original: BANK0::cbc9 (41 bytes)
  * -------------------------------------------------------------------------- */
-void gpio_config_gcr_mux_cbc9(void)
+void gpio_config_gcr_mux_cbc9(void) BANKED
 {
     ITE_GPIO_GCR_16e5 = (uint8_t)(ITE_GPIO_GCR_16e5 & 0xfbU);
     ITE_GPIO_GCR_16e5 = (uint8_t)(ITE_GPIO_GCR_16e5 & 0xfdU);
@@ -1249,7 +1253,7 @@ void kbc_init_masks_a1f8(void) /* Original: BANK0::a1f8 (21 bytes) */
     g_kbc_mask_0029[1] = 0x7bU;
 }
 
-void kbc_subsystem_init_987c(void) /* Original: BANK0::987c (51 bytes; range 2 at 0x9e36) */
+void kbc_subsystem_init_987c(void) BANKED /* Original: BANK0::987c (51 bytes; range 2 at 0x9e36) */
 {
     gpio_check_gpcrc_alt_pu();
     kbs_clear_kso_idle();
@@ -1361,7 +1365,7 @@ void charger_sc8886_step_machine(void)
  * Original: BANK0::9fed (550 bytes); absorbs bank0:a7e5, a840, a850, a89a,
  * a8ac, a8da, a8f4, a90b.
  * -------------------------------------------------------------------------- */
-void charger_budget_and_rate_update(void)
+void charger_budget_and_rate_update(void) BANKED
 {
     charger_sc8886_step_machine();
     charger_mirror_opt_regs();
@@ -1471,7 +1475,7 @@ static void smbus_short_delay(void) /* Original: COMMON::1d40 (14 bytes) */
  * Original: COMMON::1d4e (382 bytes)
  * Note: Absorbs outlined fragments common:2694, 2732, 2740, 274d, 276a.
  * -------------------------------------------------------------------------- */
-void smbus_channel_reset(uint8_t ch)
+void smbus_channel_reset(uint8_t ch) BANKED
 {
     uint16_t addr;
 
@@ -1610,7 +1614,7 @@ uint8_t smbus_quick_cmd(uint8_t ch, uint8_t slave_addr, uint8_t cmd)
  * Round-robin SMBus periodic polling state machine for channels 0..5.
  * Note: Absorbs 32 outlined descriptor fragments bank0:be70..c1ca.
  * -------------------------------------------------------------------------- */
-void smbus_poll_channel_advance(uint8_t arg)
+void smbus_poll_channel_advance(uint8_t arg) BANKED
 {
     uint8_t  ch;
     uint8_t  idx;
@@ -1687,7 +1691,7 @@ void smbus_poll_channel_advance(uint8_t arg)
  * Original: BANK0::b018 (510 bytes)
  * Polls completion of an active SMBus channel transaction with Timer 1 guard.
  * -------------------------------------------------------------------------- */
-void smbus_irq_poll_channel(uint8_t ch)
+void smbus_irq_poll_channel(uint8_t ch) BANKED
 {
     uint16_t ptr_idx;
     uint16_t ptr_active;

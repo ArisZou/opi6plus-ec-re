@@ -111,8 +111,8 @@ SBIT_AT(SBIT_EA,           0xaf); /* IE.7 */
 #define IRAM_EARLY_B5             (*(__idata volatile uint8_t *)0xb5)
 
 /* --- External helpers from other EC modules --- */
-extern void kbc_subsystem_init_987c(void);
-extern void smfi_sys_reg_init_tbl(void);
+extern void kbc_subsystem_init_987c(void) BANKED;
+extern void smfi_sys_reg_init_tbl(void) BANKED;
 void spi_rom_call_tramp(uint16_t fn_addr);
 extern void spi_flash_prep_8874(uint8_t flag);
 extern void spi_flash_enter_892e(void);
