@@ -130,7 +130,7 @@ extern void fan_control_tick(void);                    /* bank0:cc8b (fan_therma
 extern void charger_budget_and_rate_update(void);      /* bank0:9fed (gpio.c) */
 extern uint16_t swap_u16_bytes(uint16_t val);          /* bank0:a236 (gpio.c) */
 extern void busy_wait_nop_loops(uint16_t loops);       /* bank0:c949 */
-extern void kbc_backlight_set(uint8_t mode, uint8_t pct); /* bank2:895b */
+extern void pwm_set_duty_pct(uint8_t channel, uint8_t duty_pct); /* bank2:895b */
 
 /* --- Helpers --- */
 static void stage_i2c_word_xfer(uint8_t reg, uint8_t *buf)
@@ -677,7 +677,7 @@ void bat_scm3218_als_poll(void)
     uint16_t raw = rSCM3218_raw();
     uint8_t pct = (raw >= 0x0080U) ? 100U : 50U;
 
-    kbc_backlight_set(0U, pct);
+    pwm_set_duty_pct(0U, pct);
 }
 
 /* ==========================================================================

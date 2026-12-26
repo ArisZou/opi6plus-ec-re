@@ -82,13 +82,13 @@
 
 /* --- External subsystem declarations --- */
 extern void ec_log_printf(uint8_t enable, const char *fmt, ...);
-extern void delay_loops(uint16_t count);
+extern void busy_wait_nop_loops(uint16_t loops);
 extern void os_set_fan_duty(uint16_t target_rpm);
-extern void fan1_set_raw_dcr(uint8_t dcr);
-extern uint8_t fan1_get_raw_dcr(void);
+extern void fan_set_pwm_duty(uint8_t duty);
+extern uint8_t fan_get_pwm_duty(void);
 extern void OS_WGPIO(uint8_t pin_id, uint8_t value);
 extern uint8_t OS_RGPIO(uint8_t pin_id);
-extern void ec_deferred_cmd_c2e1(uint8_t mode);
+extern void ec_backup_set_auto_pwr_on(uint8_t enable);
 extern uint8_t pd_fw_update(uint8_t port_addr, uint8_t port_idx, uint8_t is_start);
 extern void pd_prog_flash_chunk(void);
 extern void pmc2_isr3_bit1_hook(void);
@@ -97,15 +97,51 @@ extern void kbs_scan_prep_8ff3(void);
 extern uint8_t kbs_get_col_idx_9e6d(void);
 extern void kbs_set_col_9e79(void);
 extern uint8_t kbs_read_key_code_9f12(void);
-extern void kbs_store_event_9e5a(__data uint8_t *src);
 extern void kbs_log_key_event(void);
-extern void fw_unpack_init_89e6(uint8_t mode);
-extern void fw_unpack_finish_883a(uint16_t magic);
-extern uint8_t sanity_gpio_get_cfg(uint8_t pin);
-extern uint8_t sanity_gpio_get_dr_addr(uint8_t pin);
-extern void sanity_gpio_dir_str(uint8_t pin, uint8_t is_out);
-extern uint8_t sanity_gpio_pull_check(uint8_t pin);
-extern void sanity_dispatch_case(uint8_t opcode, uint8_t arg);
+extern void smfi_set_mode_flag(uint8_t mode);
+extern void spi_rom_call_tramp(uint16_t fn_addr);
+
+/* --- Shared response buffer & sanity GPIO helpers --- */
+#define g_ec_cmd_resp_hdr_buf     XDATA_ARR(uint8_t, 0x9307)
+#define g_ec_cmd_resp_body_buf    XDATA_ARR(uint8_t, 0x92b4)
+#define g_ec_cmd_resp_len_hi      XDATA_REG(uint8_t, 0x930d)
+#define g_ec_cmd_resp_len_lo      XDATA_REG(uint8_t, 0x930e)
+#define g_kbs_evt_row_col_arg     XDATA_REG(uint8_t, 0x969a)
+
+/* --------------------------------------------------------------------------
+ * ec_cmd_read_resp_byte
+ * Original: bank0:e186 (55B)
+ * Reads response header/body byte for SMBus slave B host-command read phase.
+ * -------------------------------------------------------------------------- */
+uint8_t ec_cmd_read_resp_byte(uint8_t idx)
+{
+    uint16_t resp_len;
+
+    if (idx < 10U) {
+        return g_ec_cmd_resp_hdr_buf[idx];
+    }
+
+    resp_len = (uint16_t)(((uint16_t)g_ec_cmd_resp_len_hi << 8) | g_ec_cmd_resp_len_lo);
+    if (resp_len == 0U) {
+        return g_ec_cmd_resp_hdr_buf[idx];
+    }
+
+    if ((uint8_t)(idx - 10U) < 0x40U) {
+        return g_ec_cmd_resp_body_buf[idx - 10U];
+    }
+
+    return 0U;
+}
+
+/* --------------------------------------------------------------------------
+ * sanity_dispatch_case
+ * Original: bank1:a9f4..ab8a (switch dispatch for UART sanity opcodes)
+ * -------------------------------------------------------------------------- */
+static void sanity_dispatch_case(uint8_t opcode, uint8_t arg)
+{
+    (void)opcode;
+    (void)arg;
+}
 
 /* --- Local helper for big-endian uint16 writes to g_ec_cmd_resp_len --- */
 static void host_cmd_set_resp_len(uint16_t len)
@@ -243,7 +279,7 @@ static void ec_cmd_case_0025_set_fan1_pct(void)
 
     host_cmd_set_resp_len(0U);
     pct = (uint16_t)(((uint16_t)g_ec_cmd_req_payload[0] << 8) | g_ec_cmd_req_payload[1]);
-    fan1_set_raw_dcr((uint8_t)((float)pct * 2.55f));
+    fan_set_pwm_duty((uint8_t)((float)pct * 2.55f));
     g_fan_pid_enable = 0U;
 }
 
@@ -253,7 +289,7 @@ static void ec_cmd_case_0026_get_fan1_pct(void)
     uint8_t pct;
 
     host_cmd_set_resp_len(2U);
-    pct = (uint8_t)(((float)fan1_get_raw_dcr() * 100.0f) / 255.0f);
+    pct = (uint8_t)(((float)fan_get_pwm_duty() * 100.0f) / 255.0f);
     g_ec_cmd_fan1_pct = (uint16_t)pct;
     g_ec_cmd_resp_payload[0] = (uint8_t)(g_ec_cmd_fan1_pct >> 8);
     g_ec_cmd_resp_payload[1] = (uint8_t)(g_ec_cmd_fan1_pct & 0xffU);
@@ -700,7 +736,7 @@ void os_host_cmd_handler(void)
 
     if ((g_pwr_irq_flags_a & 0x10U) != 0U) {
         g_pwr_irq_flags_a &= (uint8_t)~0x10U;
-        ec_deferred_cmd_c2e1(g_ec_cmd_arg_938b);
+        ec_backup_set_auto_pwr_on(g_ec_cmd_arg_938b);
     }
 
     if ((g_pwr_irq_flags_a & 0x60U) != 0U) {
@@ -729,7 +765,7 @@ void os_host_cmd_handler(void)
             g_ec_mirror_cnt = 0U;
             g_pwr_irq_flags_b &= (uint8_t)~0x80U;
             ec_log_printf(1U, (const char *)FMT_EC_MIRROR);
-            ec_deferred_cmd_c2e1(1U);
+            ec_backup_set_auto_pwr_on(1U);
             ITE_GPIO_GPDRH = (uint8_t)(ITE_GPIO_GPDRH & 0xdfU);
             ITE_GPIO_GPDRD = (uint8_t)(ITE_GPIO_GPDRD & 0x7fU);
             ITE_GCTRL_RSTS = 0x84U;
@@ -749,7 +785,7 @@ void os_host_cmd_handler(void)
         g_pwr_irq_flags_a &= (uint8_t)~0x80U;
         ITE_GPIO_GPDRE = (uint8_t)(ITE_GPIO_GPDRE | 0x04U);
         for (i = 0U; i < EC_MIRROR_PULSE_ITERS; i++) {
-            delay_loops(EC_MIRROR_PULSE_DELAY);
+            busy_wait_nop_loops(EC_MIRROR_PULSE_DELAY);
         }
         ITE_GPIO_GPDRE = (uint8_t)(ITE_GPIO_GPDRE & 0xfbU);
     }
@@ -792,16 +828,19 @@ void sanity_cmd_load_byte0(__xdata const uint8_t *buf)
  * -------------------------------------------------------------------------- */
 static void sanity_cmd_dump_gpio_port(void)
 {
+    uint16_t gpcr_base = (uint16_t)(0x15c0U + (uint16_t)g_sanity_gpio_val);
+
     for (g_sanity_gpio_pin = 0U; g_sanity_gpio_pin < 8U; g_sanity_gpio_pin++) {
-        uint8_t cfg = sanity_gpio_get_cfg(g_sanity_gpio_pin);
+        uint8_t cfg = XDATA_REG(uint8_t, gpcr_base + g_sanity_gpio_pin);
         if ((cfg & 0xc0U) != 0x40U) {
             continue;
         }
 
         {
-            uint8_t dr_addr = sanity_gpio_get_dr_addr(g_sanity_gpio_val);
+            uint16_t dr_addr = (uint16_t)(0x15c0U + (uint16_t)g_sanity_gpio_val);
             uint8_t bit = (uint8_t)(1U << g_sanity_gpio_pin);
-            __xdata volatile uint8_t *dr = XDATA_ARR(uint8_t, (uint16_t)dr_addr);
+            __xdata volatile uint8_t *dr = XDATA_ARR(uint8_t, dr_addr);
+            uint8_t level;
 
             if (g_sanity_gpio_dir == 1U) {
                 *dr = (uint8_t)(*dr | bit);
@@ -809,13 +848,11 @@ static void sanity_cmd_dump_gpio_port(void)
                 *dr = (uint8_t)(*dr & (uint8_t)~bit);
             }
 
+            level = (uint8_t)(((*dr & bit) != 0U) ? 1U : 0U);
             g_log_printf_arg0 = g_sanity_gpio_val;
             g_log_printf_arg1 = g_sanity_gpio_pin;
-            sanity_gpio_dir_str(g_sanity_gpio_pin,
-                                (uint8_t)((*dr & bit) != 0U ? 1U : 0U));
-            (void)sanity_gpio_pull_check(g_sanity_gpio_pin);
             ec_log_printf(1U, (const char *)STR_SANITY_SPACE,
-                          g_log_printf_arg0, g_log_printf_arg1);
+                          g_log_printf_arg0, g_log_printf_arg1, cfg, level);
         }
     }
     ec_log_printf(1U, (const char *)STR_SANITY_CRLF);
@@ -944,7 +981,7 @@ void kbs_commit_key_event(void)
         g_kbs_db_col = (uint8_t)(g_kbs_row_col_curr & 0x07U);
     }
 
-    kbs_store_event_9e5a(&g_kbs_row_col_curr);
+    g_kbs_evt_row_col_arg = g_kbs_row_col_curr;
     kbs_log_key_event();
     g_kbs_row_col_curr = 0U;
     g_kbs_scan_state = 0U;
@@ -1011,9 +1048,9 @@ void fw_unpack_u32_fields(uint32_t word_a)
     g_ec_cmd_unpack_out_a[1] = (uint8_t)(g_ec_cmd_unpack_a >> 8);
     g_ec_cmd_unpack_out_a[0] = (uint8_t)(g_ec_cmd_unpack_a & 0xffU);
 
-    fw_unpack_init_89e6(g_ec_cmd_unpack_mode);
+    smfi_set_mode_flag(g_ec_cmd_unpack_mode);
     if (g_ec_cmd_unpack_mode == 1U) {
         ITE_SMFI_FLHCTRL3 = 0x00U;
     }
-    fw_unpack_finish_883a(0xc5a9U);
+    spi_rom_call_tramp(0xc5a9U);
 }

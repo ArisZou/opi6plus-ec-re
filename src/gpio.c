@@ -178,21 +178,140 @@ extern uint8_t pd_get_port1_attached(void);
 extern uint8_t pd_get_port2_attached(void);
 extern void pd_parse_src_pdo(uint8_t reg_addr);
 extern void delay_ms_busy(uint16_t ms);
-extern void pwr_trigger_warm_reboot(uint8_t arg0, uint8_t arg1);
+extern void pwm_set_duty_pct(uint8_t channel, uint8_t duty_pct);
 extern void ec_backup_regs_sync(uint32_t power_off_reason);
 extern void smfi_spi_bus_select_ext(void);
 extern void ext_flash_update_board_id(uint8_t cur_id, uint8_t flash_id, uint8_t method);
-extern void kbc_init_stage_a(void);
-extern void kbc_init_stage_b(void);
-extern void kbc_init_stage_c(void);
-extern void kbc_init_stage_d(void);
+extern void kbs_clear_kso_idle(void);
+extern void kbs_clear_kso_and_enable_irq(void);
+extern void kbc_scan_post_clear(void);
 extern void kbc_clear_buf_e0(void);
-extern void kbc_clear_irq_flags(void);
-extern void charger_secondary_poll(void);
-extern void charger_post_step_a8e8(void);
-extern void charger_pre_step_a900(void);
-extern void pwr_seq_step_d73c(void);
-extern void pwr_seq_step_d744(void);
+extern uint8_t i2c_master_cmd_xfer(uint8_t ch, uint8_t mode, uint8_t slave_addr);
+
+/* --- ITE IT5570E WUC descriptor table in BANK2 CODE space --- */
+#define WUC_DESC_BASE              0x64d1U /* stride 18: WUEMR(3), WUESR(3), INTC(3), MASK(1), IER(3), IER_MASK(1) */
+#define WUC_SCRATCH_FLAG           XDATA_REG(uint8_t, 0x9698)
+#define WUC_SCRATCH_MASK           XDATA_REG(uint8_t, 0x9699)
+
+static __xdata volatile uint8_t *wuc_desc_ptr(uint8_t wuc_id, uint8_t off)
+{
+    const __code uint8_t *entry = CODE_ARR(uint8_t, WUC_DESC_BASE) + (uint16_t)wuc_id * 18U + off;
+    uint16_t addr = (uint16_t)(((uint16_t)entry[1] << 8) | entry[2]);
+    return XDATA_ARR(uint8_t, addr);
+}
+
+/* --------------------------------------------------------------------------
+ * ite_wuc_enable_pin
+ * Original: bank2:90fa (143B)
+ * Configures edge sensitivity, clears pending status, and enables WUC/INTC.
+ * -------------------------------------------------------------------------- */
+void ite_wuc_enable_pin(uint8_t wuc_id, uint8_t edge_mode, uint8_t intc_en)
+{
+    const __code uint8_t *entry = CODE_ARR(uint8_t, WUC_DESC_BASE) + (uint16_t)wuc_id * 18U;
+    uint8_t pin_mask = entry[9];
+    uint8_t ier_mask = entry[16];
+    volatile __xdata uint8_t *wuemr = wuc_desc_ptr(wuc_id, 0U);
+    volatile __xdata uint8_t *wuesr = wuc_desc_ptr(wuc_id, 3U);
+    volatile __xdata uint8_t *intc_en_reg = wuc_desc_ptr(wuc_id, 6U);
+    volatile __xdata uint8_t *ier_reg = wuc_desc_ptr(wuc_id, 13U);
+
+    WUC_SCRATCH_FLAG = intc_en;
+    WUC_SCRATCH_MASK = ier_mask;
+
+    if (edge_mode == 1U) {
+        *wuemr |= pin_mask;
+    } else {
+        *wuemr &= (uint8_t)~pin_mask;
+    }
+
+    *wuesr = pin_mask;
+
+    if (intc_en != 0xffU) {
+        if (intc_en == 0U) {
+            *intc_en_reg |= pin_mask;
+        } else {
+            *intc_en_reg &= (uint8_t)~pin_mask;
+        }
+    }
+
+    *ier_reg |= ier_mask;
+}
+
+/* --------------------------------------------------------------------------
+ * charger_post_step_a8e8
+ * Original: bank0:a8e8 (12B)
+ * Clears charger scratch bytes 0x8312..0x8314.
+ * -------------------------------------------------------------------------- */
+void charger_post_step_a8e8(void)
+{
+    XDATA_REG(uint8_t, 0x8312) = 0U;
+    XDATA_REG(uint8_t, 0x8313) = 0U;
+    XDATA_REG(uint8_t, 0x8314) = 0U;
+}
+
+/* --------------------------------------------------------------------------
+ * charger_pre_step_a900
+ * Original: bank0:a900 (11B)
+ * Seeds SC8886 option register 0x8580..0x8581 to 0xe108.
+ * -------------------------------------------------------------------------- */
+void charger_pre_step_a900(void)
+{
+    XDATA_REG(uint8_t, 0x8580) = 0xe1U;
+    XDATA_REG(uint8_t, 0x8581) = 0x08U;
+}
+
+/* --------------------------------------------------------------------------
+ * pwr_seq_step_d73c / pwr_seq_step_d744
+ * Originals: bank0:d73c (8B), bank0:d744 (8B)
+ * Sets / clears bit 4 of GPIO port J (0x160a) during power sequence pulse D7.
+ * -------------------------------------------------------------------------- */
+void pwr_seq_step_d73c(void)
+{
+    ITE_GPIO_GPDRJ |= 0x10U;
+}
+
+void pwr_seq_step_d744(void)
+{
+    ITE_GPIO_GPDRJ &= (uint8_t)~0x10U;
+}
+
+/* --------------------------------------------------------------------------
+ * charger_secondary_poll
+ * Original: bank0:a3dc (149B)
+ * Polls secondary charger status/current registers over I2C channel 4.
+ * -------------------------------------------------------------------------- */
+void charger_secondary_poll(void)
+{
+    uint8_t state = XDATA_REG(uint8_t, 0x8480);
+    uint8_t cnt = XDATA_REG(uint8_t, 0x8481);
+
+    if ((state & 0x01U) == 0U) {
+        if (cnt >= 15U) {
+            XDATA_REG(uint8_t, 0x8481) = 0U;
+            state |= 0x01U;
+            XDATA_REG(uint8_t, 0x8480) = state;
+            if (XDATA_REG(uint16_t, 0x8594) == 0U) {
+                XDATA_REG(uint8_t, 0x8480) = 0U;
+                return;
+            }
+        }
+        g_i2c_xfer_hdr_byte = 0x12U;
+        g_i2c_xfer_data_hi = 0x3aU;
+        g_i2c_xfer_data_lo = 0x12U;
+    } else {
+        if (cnt >= 9U) {
+            XDATA_REG(uint8_t, 0x8481) = 0U;
+            XDATA_REG(uint8_t, 0x8480) = (uint8_t)(state | 0x02U);
+        }
+        g_i2c_xfer_hdr_byte = 0x4eU;
+        g_i2c_xfer_data_hi = 0x3aU;
+        g_i2c_xfer_data_lo = 0x4eU;
+    }
+    g_i2c_xfer_pad = 0U;
+
+    (void)i2c_master_cmd_xfer(CHARGER_I2C_CH, 0x04U, CHARGER_I2C_ADDR_W);
+    XDATA_REG(uint8_t, 0x8481) = (uint8_t)(XDATA_REG(uint8_t, 0x8481) + 1U);
+}
 
 typedef void (*smbus_cb_fn_t)(void);
 
@@ -617,7 +736,7 @@ void gpio_poll_port_d_prochot_rst(void)
                 delay_ms_busy(1000U);
                 if ((ITE_GPIO_GPDRB & 0x20U) == 0U && (ITE_GPIO_GPDRH & 0x01U) == 0U) {
                     ec_log_printf(1U, FMT_WARM_REBOOT);
-                    pwr_trigger_warm_reboot(0U, 0U);
+                    pwm_set_duty_pct(0U, 0U);
                     g_pd_active_flags_18 = (uint8_t)(g_pd_active_flags_18 & 0xfbU);
                 }
             }
@@ -1117,10 +1236,10 @@ void kbc_init_masks_a1f8(void) /* Original: BANK0::a1f8 (21 bytes) */
     g_kbc_mask_0029[1] = 0x7bU;
 }
 
-void kbc_subsystem_init_987c(void) /* Original: BANK0::987c (51 bytes) */
+void kbc_subsystem_init_987c(void) /* Original: BANK0::987c (51 bytes; range 2 at 0x9e36) */
 {
     gpio_check_gpcrc_alt_pu();
-    kbc_init_stage_a();
+    kbs_clear_kso_idle();
     kbc_init_masks_a1f8();
     kbc_clear_state_0026();
     g_kbc_flag_4d = 0U;
@@ -1129,10 +1248,13 @@ void kbc_subsystem_init_987c(void) /* Original: BANK0::987c (51 bytes) */
     kbc_noop_8e8d();
     kbc_clear_iram_and_xram();
     kbc_init_reload_regs();
-    kbc_init_stage_b();
-    kbc_init_stage_c();
+    kbs_clear_kso_and_enable_irq();
+    kbc_scan_post_clear();
     kbc_clear_buf_e0();
-    kbc_init_stage_d();
+    /* Range 2 (bank0:9e36..9e3f): reset debounce coordinates/timer */
+    *(__idata volatile uint8_t *)0x62 = 0xffU;
+    *(__idata volatile uint8_t *)0x63 = 0xffU;
+    *(__idata volatile uint8_t *)0x64 = 0U;
 }
 
 /* ==========================================================================

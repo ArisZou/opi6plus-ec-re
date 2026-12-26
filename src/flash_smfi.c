@@ -63,15 +63,75 @@ SBIT_AT(SBIT_ET1, 0xab); /* IE.3 */
 
 /* --- External subsystem declarations --- */
 extern void ec_log_printf(uint8_t enable, const char *fmt, ...);
-extern void smfi_ram_exec_trampoline(uint16_t fn_addr);
-extern void smfi_tramp_write_status(uint8_t val);
-extern void smfi_tramp_read_jedec_id(void);
-extern void smfi_tramp_write_enable(void);
-extern void smfi_tramp_read_256(uint16_t buf_addr, uint8_t a_hi, uint8_t a_mid, uint8_t a_lo);
-extern void smfi_tramp_prog_256(uint16_t buf_addr, uint8_t a_hi, uint8_t a_mid, uint8_t a_lo);
-extern void smfi_tramp_write_disable_wait(void);
-extern void smfi_set_mode_flag(uint8_t mode);
-extern void smfi_hram_enable_post(void);
+extern void spi_rom_call_tramp(uint16_t fn_addr);
+extern void spi_flash_prep_8874(uint8_t flag);
+extern void spi_flash_enter_892e(void);
+extern void spi_flash_exit_8936(void);
+
+/* --- SMFI / SPI ROM trampoline helpers --- */
+#define SMFI_TRAMP_MODE_REG       XDATA_REG(uint8_t, 0x009f)
+#define SMFI_TRAMP_BUF_PTR        XDATA_REG(uint16_t, 0x009b)
+#define SMFI_TRAMP_ADDR_HI        XDATA_REG(uint8_t, 0x0095)
+#define SMFI_TRAMP_ADDR_MID       XDATA_REG(uint8_t, 0x0096)
+#define SMFI_TRAMP_ADDR_LO        XDATA_REG(uint8_t, 0x0097)
+
+/* --------------------------------------------------------------------------
+ * smfi_set_mode_flag
+ * Original: bank0:89e6 (17B)
+ * Selects external (0x0f) or internal (0x4f) SPI flash mode at XDATA 0x009f.
+ * -------------------------------------------------------------------------- */
+void smfi_set_mode_flag(uint8_t mode)
+{
+    SMFI_TRAMP_MODE_REG = (mode == 0U) ? 0x4fU : 0x0fU;
+}
+
+/* --------------------------------------------------------------------------
+ * smfi_hram_enable_post
+ * Original: bank0:f055 (8B)
+ * Sets bit 2 of ITE_SMFI_1020 after HRAM window initialization.
+ * -------------------------------------------------------------------------- */
+void smfi_hram_enable_post(void)
+{
+    XDATA_REG(uint8_t, 0x1020) |= 0x04U;
+}
+
+/* --------------------------------------------------------------------------
+ * smfi_tramp_read_jedec_id
+ * Original: bank0:8889 (8B)
+ * Invokes ROM JEDEC ID read handler 0x80f1.
+ * -------------------------------------------------------------------------- */
+void smfi_tramp_read_jedec_id(void)
+{
+    spi_rom_call_tramp(0x80f1U);
+}
+
+/* --------------------------------------------------------------------------
+ * smfi_tramp_prog_256
+ * Original: bank0:88e2 (38B)
+ * Programs 256 bytes from `buf_addr` via ROM handler 0x8781.
+ * -------------------------------------------------------------------------- */
+void smfi_tramp_prog_256(uint16_t buf_addr, uint8_t a_hi, uint8_t a_mid, uint8_t a_lo)
+{
+    SMFI_TRAMP_BUF_PTR  = buf_addr;
+    SMFI_TRAMP_ADDR_HI  = a_hi;
+    SMFI_TRAMP_ADDR_MID = a_mid;
+    SMFI_TRAMP_ADDR_LO  = a_lo;
+    spi_rom_call_tramp(0x8781U);
+}
+
+/* --------------------------------------------------------------------------
+ * smfi_tramp_read_256
+ * Original: bank0:8908 (38B)
+ * Reads 256 bytes into `buf_addr` via ROM handler 0x8788.
+ * -------------------------------------------------------------------------- */
+void smfi_tramp_read_256(uint16_t buf_addr, uint8_t a_hi, uint8_t a_mid, uint8_t a_lo)
+{
+    SMFI_TRAMP_BUF_PTR  = buf_addr;
+    SMFI_TRAMP_ADDR_HI  = a_hi;
+    SMFI_TRAMP_ADDR_MID = a_mid;
+    SMFI_TRAMP_ADDR_LO  = a_lo;
+    spi_rom_call_tramp(0x8788U);
+}
 
 /* --- ROM format strings (COMMON 0x5901..0x5a5c) --- */
 #define FMT_FLASH_ID              CODE_ARR(char, 0x5901) /* "Flash ID:%bx %bx %bx.\n" */
@@ -636,7 +696,7 @@ void smfi_flash_verify_range(uint32_t start_addr)
     if (g_flash_arg_mode == 1U) {
         ITE_SMFI_FLHCTRL3 = 0x00U;
     }
-    smfi_ram_exec_trampoline(0xc4a4U);
+    spi_rom_call_tramp(0xc4a4U);
 }
 
 /* --------------------------------------------------------------------------
@@ -1028,10 +1088,10 @@ static void ext_flash_program_byte_seq(uint32_t addr, uint8_t value)
     g_flash_page_buf[0] = value;
 
     g_flash_dbg_stage = 1U;
-    smfi_tramp_write_status(0U);
+    spi_flash_prep_8874(0U);
 
     g_flash_dbg_stage = 2U;
-    smfi_tramp_write_enable();
+    spi_flash_enter_892e();
 
     g_flash_dbg_stage = 3U;
     smfi_tramp_prog_256(0x8200U,
@@ -1040,7 +1100,7 @@ static void ext_flash_program_byte_seq(uint32_t addr, uint8_t value)
                         (uint8_t)addr);
 
     g_flash_dbg_stage = 4U;
-    smfi_tramp_write_disable_wait();
+    spi_flash_exit_8936();
 
     g_flash_dbg_stage = 9U;
 }

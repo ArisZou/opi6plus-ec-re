@@ -86,9 +86,10 @@
 
 /* --- External subsystem declarations --- */
 extern void ec_log_printf(uint8_t enable, const char *fmt, ...);
-extern void ite_ec2i_or_cfg_8050(uint8_t mask);
-extern uint8_t i2c_master_cmd_xfer_1ecc(uint8_t ch, uint8_t mode, uint8_t reg, uint8_t *buf);
-extern void tsl_set_backlight_level(uint8_t mode, uint8_t pct);
+extern void adc_channels_enable_mask(uint8_t mask);
+extern uint8_t i2c_ch5_write_byte(uint8_t reg, uint8_t value);
+extern uint8_t i2c_ch5_read_byte(uint8_t reg, __xdata uint8_t *out_val);
+extern void pwm_set_duty_pct(uint8_t channel, uint8_t duty_pct);
 
 /* --------------------------------------------------------------------------
  * adc_read_raw_channel
@@ -156,12 +157,12 @@ void adc_hw_chip_setup(void)
 void ite_adc_init(void)
 {
     adc_hw_reset_pulse();
-    ite_ec2i_or_cfg_8050(0x01U);
-    ite_ec2i_or_cfg_8050(0x02U);
-    ite_ec2i_or_cfg_8050(0x04U);
-    ite_ec2i_or_cfg_8050(0x08U);
-    ite_ec2i_or_cfg_8050(0x10U);
-    ite_ec2i_or_cfg_8050(0x20U);
+    adc_channels_enable_mask(0x01U);
+    adc_channels_enable_mask(0x02U);
+    adc_channels_enable_mask(0x04U);
+    adc_channels_enable_mask(0x08U);
+    adc_channels_enable_mask(0x10U);
+    adc_channels_enable_mask(0x20U);
     ITE_ADC_CH_ENABLE |= 0x3fU;
 }
 
@@ -248,11 +249,9 @@ uint8_t tsl_update_bits(uint8_t reg, uint8_t value, uint8_t mask)
     g_tsl_reg_buf = 0U;
     g_tsl_i2c_err = 0U;
 
-    g_tsl_i2c_err = (uint8_t)(g_tsl_i2c_err +
-                              i2c_master_cmd_xfer_1ecc(5U, 0x08U, reg, &g_tsl_reg_buf));
+    g_tsl_i2c_err = (uint8_t)(g_tsl_i2c_err + i2c_ch5_read_byte(reg, &g_tsl_reg_buf));
     g_tsl_reg_buf = (uint8_t)((g_tsl_reg_buf & (uint8_t)~mask) | value);
-    g_tsl_i2c_err = (uint8_t)(g_tsl_i2c_err +
-                              i2c_master_cmd_xfer_1ecc(5U, 0x88U, reg, &g_tsl_reg_buf));
+    g_tsl_i2c_err = (uint8_t)(g_tsl_i2c_err + i2c_ch5_write_byte(reg, g_tsl_reg_buf));
     return (g_tsl_i2c_err == 2U) ? 1U : 0U;
 }
 
@@ -263,7 +262,7 @@ uint8_t tsl_update_bits(uint8_t reg, uint8_t value, uint8_t mask)
  * -------------------------------------------------------------------------- */
 uint8_t tsl_check_revid(void)
 {
-    i2c_master_cmd_xfer_1ecc(5U, 0x08U, 0x91U, &g_tsl_revid);
+    (void)i2c_ch5_read_byte(0x91U, &g_tsl_revid);
     ec_log_printf(1U, FMT_TSL_REVID, g_tsl_revid,
                   (g_tsl_revid == 0x61U) ? STR_TSL_OK : STR_TSL_FAIL);
     return g_tsl_revid;
@@ -278,8 +277,8 @@ uint16_t tsl_read_visdata(void)
 {
     int16_t vis;
 
-    i2c_master_cmd_xfer_1ecc(5U, 0x08U, 0x95U, &g_tsl_vis_hi);
-    i2c_master_cmd_xfer_1ecc(5U, 0x08U, 0x94U, &g_tsl_vis_lo);
+    (void)i2c_ch5_read_byte(0x95U, &g_tsl_vis_hi);
+    (void)i2c_ch5_read_byte(0x94U, &g_tsl_vis_lo);
     ec_log_printf(1U, FMT_TSL_VIS, g_tsl_vis_hi, g_tsl_vis_lo);
 
     vis = (int16_t)(((uint16_t)g_tsl_vis_hi << 8) | g_tsl_vis_lo);
@@ -294,8 +293,8 @@ uint16_t tsl_read_visdata(void)
  * -------------------------------------------------------------------------- */
 uint16_t tsl_read_irdata(void)
 {
-    i2c_master_cmd_xfer_1ecc(5U, 0x08U, 0x97U, &g_tsl_ir_hi);
-    i2c_master_cmd_xfer_1ecc(5U, 0x08U, 0x96U, &g_tsl_ir_lo);
+    (void)i2c_ch5_read_byte(0x97U, &g_tsl_ir_hi);
+    (void)i2c_ch5_read_byte(0x96U, &g_tsl_ir_lo);
     return (uint16_t)(((uint16_t)g_tsl_ir_hi << 8) | g_tsl_ir_lo);
 }
 
@@ -306,7 +305,7 @@ uint16_t tsl_read_irdata(void)
  * -------------------------------------------------------------------------- */
 uint8_t tsl_read_status(void)
 {
-    i2c_master_cmd_xfer_1ecc(5U, 0x08U, 0x93U, &g_tsl_status);
+    (void)i2c_ch5_read_byte(0x93U, &g_tsl_status);
     ec_log_printf(1U, FMT_TSL_STATUS, g_tsl_status);
     return g_tsl_status;
 }
@@ -318,15 +317,10 @@ uint8_t tsl_read_status(void)
  * -------------------------------------------------------------------------- */
 uint8_t tsl_init_sensor(void)
 {
-    uint8_t val;
-
     (void)tsl_check_revid();
-    val = 0x00U;
-    i2c_master_cmd_xfer_1ecc(5U, 0x88U, 0xd6U, &val);
-    val = 0x03U;
-    i2c_master_cmd_xfer_1ecc(5U, 0x88U, 0x8cU, &val);
-    val = 0x03U;
-    i2c_master_cmd_xfer_1ecc(5U, 0x88U, 0x80U, &val);
+    (void)i2c_ch5_write_byte(0xd6U, 0x00U);
+    (void)i2c_ch5_write_byte(0x8cU, 0x03U);
+    (void)i2c_ch5_write_byte(0x80U, 0x03U);
     (void)tsl_update_bits(0xabU, 0x80U, 0x80U);
     return tsl_read_status();
 }
@@ -339,7 +333,7 @@ uint8_t tsl_init_sensor(void)
 void tsl_dump_regs_84_86(void)
 {
     for (g_tsl_dump_reg = 0x84U; g_tsl_dump_reg < 0x87U; g_tsl_dump_reg++) {
-        i2c_master_cmd_xfer_1ecc(5U, 0x08U, g_tsl_dump_reg, &g_tsl_dump_val);
+        (void)i2c_ch5_read_byte(g_tsl_dump_reg, &g_tsl_dump_val);
     }
 }
 
@@ -350,29 +344,28 @@ void tsl_dump_regs_84_86(void)
  * -------------------------------------------------------------------------- */
 uint8_t tsl_read_and_update(void)
 {
-    uint8_t val;
     uint16_t vis = tsl_read_visdata();
 
     g_tsl_vis_cache = vis;
     if (vis >= 0x20U) {
-        val = 0x10U; i2c_master_cmd_xfer_1ecc(5U, 0x88U, 0x84U, &val);
-        val = 0x00U; i2c_master_cmd_xfer_1ecc(5U, 0x88U, 0x85U, &val);
-        val = 0xffU; i2c_master_cmd_xfer_1ecc(5U, 0x88U, 0x86U, &val);
-        val = 0xffU; i2c_master_cmd_xfer_1ecc(5U, 0x88U, 0x87U, &val);
+        (void)i2c_ch5_write_byte(0x84U, 0x10U);
+        (void)i2c_ch5_write_byte(0x85U, 0x00U);
+        (void)i2c_ch5_write_byte(0x86U, 0xffU);
+        (void)i2c_ch5_write_byte(0x87U, 0xffU);
     } else if (vis < 0x10U) {
-        val = 0x00U; i2c_master_cmd_xfer_1ecc(5U, 0x88U, 0x84U, &val);
-        val = 0x00U; i2c_master_cmd_xfer_1ecc(5U, 0x88U, 0x85U, &val);
-        val = 0x10U; i2c_master_cmd_xfer_1ecc(5U, 0x88U, 0x86U, &val);
-        val = 0x00U; i2c_master_cmd_xfer_1ecc(5U, 0x88U, 0x87U, &val);
+        (void)i2c_ch5_write_byte(0x84U, 0x00U);
+        (void)i2c_ch5_write_byte(0x85U, 0x00U);
+        (void)i2c_ch5_write_byte(0x86U, 0x10U);
+        (void)i2c_ch5_write_byte(0x87U, 0x00U);
     } else {
-        val = 0x10U; i2c_master_cmd_xfer_1ecc(5U, 0x88U, 0x84U, &val);
-        val = 0x00U; i2c_master_cmd_xfer_1ecc(5U, 0x88U, 0x85U, &val);
-        val = 0x20U; i2c_master_cmd_xfer_1ecc(5U, 0x88U, 0x86U, &val);
-        val = 0x00U; i2c_master_cmd_xfer_1ecc(5U, 0x88U, 0x87U, &val);
+        (void)i2c_ch5_write_byte(0x84U, 0x10U);
+        (void)i2c_ch5_write_byte(0x85U, 0x00U);
+        (void)i2c_ch5_write_byte(0x86U, 0x20U);
+        (void)i2c_ch5_write_byte(0x87U, 0x00U);
     }
 
     tsl_dump_regs_84_86();
-    tsl_set_backlight_level(0U, (vis >= 0x20U) ? 0U : 100U);
+    pwm_set_duty_pct(0U, (vis >= 0x20U) ? 0U : 100U);
     return tsl_read_status();
 }
 
@@ -385,5 +378,5 @@ void tsl_poll_ir_and_vis(void)
 {
     (void)tsl_read_irdata();
     (void)tsl_read_visdata();
-    tsl_set_backlight_level(0U, 0U);
+    pwm_set_duty_pct(0U, 0U);
 }

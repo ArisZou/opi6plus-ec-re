@@ -17,6 +17,7 @@
  */
 
 #include <stdarg.h>
+#include <stdio.h>
 #include "sdcc_compat.h"
 #include "it5570_mmio.h"
 #include "ec_globals.h"
@@ -57,33 +58,97 @@ SBIT_AT(SBIT_TI,  0x99); /* SCON.1 */
 #define SANITY_CMD_BUF_LEN        7U
 
 /* --- External subsystem declarations --- */
-extern int ec_printf_dispatch(char *out_buf, const char *fmt, va_list ap);
-extern void ec_uart2_post_init(uint8_t arg0, uint8_t arg1);
 extern void gpio_poll_port_j_alw_pg(void);
 extern void os_host_cmd_handler(void);
 extern void sanity_cmd_handler(void);
-extern void main_loop_resume_hook(void);
 extern void kbc_periodic_poll(void);
 extern void hid_log_packet(void);
 extern uint8_t kbc_read_status_byte(void);
 extern void kbc_dispatch_pending_byte(uint8_t val);
 extern void kbc_timer_tick_handler(void);
-extern void main_loop_hook_a030(void);
+extern void smfi_spi_flash_update_wait(void);
 extern void main_loop_hook_a033(void);
 extern void main_loop_hook_a037(void);
 extern void tick_pre_hook_9f61(void);
-extern void tick_sub_dispatch_9fdf(uint8_t tick_idx);
+extern void smbus_poll_channel_advance(uint8_t arg);
 extern void tick_even_preamble_9fec(void);
-extern void tick_phase2_handler(void);
+extern void charger_budget_and_rate_update(void);
 extern void tick_phase4_handler(void);
 extern void tick_phase6_handler(void);
-extern void tick_phase8_odd_handler(void);
+extern void ec_state_flag_tick(void);
 extern void tick_phase8_even_handler(void);
 extern void tick_odd_handler_9f60(void);
 extern void tick_outer_handler_a021(void);
 extern void tick_outer_case2_a022(void);
 extern void tick_outer_case4_a024(void);
 extern void tick_hid_hook_9fea(void);
+
+/* --------------------------------------------------------------------------
+ * ec_printf_dispatch
+ * Original: common:7e24 (74B; Keil C51 runtime helper)
+ * SDCC 4.6.0 wrapper backed by standard library vsprintf().
+ * -------------------------------------------------------------------------- */
+int ec_printf_dispatch(char *out_buf, const char *fmt, va_list ap)
+{
+    return vsprintf(out_buf, fmt, ap);
+}
+
+/* --------------------------------------------------------------------------
+ * ec_uart2_post_init
+ * Original: bank2:8fff (90B)
+ * Configures GPIO pin direction/open-drain/pull via descriptor table 0x63ec.
+ * -------------------------------------------------------------------------- */
+#define GPIO_DESC_BASE_63EC        0x63ecU /* stride 12: [0]ALT, [3]OUT, [6]GPDR, [9]GPOT */
+#define GPIO_DESC_FLAG_9698        XDATA_REG(uint8_t, 0x9698)
+
+static __xdata volatile uint8_t *gpio_desc_63ec_ptr(uint8_t port, uint8_t off)
+{
+    const __code uint8_t *entry = CODE_ARR(uint8_t, GPIO_DESC_BASE_63EC) + (uint16_t)port * 12U + off;
+    uint16_t addr = (uint16_t)(((uint16_t)entry[1] << 8) | entry[2]);
+    return XDATA_ARR(uint8_t, addr);
+}
+
+void ec_uart2_post_init(uint8_t arg0, uint8_t arg1)
+{
+    uint8_t port;
+    uint8_t bit;
+    volatile __xdata uint8_t *reg;
+
+    GPIO_DESC_FLAG_9698 = arg1;
+    if (arg0 >= 0x97U) {
+        return;
+    }
+
+    port = (uint8_t)(arg0 >> 3);
+    bit = (uint8_t)(1U << (arg0 & 0x07U));
+
+    reg = gpio_desc_63ec_ptr(port, 6U);
+    if ((arg1 & 0x80U) != 0U) {
+        *reg |= bit;
+    } else {
+        *reg &= (uint8_t)~bit;
+    }
+
+    reg = gpio_desc_63ec_ptr(port, 9U);
+    if ((arg1 & 0x01U) != 0U) {
+        *reg |= bit;
+    } else {
+        *reg &= (uint8_t)~bit;
+    }
+
+    reg = gpio_desc_63ec_ptr(port, 3U);
+    *reg = (uint8_t)(*gpio_desc_63ec_ptr(port, 0U) | bit);
+}
+
+/* --------------------------------------------------------------------------
+ * main_loop_resume_hook
+ * Original: bank0:9848 (7B)
+ * Clears bit 7 of IRAM byte 0xb0 on main-loop resume flag.
+ * -------------------------------------------------------------------------- */
+void main_loop_resume_hook(void)
+{
+    *(__idata volatile uint8_t *)0xb0 &= (uint8_t)~0x80U;
+}
 
 /* --- Shared ROM format strings referenced by ec_main_loop_dispatch --- */
 #define FMT_UART2_IRQ_TRIG        CODE_ARR(char, 0x1cee) /* "Uart2 interrupt trigger.\n" */
@@ -418,7 +483,7 @@ void gpio_gpf4_clear_after_read(__xdata volatile uint8_t *out_status)
 void periodic_pre_tick_hook(void)
 {
     tick_pre_hook_9f61();
-    tick_sub_dispatch_9fdf(g_tick_div10);
+    smbus_poll_channel_advance(g_tick_div10);
 }
 
 /* --------------------------------------------------------------------------
@@ -468,7 +533,7 @@ void periodic_1ms_subtask(uint8_t skip_sub)
     tick_even_preamble_9fec();
     switch (g_tick_phase) {
     case 2U:
-        tick_phase2_handler();
+        charger_budget_and_rate_update();
         break;
     case 4U:
         tick_phase4_handler();
@@ -479,7 +544,7 @@ void periodic_1ms_subtask(uint8_t skip_sub)
     case 8U:
         g_tick_toggle++;
         if ((g_tick_toggle & 1U) != 0U) {
-            tick_phase8_odd_handler();
+            ec_state_flag_tick();
         } else {
             tick_phase8_even_handler();
         }
@@ -606,7 +671,7 @@ void ec_main_loop_dispatch(void)
         }
         if ((g_tmr_shared_bits_hi & 0x40U) != 0U) { /* bit 0x3e */
             g_tmr_shared_bits_hi &= (uint8_t)~0x40U;
-            main_loop_hook_a030();
+            smfi_spi_flash_update_wait();
         }
         if ((g_tmr_shared_bits_hi & 0x80U) != 0U) { /* bit 0x3f */
             g_tmr_shared_bits_hi &= (uint8_t)~0x80U;

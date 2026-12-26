@@ -20,39 +20,40 @@
 extern void ec_log_printf(uint8_t enable, const char *fmt, ...);
 extern void disable_global_irqs(void);
 extern void enable_global_irqs(void);
-extern void delay_ms(uint16_t ms);
+extern void timer1_delay_ms(uint16_t ms);
+extern void busy_wait_nop_loops(uint16_t loops);
 
 extern void ite_wuc_enable_pin(uint8_t pin_idx, uint8_t edge_mode, uint8_t intc_en);
-extern void ite_smbus_bus_init(uint8_t channel, uint8_t mode, uint8_t irq_en);
+extern void smbus_slave_ab_init(uint8_t sub_a, uint8_t sub_b, uint8_t addr_arg);
 extern void ite_intc_init(void);
 extern void ite_adc_init(void);
 extern void fan0_pwm_init(void);
 extern void fan1_pwm_init(void);
 extern void fan_control_update(void);
-extern void gpio_init_all(void);
+extern void gpio_config_gcr_mux_cbc9(void);
 extern void charger_sc8886_init(void);
 extern void pd_init_port(uint8_t port_addr);
 extern void bat_poll_status_and_protect(void);
 extern void bat_refresh_static_info(void);
-extern uint8_t bat_read_soc_pct(void);
+extern uint8_t bat_read_rsoc(void);
 extern uint8_t rPMIC15475_byte(uint8_t reg, uint8_t *out_val);
 extern uint8_t rPMIC25475_byte(uint8_t reg, uint8_t *out_val);
 extern void charge_mode_periodic(void);
 extern void timer2_hw_stop(void);
 extern void ite_etwd_watchdog_init(uint32_t timeout_ms);
-extern void smfi_backup_access_en(uint8_t enable);
+extern void smfi_set_mode_flag(uint8_t mode);
 extern uint8_t flash_backup_read_byte(uint8_t bank, uint8_t mid, uint8_t low);
 extern void flash_backup_write_byte(uint8_t bank, uint8_t mid, uint8_t low, uint8_t val);
 extern uint8_t flash_backup_erase_sector(uint8_t bank, uint8_t mid, uint8_t low);
 extern void early_boot_state_init(void);
-extern void early_boot_mode_config(uint8_t mode);
 extern void OS_WGPIO(uint8_t pin_id, uint8_t value);
-extern void pmic_set_suspend_rail(uint8_t rail_id, uint8_t duty_pct);
-extern uint8_t bat_get_soc_from_reading(uint16_t raw_val);
+extern void pwm_set_duty_pct(uint8_t channel, uint8_t duty_pct);
+extern uint16_t swap_u16_bytes(uint16_t val);
 
 /* --- Forward declarations (within power.c) --- */
 void cix_function_init(void);
 void led_blink_update(void);
+void power_set_fw_version_bytes(void);
 
 /* --- Subsystem constants --- */
 #define INIT_GPIO_TBL_LEN          107U  /* 0x6b */
@@ -186,7 +187,8 @@ void power_early_hw_init(void)
     power_sys_regs_init_table();
     power_smbus_regs_init_a();
     power_early_clear_state();
-    early_boot_mode_config(g_boot_mode_flag);
+    (void)g_boot_mode_flag;
+    power_set_fw_version_bytes();
     g_sys_power_state = PWR_STATE_G3PP;
     cix_function_init();
 }
@@ -258,13 +260,13 @@ void cix_function_init(void)
     g_ec_version_tag[1] = '.';
     g_ec_version_tag[2] = '1';
 
-    ite_smbus_bus_init(0U, 1U, 0x3aU);
+    smbus_slave_ab_init(0U, 1U, 0x3aU);
     ite_intc_init();
     ite_adc_init();
     fan0_pwm_init();
     fan1_pwm_init();
     power_wuc_pins_init();
-    gpio_init_all();
+    gpio_config_gcr_mux_cbc9();
     charger_sc8886_init();
     pd_init_port(0xceU);
     pd_init_port(0xd0U);
@@ -337,7 +339,7 @@ uint8_t dc_power_on_check(void)
 {
     if (g_backup_auto_pwr_on == 1U) {
         ITE_GPIO_GPDRJ |= GPDRJ_DC_CHK_BIT4;
-        delay_ms(100U);
+        busy_wait_nop_loops(100U);
         ITE_GPIO_GPDRJ &= (uint8_t)~GPDRJ_DC_CHK_BIT4;
         g_pwr_seq_stage = 0x30U;
         return 1U;
@@ -345,7 +347,7 @@ uint8_t dc_power_on_check(void)
 
     if ((ITE_GPIO_GPDRB & GPDRB_PWR_BTN_N) == 0U) {
         timer2_hw_stop();
-        delay_ms(200U);
+        busy_wait_nop_loops(200U);
         if ((ITE_GPIO_GPDRB & GPDRB_PWR_BTN_N) == 0U) {
             return 0U;
         }
@@ -478,14 +480,14 @@ void check_power_on_reason(void)
 
     if (reason == PWR_REASON_DC) {
         while (((ITE_GPIO_GPDRB & GPDRB_AC_IN_N) == 0U) &&
-               (bat_read_soc_pct() < 5U)) {
+               (bat_read_rsoc() < 5U)) {
             if ((ITE_GPIO_GPDRA & GPDRA_CHG_LED_BIT3) != 0U) {
                 ITE_GPIO_GPDRA &= (uint8_t)~GPDRA_CHG_LED_BIT3;
             } else {
                 ITE_GPIO_GPDRA |= GPDRA_CHG_LED_BIT3;
             }
-            delay_ms(500U);
-            ec_log_printf(1U, "DC only mode, power on soc:%bd less than 5%.\n", bat_read_soc_pct());
+            timer1_delay_ms(500U);
+            ec_log_printf(1U, "DC only mode, power on soc:%bd less than 5%.\n", bat_read_rsoc());
         }
     }
 
@@ -530,7 +532,7 @@ void OS_Suspend(uint8_t prev_state)
 {
     OS_WGPIO(0xcdU, 0U);
     OS_WGPIO(0xd6U, 0U);
-    pmic_set_suspend_rail(0U, 0U);
+    pwm_set_duty_pct(0U, 0U);
     if (g_sys_power_state == PWR_STATE_SD) {
         g_pwr_flags &= (uint8_t)~PWR_FLAG_STR_ACTIVE;
     }
@@ -546,7 +548,7 @@ void OS_Suspend(uint8_t prev_state)
 void OS_Resume(uint8_t prev_state)
 {
     if ((prev_state == PWR_STATE_STR) && ((g_pwr_flags & PWR_FLAG_STR_ACTIVE) != 0U)) {
-        pmic_set_suspend_rail(0U, 100U);
+        pwm_set_duty_pct(0U, 100U);
     }
 
     if ((prev_state == PWR_STATE_STR) || (prev_state == PWR_STATE_SD)) {
@@ -661,7 +663,7 @@ void led_blink_update(void)
     if ((ITE_GPIO_GPDRB & GPDRB_DC_IN_N) != 0U) {
         led_on = 1U;
     } else if ((ITE_GPIO_GPDRB & GPDRB_AC_IN_N) == 0U) {
-        if ((bat_get_soc_from_reading(g_bat_soc_cache) < 100U) &&
+        if (((swap_u16_bytes(g_bat_soc_cache) & 0x0040U) == 0U) &&
             ((ITE_GPIO_GPDRA & GPDRA_CHG_LED_BIT3) != 0U)) {
             led_on = 1U;
         }
@@ -755,12 +757,12 @@ void ec_write_backup_reg(void)
 void ec_backup_regs_sync(uint32_t power_off_reason)
 {
     disable_global_irqs();
-    smfi_backup_access_en(0U);
+    smfi_set_mode_flag(0U);
     ec_read_backup_regs();
     flash_backup_erase_sector(BACKUP_FLASH_ADDR_HI, BACKUP_FLASH_ADDR_MID, 0x00U);
     g_backup_pwr_off_reason = power_off_reason;
     ec_write_backup_reg();
-    smfi_backup_access_en(1U);
+    smfi_set_mode_flag(1U);
     enable_global_irqs();
 }
 
@@ -782,11 +784,11 @@ uint32_t ec_backup_get_power_off_reason(void)
 void ec_backup_set_auto_pwr_on(uint8_t enable)
 {
     disable_global_irqs();
-    smfi_backup_access_en(0U);
+    smfi_set_mode_flag(0U);
     ec_read_backup_regs();
     flash_backup_erase_sector(BACKUP_FLASH_ADDR_HI, BACKUP_FLASH_ADDR_MID, 0x00U);
     g_backup_auto_pwr_on = enable;
     ec_write_backup_reg();
-    smfi_backup_access_en(1U);
+    smfi_set_mode_flag(1U);
     enable_global_irqs();
 }

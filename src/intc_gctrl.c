@@ -47,7 +47,7 @@ SBIT_AT(SBIT_EA,  0xaf); /* IE.7 */
 #define PWR_BTN_DEBOUNCE_LOOPS    200U
 
 /* --- External subsystem declarations --- */
-extern void delay_loops(uint16_t count);
+extern void busy_wait_nop_loops(uint16_t loops);
 extern void ps2_ch1_irq_handler(void);
 extern void ps2_ch2_irq_handler(void);
 extern void ps2_ch3_irq_handler(void);
@@ -438,7 +438,7 @@ void wuc9_bit7_pwr_btn_handler(void)
         if ((ITE_GPIO_GPDRB & 0x08U) != 0U) {
             ITE_GPIO_GPDRJ = (uint8_t)(ITE_GPIO_GPDRJ & 0xefU);
         } else {
-            delay_loops(PWR_BTN_DEBOUNCE_LOOPS);
+            busy_wait_nop_loops(PWR_BTN_DEBOUNCE_LOOPS);
             if ((ITE_GPIO_GPDRB & 0x08U) == 0U) {
                 ITE_GPIO_GPDRJ = (uint8_t)(ITE_GPIO_GPDRJ | 0x10U);
             }

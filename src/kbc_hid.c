@@ -122,21 +122,183 @@
 extern void ec_log_printf(uint8_t enable, const char *fmt, ...);
 extern void kbs_debounce_step(void);                 /* bank0:968a (in host_cmd.c) */
 extern uint8_t ps2_translate_scancode(uint8_t code); /* common:14cf (in fan_thermal.c) */
-extern void kbs_scan_prep_8ff3(void);                /* bank0:8ff3 (unclassified_bank0) */
-extern uint8_t kbs_get_col_idx_9e6d(void);           /* bank0:9e6d (unclassified_bank0) */
-extern void kbs_set_col_9e79(void);                  /* bank0:9e79 (unclassified_bank0) */
-extern uint8_t kbs_read_key_code_9f12(void);         /* bank0:9f12 (unclassified_bank0) */
-extern void kbs_ext_debounce_step(void);             /* bank0:9c34 (unclassified_bank0) */
-extern void kbc_scan_idle_hook(void);                /* bank0:8ccf (unclassified_bank0) */
-extern void kbc_scan_post_clear(void);               /* bank0:9f1c (unclassified_bank0) */
-extern uint8_t kbc_status_flag_8feb(void);           /* bank0:8feb (unclassified_bank0) */
-extern void kbc_timer1_hw_arm(void);                 /* common:27af (unclassified_common) */
-extern void ps2_ch1_irq_handler(void);               /* bank0:eb16 (in intc_gctrl.c) */
-extern void ps2_ch2_irq_handler(void);               /* bank0:eb15 (in intc_gctrl.c) */
-extern void ps2_ch3_irq_handler(void);               /* bank0:eb14 (in intc_gctrl.c) */
-extern void kbc_backlight_set(uint8_t mode, uint8_t pct); /* bank2:895b */
-extern void kbs_ext_action_930f(uint8_t arg, uint8_t evt); /* bank0:930f */
+extern void ps2_ch1_irq_handler(void);               /* bank0:eb16 (in ec_stubs.c) */
+extern void ps2_ch2_irq_handler(void);               /* bank0:eb15 (in ec_stubs.c) */
+extern void ps2_ch3_irq_handler(void);               /* bank0:eb14 (in ec_stubs.c) */
+extern void pwm_set_duty_pct(uint8_t channel, uint8_t duty_pct); /* bank2:895b */
 extern void flash_boot_jump_entry(void);             /* target 0x0200 */
+
+void kbs_select_ext_row(uint8_t row);
+static void kbs_commit_ext_key_event(void);
+
+/* --- 8051 Timer1 SFR/SBIT definitions for kbc_timer1_hw_arm --- */
+SFR_AT(SFR_TL1, 0x8b);
+SFR_AT(SFR_TH1, 0x8d);
+SBIT_AT(SBIT_TR1, 0x8e);
+SBIT_AT(SBIT_TF1, 0x8f);
+
+/* --- Helper definitions rewritten from bank0/common disassembly --- */
+#define KBC_KSO_CTRL_HI           XDATA_REG(uint8_t, 0x1d00)
+#define KBC_KSO_CTRL_LO           XDATA_REG(uint8_t, 0x1d01)
+#define KBC_KSO_CTRL_03           XDATA_REG(uint8_t, 0x1d03)
+#define KBC_SCAN_BUF_E0           XDATA_ARR(uint8_t, 0x00e0)
+#define KBC_SCAN_CLR_8D           XDATA_REG(uint8_t, 0x008d)
+#define KBC_SCAN_CLR_8E           XDATA_REG(uint8_t, 0x008e)
+#define KBC_STATUS_FLAG_96AA      XDATA_REG(uint8_t, 0x96aa)
+#define KBC_KEY_CODE_24           XDATA_REG(uint8_t, 0x0024)
+#define KBC_KEY_CODE_25           XDATA_REG(uint8_t, 0x0025)
+#define KBC_GPF4_STATUS_REG       XDATA_REG(uint8_t, 0x1606)
+#define KBC_KSO_SCAN_200B         XDATA_REG(uint8_t, 0x200b)
+#define KBS_EXT_ACTION_ARG_A5     XDATA_REG(uint8_t, 0x96a5)
+#define KBS_EXT_ACTION_ARG_A6     XDATA_REG(uint8_t, 0x96a6)
+#define KBS_EXT_COL_BITS_BC       (*(__idata volatile uint8_t *)0xbc)
+#define KBS_LED_STATUS_92         (*(__idata volatile uint8_t *)0x92)
+
+/* Original: bank0:8ccf (11B) — clears 16-byte KBC scan buffer 0x00e0..0x00ef */
+void kbc_clear_buf_e0(void)
+{
+    uint8_t i;
+    for (i = 0U; i < 16U; i++) {
+        KBC_SCAN_BUF_E0[i] = 0U;
+    }
+}
+
+void kbc_scan_idle_hook(void)
+{
+    kbc_clear_buf_e0();
+}
+
+/* Original: bank0:9f1c (10B) — clears scan state bytes 0x008d and 0x008e */
+void kbc_scan_post_clear(void)
+{
+    KBC_SCAN_CLR_8D = 0U;
+    KBC_SCAN_CLR_8E = 0U;
+}
+
+/* Original: bank0:8feb (8B) — saves shift flag to 0x96aa and returns 0 */
+uint8_t kbc_status_flag_8feb(void)
+{
+    KBC_STATUS_FLAG_96AA = 0U;
+    return 0U;
+}
+
+/* Original: bank0:8ff3 (7B) — strobes KSO scan settle register 0x200b twice */
+void kbs_scan_prep_8ff3(void)
+{
+    KBC_KSO_SCAN_200B = 0U;
+    KBC_KSO_SCAN_200B = 0U;
+}
+
+/* Original: bank0:9e6d (2B) — returns current column index in IRAM 0x4d */
+uint8_t kbs_get_col_idx_9e6d(void)
+{
+    return *(__idata volatile uint8_t *)0x4d;
+}
+
+/* Original: bank0:9e79 (11B) — drives KSO high (0xffff) at 0x1d00..0x1d01 */
+void kbs_set_col_9e79(void)
+{
+    KBC_KSO_CTRL_HI = 0xffU;
+    KBC_KSO_CTRL_LO = 0xffU;
+}
+
+/* Original: bank0:9f12 (10B) — latches key code byte from 0x0024 to 0x0025 */
+uint8_t kbs_read_key_code_9f12(void)
+{
+    KBC_KEY_CODE_25 = KBC_KEY_CODE_24;
+    return 0U;
+}
+
+/* Original: common:27af (11B) — arms Timer1 for KBC scan reload */
+void kbc_timer1_hw_arm(void)
+{
+    SFR_TL1 = 0x01U;
+    SFR_TH1 = 0xfaU;
+    SBIT_TF1 = 0;
+    SBIT_TR1 = 1;
+}
+
+/* Original: common:1a15 (14B) — sets GPF4 and strobes 0x200b twice */
+uint8_t kbc_read_status_byte(void)
+{
+    KBC_GPF4_STATUS_REG |= 0x10U;
+    KBC_KSO_SCAN_200B = 0U;
+    KBC_KSO_SCAN_200B = 0U;
+    return 0U;
+}
+
+/* Original: bank0:930f (95B) — updates lock/modifier LED state on ext key */
+void kbs_ext_action_930f(uint8_t arg, uint8_t evt)
+{
+    KBS_EXT_ACTION_ARG_A5 = arg;
+    KBS_EXT_ACTION_ARG_A6 = evt;
+
+    if (evt == 0U || evt == 1U) {
+        if ((arg & 0x08U) != 0U) {
+            if (evt == 1U) {
+                KBS_LED_STATUS_92 &= (uint8_t)~0x40U;
+            } else {
+                KBS_LED_STATUS_92 |= 0x40U;
+            }
+        }
+        if ((arg & 0x10U) != 0U) {
+            if (evt == 1U) {
+                KBS_LED_STATUS_92 &= (uint8_t)~0x10U;
+            } else {
+                KBS_LED_STATUS_92 |= 0x10U;
+            }
+        }
+    }
+
+    if (evt == 0U) {
+        KBS_EXT_COL_BITS_BC |= arg;
+    } else if (evt == 1U) {
+        KBS_EXT_COL_BITS_BC &= (uint8_t)~arg;
+    }
+}
+
+/* Original: bank0:9c34 (128B) — extended matrix debounce step */
+void kbs_ext_debounce_step(void)
+{
+    uint8_t curr = *(__idata volatile uint8_t *)0x4f;
+    uint8_t row = (uint8_t)((curr >> 4) & 0x0fU);
+    uint8_t col = (uint8_t)(curr & 0x07U);
+    uint8_t ksi_inv;
+    uint8_t hit;
+    uint8_t state;
+    uint8_t mat;
+
+    kbs_select_ext_row(row);
+    ksi_inv = (uint8_t)(ITE_KBS_KSI ^ 0xffU);
+    hit = (uint8_t)(ksi_inv & (uint8_t)(1U << col));
+    KBC_KSO_CTRL_03 = 0xffU;
+
+    state = *(__idata volatile uint8_t *)0x53;
+    if (((hit != 0U) && ((state & 0x02U) == 0U)) ||
+        ((hit == 0U) && ((state & 0x02U) != 0U))) {
+        state &= (uint8_t)~0x10U;
+    } else {
+        state |= 0x10U;
+    }
+    *(__idata volatile uint8_t *)0x53 = state;
+
+    if ((state & 0x10U) == 0U) {
+        *(__idata volatile uint8_t *)0x4f = 0U;
+        *(__idata volatile uint8_t *)0x53 = 0U;
+        return;
+    }
+
+    mat = *(__idata volatile uint8_t *)(uint8_t)(0x7dU + row);
+    if (((mat & (uint8_t)(1U << col)) != 0U) ||
+        (*(__idata volatile uint8_t *)0x62 != (uint8_t)(row + 0x10U)) ||
+        (*(__idata volatile uint8_t *)0x63 != col) ||
+        (*(__idata volatile uint8_t *)0x64 == 0U)) {
+        kbs_commit_ext_key_event();
+    } else {
+        *(__idata volatile uint8_t *)0x4f = 0U;
+        *(__idata volatile uint8_t *)0x53 = 0U;
+    }
+}
 
 /* --- Local forward declarations --- */
 void kbs_matrix_dispatch(uint8_t key_code, uint8_t event);
@@ -1308,9 +1470,9 @@ void HotKey_Fn_SPACE(uint8_t event)
     ec_log_printf(1U, STR_HOTKEY_FN_SPACE);
     g_pwr_flags ^= 0x04U;
     if ((g_pwr_flags & 0x04U) != 0U) {
-        kbc_backlight_set(0U, 100U);
+        pwm_set_duty_pct(0U, 100U);
     } else {
-        kbc_backlight_set(0U, 0U);
+        pwm_set_duty_pct(0U, 0U);
     }
 }
 

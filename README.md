@@ -6,7 +6,7 @@ Clean, human-readable C rewrite of the Orange Pi 6 Plus ITE IT5570 8051 Embedded
 
 ## What's Inside
 
-- `src/` — Rewritten C implementations across 16 modules + `keil_runtime_notes.md`:
+- `src/` — Rewritten C implementations across 17 modules + `keil_runtime_notes.md`:
   - `fan_thermal.c` — PWM fan control, tach RPM calculation, thermal hysteresis, and T-state table
   - `power.c` — Power sequencing, S0/Sx state machine, reset, and backup registers
   - `timers.c` — Hardware Timer 0/1/2 ISRs, software timers, and ETWD watchdog

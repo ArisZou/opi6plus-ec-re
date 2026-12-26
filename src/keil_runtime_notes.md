@@ -96,42 +96,46 @@ Standard compiler/library support routines provided natively by SDCC 4.6.0 (`__f
 | `common:7ea4` | 14B | `unclassified_common` | `FUN_CODE_7ea4` |
 | `common:7ebd` | 28B | `unclassified_common` | `FUN_CODE_7ebd` |
 
-## Remaining `>20B` Cataloged Entries (30)
+## Remaining `>20B` Cataloged Entries (16 remaining; 14 full + 1 partial newly rewritten into `src/*.c`)
 
-Includes residual `bank2` SMBus/table helpers, `bank0` ROM-dispatch/GPIO-scan wrappers, and `bank1:8518` / `bank1:a26f` outlined helpers (referenced from `src/greenpak.c` / `src/pd.c` logic):
+Newly covered in this extern-resolution pass:
+- `bank0:88e2` (`smfi_tramp_prog_256` -> `src/flash_smfi.c`)
+- `bank0:8908` (`smfi_tramp_read_256` -> `src/flash_smfi.c`)
+- `bank0:930f` (`kbs_ext_action_930f` -> `src/kbc_hid.c`)
+- `bank0:9c34` (`kbs_ext_debounce_step` -> `src/kbc_hid.c`)
+- `bank0:a3dc` (`charger_secondary_poll` -> `src/gpio.c`)
+- `bank0:c1fe` (`smba_slave_tx_lookup` -> `src/smbus_i2c.c`)
+- `bank0:e186` (`ec_cmd_read_resp_byte` -> `src/host_cmd.c`)
+- `bank2:89ed` (`pwm_set_clock_sel` -> `src/fan_thermal.c`)
+- `bank2:8a54` (`pwm_set_prescaler` -> `src/fan_thermal.c`)
+- `bank2:8a8d` (`pwm_set_cycle_time` -> `src/fan_thermal.c`)
+- `bank2:8ab2` (`pwm_set_frequency` -> `src/fan_thermal.c`)
+- `bank2:8fff` (`ec_uart2_post_init` -> `src/uart_log.c`)
+- `bank2:90fa` (`ite_wuc_enable_pin` -> `src/gpio.c`)
+- `common:2809` (`timer1_delay_ms` -> `src/ec_misc.c`)
+- Partial: `bank0:c81e` range 1 (`bank0:a94b`, `early_boot_state_init` -> `src/ec_misc.c`).
+- Also added: `bank2:895b` (`pwm_set_duty_pct`), `bank2:89c8` (`pwm_disable_channel`), `common:7e24` (`ec_printf_dispatch` backed by SDCC `vsprintf()`), `common:0200` (`flash_boot_jump_entry`), plus 21 empty 1-byte `RET` hook stubs in `src/ec_stubs.c`.
+
+Note: `bank0:88bc`, `bank0:98de`, `bank1:8518`, `bank1:a26f`, `bank2:87e7`, `bank2:8a30`, `bank2:8d20`, `bank2:8e9a`, `bank2:9059`, `bank2:908a`, `bank2:90cb`, `bank2:91a2`, `bank2:926b`, `bank2:92ab`, `bank2:92eb`, and `bank0:c81e` range 2 (`c81e..c823`) remain in the catalog below.
 
 | Bank:Addr | Size | Subsystem | Symbol |
 |---|---:|---|---|
 | `bank0:88bc` | 38B | `unclassified_bank0` | `FUN_CODE_88bc` |
-| `bank0:88e2` | 38B | `unclassified_bank0` | `fn_B0_88e2` |
-| `bank0:8908` | 38B | `unclassified_bank0` | `fn_B0_8908` |
-| `bank0:930f` | 95B | `unclassified_bank0` | `fn_B0_930f` |
 | `bank0:98de` | 76B | `unclassified_bank0` | `FUN_CODE_98de` |
-| `bank0:9c34` | 128B | `unclassified_bank0` | `FUN_CODE_9c34` |
-| `bank0:a3dc` | 149B | `unclassified_bank0` | `FUN_CODE_a3dc` |
-| `bank0:c1fe` | 92B | `unclassified_bank0` | `fn_B0_c1fe` |
-| `bank0:c81e` | 33B | `unclassified_bank0` | `fn_B0_c81e` |
-| `bank0:e186` | 55B | `unclassified_bank0` | `fn_B0_e186` |
+| `bank0:c81e` | 33B | `unclassified_bank0` | `fn_B0_c81e` (range 1 `a94b` rewritten as `early_boot_state_init`) |
 | `bank1:8518` | 22B | `greenpak` | `FUN_BANK1__8518` |
 | `bank1:a26f` | 108B | `pd` | `FUN_BANK1__a26f` |
 | `bank2:87e7` | 372B | `unclassified_bank2` | `FUN_BANK2__87e7` |
-| `bank2:89ed` | 67B | `unclassified_bank2` | `fn_B2_89ed` |
 | `bank2:8a30` | 36B | `unclassified_bank2` | `FUN_BANK2__8a30` |
-| `bank2:8a54` | 57B | `unclassified_bank2` | `fn_B2_8a54` |
-| `bank2:8a8d` | 37B | `unclassified_bank2` | `fn_B2_8a8d` |
-| `bank2:8ab2` | 415B | `unclassified_bank2` | `fn_B2_8ab2` |
 | `bank2:8d20` | 21B | `unclassified_bank2` | `FUN_BANK2__8d20` |
 | `bank2:8e9a` | 21B | `unclassified_bank2` | `FUN_BANK2__8e9a` |
-| `bank2:8fff` | 90B | `unclassified_bank2` | `fn_B2_8fff` |
 | `bank2:9059` | 29B | `unclassified_bank2` | `FUN_BANK2__9059` |
 | `bank2:908a` | 26B | `unclassified_bank2` | `FUN_BANK2__908a` |
 | `bank2:90cb` | 21B | `unclassified_bank2` | `FUN_BANK2__90cb` |
-| `bank2:90fa` | 143B | `unclassified_bank2` | `fn_B2_90fa` |
 | `bank2:91a2` | 21B | `unclassified_bank2` | `FUN_BANK2__91a2` |
 | `bank2:926b` | 64B | `unclassified_bank2` | `FUN_BANK2__926b` |
 | `bank2:92ab` | 64B | `unclassified_bank2` | `FUN_BANK2__92ab` |
 | `bank2:92eb` | 64B | `unclassified_bank2` | `FUN_BANK2__92eb` |
-| `common:2809` | 51B | `unclassified_common` | `FUN_CODE_2809` |
 
 ## Empty 1-byte `RET` Stubs (105)
 

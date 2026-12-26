@@ -111,15 +111,192 @@ SBIT_AT(SBIT_EA,           0xaf); /* IE.7 */
 #define IRAM_EARLY_B5             (*(__idata volatile uint8_t *)0xb5)
 
 /* --- External helpers from other EC modules --- */
-extern uint8_t ec_state_check_983e(void);
-extern void gpio_early_init(void);
-extern void smfi_early_init(void);
+extern void kbc_subsystem_init_987c(void);
+extern void smfi_sys_reg_init_tbl(void);
+void spi_rom_call_tramp(uint16_t fn_addr);
 extern void spi_flash_prep_8874(uint8_t flag);
 extern void spi_flash_enter_892e(void);
 extern void spi_flash_exit_8936(void);
-extern __xdata uint8_t *ec_mode_slot_ptr_c361(uint8_t slot);
-extern uint8_t ec_mode_get_05_c36c(uint8_t slot);
-extern void spi_rom_dispatch_write(uint16_t tbl_addr, uint8_t val);
+
+SBIT_AT(SBIT_ET1,          0xab); /* IE.3 */
+#define g_delay_ms_scratch        XDATA_REG(uint16_t, 0x96a4)
+#define g_early_boot_flags        XDATA_ARR(uint8_t, 0x91d7)
+#define g_mode_slot_base          XDATA_ARR(uint8_t, 0x9202)
+#define g_mode_05_val             XDATA_REG(uint8_t, 0x9192)
+#define EC_SPI_PREP_ARG           XDATA_REG(uint8_t, 0x009a)
+
+/* --------------------------------------------------------------------------
+ * disable_global_irqs
+ * Original: common:06b5 (7B)
+ * Disables global interrupts (EA = 0) with 4-NOP settle sequence.
+ * -------------------------------------------------------------------------- */
+void disable_global_irqs(void)
+{
+    SBIT_EA = 0;
+    NOP();
+    NOP();
+    NOP();
+    NOP();
+}
+
+/* --------------------------------------------------------------------------
+ * enable_global_irqs
+ * Original: common:06bc (3B)
+ * Enables global interrupts (EA = 1).
+ * -------------------------------------------------------------------------- */
+void enable_global_irqs(void)
+{
+    SBIT_EA = 1;
+}
+
+/* --------------------------------------------------------------------------
+ * busy_wait_nop_loops
+ * Original: bank0:c949 (19B)
+ * Software busy-wait executing `loops` NOP iterations.
+ * -------------------------------------------------------------------------- */
+void busy_wait_nop_loops(uint16_t loops)
+{
+    uint16_t i;
+
+    for (i = 0U; i < loops; i++) {
+        NOP();
+    }
+}
+
+/* --------------------------------------------------------------------------
+ * timer1_delay_ms
+ * Original: common:2809 (51B)
+ * Polls Timer1 overflow for `ms` ticks with ET1 masked.
+ * -------------------------------------------------------------------------- */
+void timer1_delay_ms(uint16_t ms)
+{
+    g_delay_ms_scratch = ms;
+    SBIT_TR1 = 0;
+    SBIT_ET1 = 0;
+    NOP();
+    NOP();
+    NOP();
+    NOP();
+
+    while (g_delay_ms_scratch != 0U) {
+        SFR_TL1 = 0x01U;
+        SFR_TH1 = 0xfaU;
+        SBIT_TF1 = 0;
+        SBIT_TR1 = 1;
+        while (!SBIT_TF1) {
+        }
+        SBIT_TR1 = 0;
+        SBIT_TF1 = 0;
+        g_delay_ms_scratch--;
+    }
+
+    SBIT_ET1 = 1;
+}
+
+/* --------------------------------------------------------------------------
+ * ec_state_check_983e
+ * Original: bank0:983e (3B)
+ * Returns constant 0 for early state table selection.
+ * -------------------------------------------------------------------------- */
+uint8_t ec_state_check_983e(void)
+{
+    return 0U;
+}
+
+/* --------------------------------------------------------------------------
+ * ec_mode_slot_ptr_c361
+ * Original: bank0:c361 (11B)
+ * Returns pointer to mode slot buffer entry `0x9202 + slot`.
+ * -------------------------------------------------------------------------- */
+__xdata uint8_t *ec_mode_slot_ptr_c361(uint8_t slot)
+{
+    return &g_mode_slot_base[slot];
+}
+
+/* --------------------------------------------------------------------------
+ * ec_mode_get_05_c36c
+ * Original: bank0:c36c (11B)
+ * Reads and clears the mode 0x05 latched byte at XDATA 0x9192.
+ * -------------------------------------------------------------------------- */
+uint8_t ec_mode_get_05_c36c(uint8_t slot)
+{
+    uint8_t val = g_mode_05_val;
+
+    (void)slot;
+    g_mode_05_val = 0U;
+    return val;
+}
+
+/* --------------------------------------------------------------------------
+ * early_boot_state_init
+ * Original: bank0:a94b (27B; range 1 of fn_B0_c81e)
+ * Initializes early boot flag block 0x91d7..0x91dc to 1.
+ * -------------------------------------------------------------------------- */
+void early_boot_state_init(void)
+{
+    uint8_t i;
+
+    for (i = 0U; i < 6U; i++) {
+        g_early_boot_flags[i] = 1U;
+    }
+}
+
+/* --------------------------------------------------------------------------
+ * spi_rom_dispatch_write
+ * Original: bank0:c846 (14B)
+ * Reads a big-endian 16-bit XDATA address from CODE `tbl_addr` and writes val.
+ * -------------------------------------------------------------------------- */
+void spi_rom_dispatch_write(uint16_t tbl_addr, uint8_t val)
+{
+    const __code uint8_t *tbl = CODE_ARR(uint8_t, tbl_addr);
+    uint16_t dst_addr = (uint16_t)(((uint16_t)tbl[0] << 8) | tbl[1]);
+
+    XDATA_REG(uint8_t, dst_addr) = val;
+}
+
+/* --------------------------------------------------------------------------
+ * spi_flash_prep_8874
+ * Original: bank0:8874 (13B)
+ * Stores status/prep byte at 0x009a and invokes ROM handler 0x8044.
+ * -------------------------------------------------------------------------- */
+void spi_flash_prep_8874(uint8_t flag)
+{
+    EC_SPI_PREP_ARG = flag;
+    spi_rom_call_tramp(0x8044U);
+}
+
+/* --------------------------------------------------------------------------
+ * spi_flash_enter_892e
+ * Original: bank0:892e (8B)
+ * Invokes ROM SPI flash write-enable handler 0x82f2.
+ * -------------------------------------------------------------------------- */
+void spi_flash_enter_892e(void)
+{
+    spi_rom_call_tramp(0x82f2U);
+}
+
+/* --------------------------------------------------------------------------
+ * spi_flash_exit_8936
+ * Original: bank0:8936 (8B)
+ * Invokes ROM SPI flash write-disable/wait handler 0x8393.
+ * -------------------------------------------------------------------------- */
+void spi_flash_exit_8936(void)
+{
+    spi_rom_call_tramp(0x8393U);
+}
+
+/* --------------------------------------------------------------------------
+ * flash_boot_jump_entry
+ * Original: common:0200 (reset/boot re-entry vector)
+ * -------------------------------------------------------------------------- */
+void flash_boot_jump_entry(void)
+{
+#if defined(__SDCC) || defined(SDCC)
+    __asm
+        ljmp 0x0200
+    __endasm;
+#endif
+}
 
 /* --------------------------------------------------------------------------
  * ec_state_table_lookup
@@ -212,11 +389,11 @@ void ec_flag_iram_clear(void)
  * -------------------------------------------------------------------------- */
 void ec_early_init(void)
 {
-    gpio_early_init();
+    kbc_subsystem_init_987c();
     ec_hw_iram_init();
     ec_flag_iram_clear();
     ec_timers01_init();
-    smfi_early_init();
+    smfi_sys_reg_init_tbl();
     EC_XDATA_BOOT_MODE = 0x14U;
 }
 

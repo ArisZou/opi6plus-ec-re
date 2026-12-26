@@ -151,19 +151,106 @@ extern void ec_log_printf(uint8_t enable, const char *fmt, ...);
 extern void smbus_channel_reset(uint8_t ch);                  /* common:1d4e (in gpio.c) */
 extern void smbus_irq_poll_channel(uint8_t ch);             /* bank0:b018 (in gpio.c) */
 extern uint8_t smbus_write_chan_cmd_11(const uint8_t *chan);  /* bank2:86f4 (in uart_log.c) */
-extern void ec_cmd_dispatch_entry(uint8_t idx, uint8_t byte); /* bank0:e072 (in host_cmd.c) */
-extern uint8_t ec_cmd_read_resp_byte(uint8_t idx);            /* bank0:e186 */
-extern uint8_t smba_slave_tx_lookup(uint8_t idx);             /* bank0:c1fe */
-extern void hid_i2c_feat_9f90(void);                          /* bank0:9f90 */
-extern void hid_i2c_feat_9f98(void);                          /* bank0:9f98 */
-extern void hid_i2c_feat_9fa0(void);                          /* bank0:9fa0 */
-extern void hid_i2c_feat_9fa8(void);                          /* bank0:9fa8 */
+extern void ec_cmd_rx_byte(uint8_t idx, uint8_t byte_val);     /* bank0:e072 (in host_cmd.c) */
+extern uint8_t ec_cmd_read_resp_byte(uint8_t idx);            /* bank0:e186 (in host_cmd.c) */
 extern void charger_pre_step_a900(void);                      /* bank0:a900 (in gpio.c) */
 extern void charger_post_step_a8e8(void);                     /* bank0:a8e8 (in gpio.c) */
-extern void charger_secondary_poll(void);                     /* bank0:a87a (in gpio.c) */
-extern void smbus_log_rx_len(uint8_t len);                    /* bank0:a92f */
+extern void charger_secondary_poll(void);                     /* bank0:a3dc (in gpio.c) */
 extern uint8_t rRenByte(uint8_t slave_idx, uint8_t sub_addr, uint8_t reg, uint8_t *out_val); /* bank1:8001 */
 extern void rGreenPakChip(uint8_t addr, uint8_t ch);          /* bank1:81d7 */
+extern uint8_t ec_mode_get_05_c36c(uint8_t slot);             /* bank0:c36c (in ec_misc.c) */
+uint8_t ite_smbus_ext_helper(uint8_t ch);
+uint8_t ite_smbus_ext_poll(uint8_t ch, uint8_t slave_addr);
+
+/* --- Additional SMBus slave/HID/debug XDATA state --- */
+#define g_smb_slave_mode_916d     XDATA_REG(uint8_t, 0x916d)
+#define g_smb_slave_tbl_0d        XDATA_ARR(uint8_t, 0x916a)
+#define g_smb_slave_tbl_07        XDATA_ARR(uint8_t, 0x916e)
+#define g_smb_slave_tbl_08        XDATA_ARR(uint8_t, 0x917a)
+#define g_smb_slave_tbl_0b        XDATA_ARR(uint8_t, 0x9186)
+#define g_hid_i2c_feat_reg        XDATA_REG(uint8_t, 0x160d)
+#define g_smb_rx_len_dbg          XDATA_REG(uint8_t, 0x9146)
+
+static __xdata uint8_t g_smb_blk_wr_reg;
+
+/*
+ * smbus_log_rx_len
+ * Original: bank0:a92f (6B)
+ * Records last SMBus master block-read length at XDATA 0x9146.
+ */
+void smbus_log_rx_len(uint8_t len)
+{
+    g_smb_rx_len_dbg = len;
+}
+
+/*
+ * hid_i2c_feat_9f90 / 9f98 / 9fa0 / 9fa8
+ * Originals: bank0:9f90, 9f98, 9fa0, 9fa8 (8B each)
+ * Clear/set bits 4 and 1 of ITE register 0x160d for HID-over-I2C feature cmd.
+ */
+void hid_i2c_feat_9f90(void) { g_hid_i2c_feat_reg &= (uint8_t)~0x10U; }
+void hid_i2c_feat_9f98(void) { g_hid_i2c_feat_reg |= 0x10U; }
+void hid_i2c_feat_9fa0(void) { g_hid_i2c_feat_reg &= (uint8_t)~0x02U; }
+void hid_i2c_feat_9fa8(void) { g_hid_i2c_feat_reg |= 0x02U; }
+
+/*
+ * smba_slave_tx_lookup
+ * Original: bank0:c1fe (92B)
+ * Returns response byte for SMBus slave A read index based on active mode.
+ */
+uint8_t smba_slave_tx_lookup(uint8_t idx)
+{
+    switch (g_smb_slave_mode_916d) {
+    case 0x0dU: return g_smb_slave_tbl_0d[idx];
+    case 0x05U: return ec_mode_get_05_c36c(idx);
+    case 0x07U: return g_smb_slave_tbl_07[idx];
+    case 0x08U: return g_smb_slave_tbl_08[idx];
+    case 0x0bU: return g_smb_slave_tbl_0b[idx];
+    default:    return 0U;
+    }
+}
+
+/*
+ * smbus_block_write_ch
+ * Typed wrapper around ite_smbus_ext_helper (bank2:83bf) for GreenPAK writes.
+ */
+uint8_t smbus_block_write_ch(uint8_t ch, uint8_t addr, uint8_t len)
+{
+    g_smb_ext_addr_96b1 = addr;
+    g_smb_ext_len_96b2 = (uint16_t)len;
+    g_smb_ext_pec_96b5 = 0U;
+    return ite_smbus_ext_helper(ch);
+}
+
+/*
+ * smbus_block_read_ch
+ * Typed wrapper around ite_smbus_ext_poll (bank2:84c8) for GreenPAK reads.
+ */
+uint8_t smbus_block_read_ch(uint8_t ch, uint8_t addr, uint8_t reg, uint8_t len)
+{
+    uint16_t rx_buf = g_smb_ext_buf_96af;
+
+    g_smb_blk_wr_reg = reg;
+    g_smb_ext_buf_96af = (uint16_t)&g_smb_blk_wr_reg;
+    g_smb_ext_len_96ad = 1U;
+    g_smb_ext_buf_96b4 = rx_buf;
+    g_smb_ext_len_96b2 = (uint16_t)len;
+    g_smb_ext_pec_96b5 = 0U;
+    return ite_smbus_ext_poll(ch, addr);
+}
+
+/*
+ * smbus_csu_write_cmd
+ * Typed wrapper around ite_smbus_ext_helper (bank2:83bf) for CSU writes.
+ */
+uint8_t smbus_csu_write_cmd(uint8_t channel, uint8_t addr, uint8_t *buf, uint16_t len)
+{
+    g_smb_ext_addr_96b1 = addr;
+    g_smb_ext_buf_96b4 = (uint16_t)(__xdata uint8_t *)buf;
+    g_smb_ext_len_96b2 = len;
+    g_smb_ext_pec_96b5 = 0U;
+    return ite_smbus_ext_helper(channel);
+}
 
 /* --- Inline MMIO register pointer helpers from ROM descriptor tables --- */
 static __xdata volatile uint8_t *reg_ptr_u8(uint8_t hi, uint8_t lo)
@@ -1649,7 +1736,7 @@ void smbb_slave_hw_isr(void)
                 g_smbb_slave_tx_idx++;
             } else {
                 uint8_t byte = ITE_SMBB_SLDA;
-                ec_cmd_dispatch_entry(g_smbb_slave_rx_idx, byte);
+                ec_cmd_rx_byte(g_smbb_slave_rx_idx, byte);
                 (void)ITE_SMBB_SLDA;
                 g_smbb_slave_rx_idx++;
             }

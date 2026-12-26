@@ -12,16 +12,9 @@
 #include "it5570_mmio.h"
 #include "ec_globals.h"
 
-/* --- External subsystem declarations (typed wrappers; no raw bank labels) --- */
-extern void pwm_set_duty_pct(uint8_t channel, uint8_t duty_pct);
-extern void pwm_set_clock_sel(uint8_t channel, uint8_t mode);
-extern void pwm_set_prescaler(uint8_t group, uint16_t divider);
-extern void pwm_set_cycle_time(uint8_t group, uint8_t ctr_value);
-extern void pwm_set_frequency(uint8_t channel, uint32_t freq_hz);
-extern void pwm_disable_channel(uint8_t channel);
-
+/* --- External subsystem declarations --- */
 extern void ec_log_printf(uint8_t enable, const char *fmt, ...);
-extern void delay_loops(uint16_t count);
+extern void busy_wait_nop_loops(uint16_t loops);
 extern uint8_t smbus_csu_write_cmd(uint8_t channel, uint8_t addr, uint8_t *buf, uint16_t len);
 extern uint8_t rCsuPM(uint16_t *out_value);
 
@@ -30,9 +23,187 @@ extern void ec_backup_regs_sync(uint32_t code_value);
 extern void ite_etwd_watchdog_init(uint32_t timeout_ms);
 extern void ec_power_state_handler(void);
 extern void bat_poll_status_and_protect(void);
-extern void bat_refresh_pm_state(void);
 extern void wPM_reg(uint8_t reg_addr);
 extern uint8_t kbc_scancode_fifo_pop(void);
+
+/* --- ITE IT5570E PWM descriptor tables in BANK2 CODE space --- */
+#define PWM_CHAN_DESC_BASE         0x638eU /* stride 9: DCR(3), PCFSR(3), CKS(3) */
+#define PWM_GRP_DESC_BASE          0x6367U /* stride 13: CTR(3), CPR_LO(3), CPR_HI(3), PCFSR(3), MASK(1) */
+#define PWM_CLK_GATE_REG           XDATA_REG(uint8_t, 0x1823)
+#define PWM_FREQ_SCRATCH_ERR       XDATA_REG(uint32_t, 0x96a2)
+#define PWM_FREQ_SCRATCH_DIV       XDATA_REG(uint32_t, 0x96a6)
+#define PWM_FREQ_SCRATCH_CTR       XDATA_REG(uint32_t, 0x969e)
+
+static __xdata volatile uint8_t *pwm_desc_ptr(uint16_t base, uint8_t idx, uint8_t stride, uint8_t off)
+{
+    const __code uint8_t *entry = CODE_ARR(uint8_t, base) + (uint16_t)idx * stride + off;
+    uint16_t addr = (uint16_t)(((uint16_t)entry[1] << 8) | entry[2]);
+    return XDATA_ARR(uint8_t, addr);
+}
+
+/* --------------------------------------------------------------------------
+ * pwm_set_duty_pct
+ * Original: bank2:895b (109B)
+ * Programs PWM duty cycle percentage (0..100) for channel 0..7.
+ * -------------------------------------------------------------------------- */
+void pwm_set_duty_pct(uint8_t channel, uint8_t duty_pct)
+{
+    volatile __xdata uint8_t *pcfsr;
+    volatile __xdata uint8_t *dcr;
+    volatile __xdata uint8_t *ctr_reg;
+    uint8_t shift;
+    uint8_t group;
+    uint16_t val;
+
+    if (duty_pct > 100U || channel >= 8U) {
+        return;
+    }
+
+    shift = (uint8_t)((channel & 0x03U) << 1);
+    pcfsr = pwm_desc_ptr(PWM_CHAN_DESC_BASE, channel, 9U, 3U);
+    group = (uint8_t)((*pcfsr >> shift) & 0x03U);
+    if (group != 0U) {
+        group--;
+    }
+
+    ctr_reg = pwm_desc_ptr(PWM_GRP_DESC_BASE, group, 13U, 0U);
+    dcr = pwm_desc_ptr(PWM_CHAN_DESC_BASE, channel, 9U, 0U);
+
+    if (duty_pct == 100U) {
+        *dcr = *ctr_reg;
+    } else {
+        val = (uint16_t)(((uint16_t)(*ctr_reg) + 1U) * duty_pct) / 100U;
+        *dcr = (uint8_t)val;
+    }
+}
+
+/* --------------------------------------------------------------------------
+ * pwm_disable_channel
+ * Original: bank2:89c8 (18B)
+ * Clears DCR and CKS/output enable register for PWM channel 0..7.
+ * -------------------------------------------------------------------------- */
+void pwm_disable_channel(uint8_t channel)
+{
+    if (channel >= 8U) {
+        return;
+    }
+    *pwm_desc_ptr(PWM_CHAN_DESC_BASE, channel, 9U, 0U) = 0U;
+    *pwm_desc_ptr(PWM_CHAN_DESC_BASE, channel, 9U, 6U) = 0U;
+}
+
+/* --------------------------------------------------------------------------
+ * pwm_set_clock_sel
+ * Original: bank2:89ed (67B)
+ * Selects PWM prescaler clock group (mode + 1) in PCFSR for channel 0..7.
+ * -------------------------------------------------------------------------- */
+void pwm_set_clock_sel(uint8_t channel, uint8_t mode)
+{
+    volatile __xdata uint8_t *pcfsr;
+    uint8_t shift;
+    uint8_t mask;
+
+    if (channel >= 8U) {
+        return;
+    }
+    shift = (uint8_t)((channel & 0x03U) << 1);
+    mask = (uint8_t)(0x03U << shift);
+    pcfsr = pwm_desc_ptr(PWM_CHAN_DESC_BASE, channel, 9U, 3U);
+    *pcfsr = (uint8_t)((*pcfsr & (uint8_t)~mask) | (((uint8_t)(mode + 1U) << shift) & mask));
+}
+
+/* --------------------------------------------------------------------------
+ * pwm_set_prescaler
+ * Original: bank2:8a54 (57B)
+ * Programs 16-bit prescaler divider (CPR lo/hi) for PWM group 0..2.
+ * -------------------------------------------------------------------------- */
+void pwm_set_prescaler(uint8_t group, uint16_t divider)
+{
+    if (group >= 3U) {
+        return;
+    }
+    PWM_CLK_GATE_REG &= (uint8_t)~0x02U;
+    *pwm_desc_ptr(PWM_GRP_DESC_BASE, group, 13U, 6U) = (uint8_t)(divider >> 8);
+    *pwm_desc_ptr(PWM_GRP_DESC_BASE, group, 13U, 3U) = (uint8_t)(divider & 0xffU);
+    PWM_CLK_GATE_REG |= 0x02U;
+}
+
+/* --------------------------------------------------------------------------
+ * pwm_set_cycle_time
+ * Original: bank2:8a8d (37B)
+ * Programs cycle time register (CTR) for PWM group 0..2 (ctr_value >= 4).
+ * -------------------------------------------------------------------------- */
+void pwm_set_cycle_time(uint8_t group, uint8_t ctr_value)
+{
+    if (group >= 3U || ctr_value < 4U) {
+        return;
+    }
+    PWM_CLK_GATE_REG &= (uint8_t)~0x02U;
+    *pwm_desc_ptr(PWM_GRP_DESC_BASE, group, 13U, 0U) = ctr_value;
+    PWM_CLK_GATE_REG |= 0x02U;
+}
+
+/* --------------------------------------------------------------------------
+ * pwm_set_frequency
+ * Original: bank2:8ab2 (415B)
+ * Searches optimal prescaler/CTR pair for `freq_hz` (1..10000 Hz) and writes
+ * the resulting divider and cycle time registers for the channel's group.
+ * -------------------------------------------------------------------------- */
+void pwm_set_frequency(uint8_t channel, uint32_t freq_hz)
+{
+    uint32_t div_val;
+    uint32_t best_div = 0U;
+    uint32_t best_ctr = 0xffffffffUL;
+    uint32_t freq_p1;
+    volatile __xdata uint8_t *ctr_reg;
+    volatile __xdata uint8_t *pcfsr;
+    uint8_t group;
+    uint8_t shift;
+    uint8_t mask;
+    uint8_t field_mask;
+
+    if (channel >= 8U || freq_hz == 0U || freq_hz > 10000UL) {
+        return;
+    }
+
+    freq_p1 = freq_hz + 1UL;
+    PWM_FREQ_SCRATCH_ERR = 0x0000ffffUL;
+    for (div_val = 0xffU; div_val != 0U; div_val--) {
+        uint32_t q = (div_val * freq_p1) / 50UL;
+        if (q != 0U && q <= 120UL) {
+            uint32_t rem = (freq_p1 * div_val) - (q * 50UL);
+            if (rem < PWM_FREQ_SCRATCH_ERR) {
+                PWM_FREQ_SCRATCH_ERR = rem;
+                best_div = q - 1UL;
+                best_ctr = div_val;
+            }
+        }
+    }
+
+    PWM_FREQ_SCRATCH_DIV = best_div;
+    PWM_FREQ_SCRATCH_CTR = best_ctr;
+
+    if (best_ctr == 0xffffffffUL) {
+        return;
+    }
+
+    group = (uint8_t)((*pwm_desc_ptr(PWM_CHAN_DESC_BASE, channel, 9U, 3U) >>
+                       ((channel & 0x03U) << 1)) & 0x03U);
+    if (group >= 3U) {
+        return;
+    }
+
+    PWM_CLK_GATE_REG &= (uint8_t)~0x02U;
+    ctr_reg = pwm_desc_ptr(PWM_GRP_DESC_BASE, group, 13U, 0U);
+    field_mask = CODE_ARR(uint8_t, PWM_GRP_DESC_BASE)[(uint16_t)group * 13U + 12U];
+    *ctr_reg = (uint8_t)best_ctr;
+    shift = (uint8_t)((channel & 0x03U) << 1);
+    mask = (uint8_t)(field_mask << shift);
+    pcfsr = pwm_desc_ptr(PWM_GRP_DESC_BASE, group, 13U, 9U);
+    *pcfsr = (uint8_t)((*pcfsr & (uint8_t)~mask) | ((uint8_t)(channel << shift) & mask));
+    *pwm_desc_ptr(PWM_GRP_DESC_BASE, group, 13U, 3U) = (uint8_t)(best_div & 0xffU);
+    *pwm_desc_ptr(PWM_GRP_DESC_BASE, group, 13U, 6U) = (uint8_t)((best_div >> 8) & 0xffU);
+    PWM_CLK_GATE_REG |= 0x02U;
+}
 
 /* --- Subsystem constants --- */
 #define FAN_PWM_CH0                0U
@@ -214,7 +385,7 @@ uint16_t rPVT_TEMP(void)
         ec_log_printf(1U, "rPVT_TEMP w fail!\n");
     }
 
-    delay_loops(1000U);
+    busy_wait_nop_loops(1000U);
 
     if (rCsuPM(&sample) == 1U) {
         g_pvt_temp_raw = sample;
@@ -420,7 +591,7 @@ void fan_rpm_poll_tick(void)
     fan_control_update();
 
     if (g_fan_div12 == 4U) {
-        bat_refresh_pm_state();
+        bat_poll_status_and_protect();
         wPM_reg(6U);
     } else if (g_fan_div12 == 5U) {
         rpm = fan_read_tach_rpm();
