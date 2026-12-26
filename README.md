@@ -2,9 +2,9 @@
 
 Clean, human-readable C rewrite of the Orange Pi 6 Plus ITE IT5570E 8051 Embedded Controller (EC) firmware (`ec_fw.bin`, V1.13, 128 KiB / 4x 32 KiB banks), targeting **SDCC 4.6.0**.
 
-> **Status:** All 20 C modules plus `src/ite_bank.asm` build and link cleanly (`make link`) into a 128 KiB (`131,072`-byte) 4-bank IT5570E firmware image (`build/ec_fw_sdcc.bin`) with 0 errors, 0 warnings, 100% Tier 1–3 cleanliness, 0 hardcoded vendor ROM addresses, 0 unbanked cross-bank call/data violations, and a validated IVT (`0x0000..0x003F`) + 48-byte ITE mirror header (`0x0040..0x006F`).
+> **Status:** All 20 C modules plus `src/ite_bank.asm` build and link cleanly (`make link`) into a 128 KiB (`131,072`-byte) 4-bank IT5570E firmware image (`build/ec_fw_sdcc.bin`) with 0 errors, 0 warnings, 100% Tier 1–3 cleanliness, 0 hardcoded vendor ROM addresses, 0 unbanked cross-bank call/data violations, a validated IVT (`0x0000..0x003F`) + 48-byte ITE mirror header (`0x0040..0x006F`), and statically verified `--stack-auto` stack safety (`167 B / 208 B` SSEG, `41 B` margin via `make check-stack`).
 >
-> **HARDWARE WARNING:** `build/ec_fw_sdcc.bin` has **NOT yet been tested on real Orange Pi 6 Plus / IT5570E silicon**. Flashing untested EC firmware can brick the board (including power sequencing, charging, and host communication). **Always keep an external SPI flasher and a verified backup dump of stock `ec_fw.bin` on hand for recovery**, and note that internal SPI flash self-update / backup-flash write paths (`SCAR0` RAM-mirrored execution) and worst-case `--stack-auto` call depths (`ec_log_printf`/`vsprintf`) still require bring-up verification on hardware.
+> **HARDWARE WARNING:** `build/ec_fw_sdcc.bin` has **NOT yet been tested on real Orange Pi 6 Plus / IT5570E silicon**. Flashing untested EC firmware can brick the board (including power sequencing, charging, and host communication). **Always keep an external SPI flasher and a verified backup dump of stock `ec_fw.bin` on hand for recovery**, and note that internal SPI flash self-update / backup-flash write paths (`SCAR0` RAM-mirrored execution) and runtime timing still require bring-up verification on hardware.
 
 ## What's Inside
 
@@ -18,7 +18,7 @@ Clean, human-readable C rewrite of the Orange Pi 6 Plus ITE IT5570E 8051 Embedde
   - `intc_gctrl.c` — INTC/WUC interrupt dispatcher (`isr_ext1_intc` switch over all 39 active IVECT slots), GCTRL/EC2I, and power-down entry
   - `power.c` — Power sequencing (AC/DC/G3→S0 enum+switch tables), S0/Sx state machine, reset, and backup registers
   - `timers.c` — Hardware Timer 0/1/2 ISRs, software timers, and ETWD watchdog
-  - `uart_log.c` — UART2 logging ring buffer, `ec_log_printf` (`vsprintf`), and ITE SSPI/UART1 helpers
+  - `uart_log.c` — UART2 logging ring buffer, lean Keil-compatible formatter (`ec_vformat` / `ec_log_printf` supporting `%bx`/`%bd` without SDCC `stdio`), and ITE SSPI/UART1 helpers
   - `smbus_i2c.c` — Multi-channel SMBus/I2C master/slave engines and PEC CRC-8 *(BANK0)*
   - `pd.c` — Realtek RTS54xx USB-C PD controller (PDO/RDO parsing, role/path switching, FW update) *(BANK0)*
   - `greenpak.c` — GreenPAK NVM/firmware update helpers *(BANK0)*
@@ -31,8 +31,8 @@ Clean, human-readable C rewrite of the Orange Pi 6 Plus ITE IT5570E 8051 Embedde
   - `battery.c` — Smart battery SMBus accessors, charge mode, and SCM3218 ALS sensor *(BANK2)*
   - `adc_sensors.c` — ADC channel init/reads, NTC temp calculation, and TSL ALS driver *(BANK2)*
 - `include/` — Shared headers (`sdcc_compat.h`, `it5570_mmio.h`, `ec_globals.h`, `ec_funcs.h`, `c_initseg.h`)
-- `tools/` — Banked IHX packer/validator (`ihx2ecbin.py`), oracle verifier (`verify.py`), cleanliness tracker (`progress.py`), and function/layout metadata
-- `Makefile` — SDCC 4.6.0 4-bank build & link rules (`COMMON`, `BANK0`, `BANK1`, `BANK2`)
+- `tools/` — Banked IHX packer/validator (`ihx2ecbin.py`), static stack analyzer (`stack_audit.py`), oracle verifier (`verify.py`), cleanliness tracker (`progress.py`), and function/layout metadata
+- `Makefile` — SDCC 4.6.0 4-bank build, link, and stack-audit rules (`COMMON`, `BANK0`, `BANK1`, `BANK2`)
 
 ## Building
 
@@ -41,9 +41,11 @@ Requires **SDCC 4.6.0** (`sdcc`, `sdas8051`, `sdld`) and **Python 3**.
 ~~~bash
 make clean-build
 make link
+make check-stack
 ~~~
 
-This compiles all 20 C modules with per-bank `--codeseg`/`--constseg` placement, assembles `src/ite_bank.asm`, links `build/ec_fw_sdcc.ihx` via `sdld` (`-Wl-r`), and packs/validates the 128 KiB banked image `build/ec_fw_sdcc.bin` using `tools/ihx2ecbin.py`.
+- `make link` compiles all 20 C modules with per-bank `--codeseg`/`--constseg` placement, assembles `src/ite_bank.asm`, links `build/ec_fw_sdcc.ihx` via `sdld` (`-Wl-r`), and packs/validates the 128 KiB banked image `build/ec_fw_sdcc.bin` using `tools/ihx2ecbin.py`.
+- `make check-stack` runs `tools/stack_audit.py` across `build/*.asm` and `build/ec_fw_sdcc.mem`, reporting the top main-thread call chains, ISR-reachable functions, and worst-case `main + worst_isr` stack depth against `SSEG` (fails if safety margin `< 32 B`).
 
 To compile object files only or check Tier 1–3 cleanliness across `src/*.c`:
 
