@@ -601,7 +601,7 @@ void fan_control_update(void) BANKED
 
     for (ch = 0U; ch < FAN_TEMP_CHANNEL_COUNT; ch++) {
         g_temp_sensor_filtered[ch] = adc_read_temp_channel(ch);
-        ch_temp = (g_temp_sensor_filtered[ch] == g_temp_sensor_filtered[ch]) ? (int16_t)g_temp_sensor_filtered[ch] : 0;
+        { uint32_t fbits = *(volatile __xdata uint32_t *)&g_temp_sensor_filtered[ch]; ch_temp = ((fbits & 0x7f800000UL) == 0x7f800000UL) ? 0 : (int16_t)g_temp_sensor_filtered[ch]; }
         g_temp_channel_c[ch] = (uint8_t)ch_temp;
         if (ch_temp > max_temp) {
             max_temp = ch_temp;
