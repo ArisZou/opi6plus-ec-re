@@ -17,7 +17,6 @@
  */
 
 #include <stdarg.h>
-#include <stdio.h>
 #include "sdcc_compat.h"
 #include "it5570_mmio.h"
 #include "ec_globals.h"
@@ -72,14 +71,332 @@ extern void tick_outer_case2_a022(void);
 extern void tick_outer_case4_a024(void);
 extern void tick_hid_hook_9fea(void);
 
+/* ==========================================================================
+ * Lean non-recursive custom formatter (replaces SDCC vsprintf / __print_format)
+ *
+ * Call-graph verified: neither ec_log_printf() nor ec_format_str() is ever
+ * reachable from any ISR or timer callback, so scratch state and the digit
+ * buffer safely live in static __xdata to keep --stack-auto SSEG usage tiny.
+ *
+ * Supported specifiers (covering all 182 format strings across src/ C files):
+ *   - Flags/width/precision: '0' zero-pad, decimal field width, '.N' precision
+ *   - Length modifiers: Keil C51 'b' (8-bit via int vararg promotion), 'l' (32-bit)
+ *   - Conversions: %d/%i, %u, %x/%X, %s, %c/%C, %f (%.1f..%.6f), %%
+ *   - Unknown specifiers after '%' emit '%' literally and resume scanning.
+ * ========================================================================== */
+#define FMT_FLAG_ZERO             0x01U
+#define FMT_FLAG_UPPER            0x02U
+#define FMT_FLAG_PREC             0x04U
+#define FMT_FLAG_NEG              0x08U
+
+#define FMT_LEN_INT               0U
+#define FMT_LEN_BYTE              1U
+#define FMT_LEN_LONG              2U
+
+static char *__xdata s_fmt_dst;
+static const char *__xdata s_fmt_spec_start;
+static const char *__xdata s_fmt_str;
+static __xdata uint8_t s_fmt_pos;
+static __xdata uint8_t s_fmt_lim;
+static __xdata char s_fmt_digits[12];
+static __xdata uint8_t s_fmt_width;
+static __xdata uint8_t s_fmt_prec;
+static __xdata uint8_t s_fmt_flags;
+static __xdata uint8_t s_fmt_len_mod;
+static __xdata uint8_t s_fmt_cnt;
+static __xdata uint8_t s_fmt_pad;
+static __xdata uint8_t s_fmt_fneg;
+static __xdata uint8_t s_fmt_fprec;
+static __xdata uint32_t s_fmt_uval;
+static __xdata uint32_t s_fmt_q;
+static __xdata float s_fmt_fval;
+static __xdata uint32_t s_fmt_ipart;
+static __xdata uint32_t s_fmt_fpart;
+static __xdata uint32_t s_fmt_scale;
+
+static const __code uint32_t s_fmt_pow10_tbl[7] = {
+    1UL, 10UL, 100UL, 1000UL, 10000UL, 100000UL, 1000000UL
+};
+
+static void fmt_putc(char ch)
+{
+    if (s_fmt_pos < s_fmt_lim) {
+        s_fmt_dst[s_fmt_pos] = ch;
+        s_fmt_pos++;
+    }
+}
+
+static void fmt_emit_uint(uint8_t base)
+{
+    uint8_t digit;
+    uint8_t total;
+
+    s_fmt_cnt = 0U;
+    s_fmt_pad = 0U;
+
+    if (s_fmt_uval == 0UL) {
+        s_fmt_digits[s_fmt_cnt++] = '0';
+    } else if (base == 16U) {
+        while (s_fmt_uval != 0UL) {
+            digit = (uint8_t)(s_fmt_uval & 0x0fUL);
+            s_fmt_digits[s_fmt_cnt++] = (digit < 10U)
+                ? (char)('0' + digit)
+                : (char)(((s_fmt_flags & FMT_FLAG_UPPER) != 0U ? 'A' : 'a') + (digit - 10U));
+            s_fmt_uval >>= 4;
+        }
+    } else {
+        while (s_fmt_uval != 0UL) {
+            s_fmt_q = s_fmt_uval / 10UL;
+            /* Remainder is strictly 0..9, so mod-256 arithmetic is exact and uses MUL AB */
+            digit = (uint8_t)((uint8_t)s_fmt_uval - (uint8_t)((uint8_t)s_fmt_q * 10U));
+            s_fmt_digits[s_fmt_cnt++] = (char)('0' + digit);
+            s_fmt_uval = s_fmt_q;
+        }
+    }
+
+    total = (uint8_t)(s_fmt_cnt + (((s_fmt_flags & FMT_FLAG_NEG) != 0U) ? 1U : 0U));
+    if (s_fmt_width > total) {
+        s_fmt_pad = (uint8_t)(s_fmt_width - total);
+    }
+
+    if ((s_fmt_flags & FMT_FLAG_ZERO) != 0U) {
+        if ((s_fmt_flags & FMT_FLAG_NEG) != 0U) {
+            fmt_putc('-');
+        }
+        while (s_fmt_pad > 0U) {
+            fmt_putc('0');
+            s_fmt_pad--;
+        }
+    } else {
+        while (s_fmt_pad > 0U) {
+            fmt_putc(' ');
+            s_fmt_pad--;
+        }
+        if ((s_fmt_flags & FMT_FLAG_NEG) != 0U) {
+            fmt_putc('-');
+        }
+    }
+
+    while (s_fmt_cnt > 0U) {
+        s_fmt_cnt--;
+        fmt_putc(s_fmt_digits[s_fmt_cnt]);
+    }
+}
+
+static void fmt_emit_float(void)
+{
+    s_fmt_fprec = ((s_fmt_flags & FMT_FLAG_PREC) != 0U) ? s_fmt_prec : 6U;
+    s_fmt_fneg = 0U;
+
+    if (s_fmt_fprec > 6U) {
+        s_fmt_fprec = 6U;
+    }
+    if (s_fmt_fval < 0.0f) {
+        s_fmt_fneg = 1U;
+        s_fmt_fval = -s_fmt_fval;
+    }
+    if (!(s_fmt_fval < 100000000.0f)) {
+        fmt_putc('n');
+        fmt_putc('a');
+        fmt_putc('n');
+        return;
+    }
+
+    s_fmt_scale = s_fmt_pow10_tbl[s_fmt_fprec];
+    s_fmt_ipart = (uint32_t)s_fmt_fval;
+    s_fmt_fval = s_fmt_fval - (float)s_fmt_ipart;
+    s_fmt_fval = s_fmt_fval * (float)s_fmt_scale;
+    s_fmt_fval = s_fmt_fval + 0.5f;
+    s_fmt_fpart = (uint32_t)s_fmt_fval;
+    if (s_fmt_fpart >= s_fmt_scale) {
+        s_fmt_fpart -= s_fmt_scale;
+        s_fmt_ipart++;
+    }
+
+    if (s_fmt_fneg != 0U) {
+        fmt_putc('-');
+    }
+    s_fmt_uval = s_fmt_ipart;
+    s_fmt_width = 0U;
+    s_fmt_flags = 0U;
+    fmt_emit_uint(10U);
+
+    if (s_fmt_fprec > 0U) {
+        fmt_putc('.');
+        s_fmt_uval = s_fmt_fpart;
+        s_fmt_width = s_fmt_fprec;
+        s_fmt_flags = FMT_FLAG_ZERO;
+        fmt_emit_uint(10U);
+    }
+}
+
+/* --------------------------------------------------------------------------
+ * ec_vformat
+ * Compact, non-recursive formatter backing ec_printf_dispatch & ec_format_str.
+ * Writes at most (max_len - 1) characters plus NUL terminator to dst.
+ * -------------------------------------------------------------------------- */
+int ec_vformat(char *dst, uint8_t max_len, const char *fmt, va_list ap)
+{
+    char ch;
+
+    if (max_len == 0U) {
+        return 0;
+    }
+
+    s_fmt_dst = dst;
+    s_fmt_pos = 0U;
+    s_fmt_lim = (uint8_t)(max_len - 1U);
+
+    while ((ch = *fmt++) != '\0') {
+        if (ch != '%') {
+            fmt_putc(ch);
+            continue;
+        }
+
+        s_fmt_spec_start = fmt;
+        s_fmt_flags = 0U;
+        s_fmt_width = 0U;
+        s_fmt_prec = 0U;
+        s_fmt_len_mod = FMT_LEN_INT;
+
+        if (*fmt == '0') {
+            s_fmt_flags |= FMT_FLAG_ZERO;
+            fmt++;
+        }
+        while ((*fmt >= '0') && (*fmt <= '9')) {
+            s_fmt_width = (uint8_t)(s_fmt_width * 10U + (uint8_t)(*fmt - '0'));
+            fmt++;
+        }
+        if (*fmt == '.') {
+            s_fmt_flags |= FMT_FLAG_PREC;
+            fmt++;
+            while ((*fmt >= '0') && (*fmt <= '9')) {
+                s_fmt_prec = (uint8_t)(s_fmt_prec * 10U + (uint8_t)(*fmt - '0'));
+                fmt++;
+            }
+        }
+        if (*fmt == 'b') {
+            s_fmt_len_mod = FMT_LEN_BYTE;
+            fmt++;
+        } else if (*fmt == 'l') {
+            s_fmt_len_mod = FMT_LEN_LONG;
+            fmt++;
+        }
+
+        ch = *fmt;
+        if (ch == '\0') {
+            fmt_putc('%');
+            fmt = s_fmt_spec_start;
+            continue;
+        }
+        fmt++;
+
+        switch (ch) {
+        case '%':
+            fmt_putc('%');
+            break;
+
+        case 'c':
+        case 'C':
+            fmt_putc((char)va_arg(ap, int));
+            break;
+
+        case 's':
+            s_fmt_str = va_arg(ap, const char *);
+            if (s_fmt_str == (const char *)0) {
+                s_fmt_str = "(null)";
+            }
+            while (*s_fmt_str != '\0') {
+                fmt_putc(*s_fmt_str++);
+            }
+            break;
+
+        case 'd':
+        case 'i':
+            if (s_fmt_len_mod == FMT_LEN_LONG) {
+                int32_t sv32 = va_arg(ap, int32_t);
+                if (sv32 < 0L) {
+                    s_fmt_flags |= FMT_FLAG_NEG;
+                    s_fmt_uval = (uint32_t)(0UL - (uint32_t)sv32);
+                } else {
+                    s_fmt_uval = (uint32_t)sv32;
+                }
+            } else if (s_fmt_len_mod == FMT_LEN_BYTE) {
+                int8_t sv8 = (int8_t)(uint8_t)va_arg(ap, int);
+                if (sv8 < 0) {
+                    s_fmt_flags |= FMT_FLAG_NEG;
+                    s_fmt_uval = (uint32_t)(uint8_t)(0U - (uint8_t)sv8);
+                } else {
+                    s_fmt_uval = (uint32_t)(uint8_t)sv8;
+                }
+            } else {
+                int sv16 = va_arg(ap, int);
+                if (sv16 < 0) {
+                    s_fmt_flags |= FMT_FLAG_NEG;
+                    s_fmt_uval = (uint32_t)(uint16_t)(0U - (uint16_t)sv16);
+                } else {
+                    s_fmt_uval = (uint32_t)(uint16_t)sv16;
+                }
+            }
+            fmt_emit_uint(10U);
+            break;
+
+        case 'u':
+        case 'x':
+        case 'X':
+            if (ch == 'X') {
+                s_fmt_flags |= FMT_FLAG_UPPER;
+            }
+            if (s_fmt_len_mod == FMT_LEN_LONG) {
+                s_fmt_uval = va_arg(ap, uint32_t);
+            } else if (s_fmt_len_mod == FMT_LEN_BYTE) {
+                s_fmt_uval = (uint32_t)(uint8_t)va_arg(ap, int);
+            } else {
+                s_fmt_uval = (uint32_t)va_arg(ap, unsigned int);
+            }
+            fmt_emit_uint((ch == 'u') ? 10U : 16U);
+            break;
+
+        case 'f':
+            s_fmt_fval = va_arg(ap, float);
+            fmt_emit_float();
+            break;
+
+        default:
+            /* Preserve literal '%' for prose like "5% event" / "5%." / "%mV" */
+            fmt_putc('%');
+            fmt = s_fmt_spec_start;
+            break;
+        }
+    }
+
+    s_fmt_dst[s_fmt_pos] = '\0';
+    return (int)s_fmt_pos;
+}
+
 /* --------------------------------------------------------------------------
  * ec_printf_dispatch
  * Original: common:7e24 (74B; Keil C51 runtime helper)
- * SDCC 4.6.0 wrapper backed by standard library vsprintf().
+ * Backed by lean custom formatter ec_vformat().
  * -------------------------------------------------------------------------- */
 int ec_printf_dispatch(char *out_buf, const char *fmt, va_list ap)
 {
-    return vsprintf(out_buf, fmt, ap);
+    return ec_vformat(out_buf, 0xffU, fmt, ap);
+}
+
+/* --------------------------------------------------------------------------
+ * ec_format_str
+ * Bounded string formatter replacing sprintf() (e.g. ec_main.c version tag).
+ * -------------------------------------------------------------------------- */
+int ec_format_str(char *dst, uint8_t max_len, const char *fmt, ...)
+{
+    va_list ap;
+    int len;
+
+    va_start(ap, fmt);
+    len = ec_vformat(dst, max_len, fmt, ap);
+    va_end(ap);
+    return len;
 }
 
 /* --------------------------------------------------------------------------

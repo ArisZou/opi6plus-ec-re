@@ -25,7 +25,6 @@
  *   - bank0:d2f0  (power_reason_clear_counters, 14B)
  */
 
-#include <stdio.h>
 #include "sdcc_compat.h"
 #include "it5570_mmio.h"
 #include "ec_globals.h"
@@ -71,6 +70,8 @@ extern void check_power_on_reason(void);                              /* bank0:d
 
 extern void ec_main_loop_dispatch(void);                              /* common:1a37 (uart_log.c) */
 extern void ec_log_printf(uint8_t enable, const char *fmt, ...);      /* bank0:ca02  (uart_log.c) */
+extern int ec_format_str(char *dst, uint8_t max_len,
+                         const char *fmt, ...);                       /* (uart_log.c) */
 
 extern void ext_flash_find_mem_cfg(void) BANKED;                             /* bank1:b246  (flash_smfi.c) */
 extern void ext_flash_update_board_id(uint8_t cur_id,
@@ -310,8 +311,8 @@ void ec_warm_boot_entry(void)
     }
 
     /* Format 12-hex-digit build suffix into g_ec_version_str ("EC V1.13-...") */
-    (void)sprintf(&g_ec_version_str[9],  FMT_EC_VER_HEX6, EC_BUILD_ID_HI);
-    (void)sprintf(&g_ec_version_str[15], FMT_EC_VER_HEX6, EC_BUILD_ID_LO);
+    (void)ec_format_str(&g_ec_version_str[9],  7U, FMT_EC_VER_HEX6, EC_BUILD_ID_HI);
+    (void)ec_format_str(&g_ec_version_str[15], 7U, FMT_EC_VER_HEX6, EC_BUILD_ID_LO);
     ec_log_printf(1U, FMT_EC_BOOT_BANNER,
                   STR_EC_BOOT_TAG_A, STR_EC_BOOT_TAG_B, g_ec_version_str);
 
