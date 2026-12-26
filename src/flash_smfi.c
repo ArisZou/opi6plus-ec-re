@@ -149,17 +149,17 @@ void smfi_tramp_read_256(uint16_t buf_addr, uint8_t a_hi, uint8_t a_mid, uint8_t
 }
 
 /* --- ROM format strings (COMMON 0x5901..0x5a5c) --- */
-#define FMT_FLASH_ID              CODE_ARR(char, 0x5901) /* "Flash ID:%bx %bx %bx.\n" */
-#define FMT_FW_HDR_INFO           CODE_ARR(char, 0x5918) /* "Firmware header info: %lx %bx %bx %bx %bx.\n" */
-#define FMT_FW_HDR_MISMATCH       CODE_ARR(char, 0x5944) /* "Firmware header(%x) is not match: %bx %bx %bx %bx.\n" */
-#define FMT_ENTRY_NUM             CODE_ARR(char, 0x5978) /* "Entry num is %bd.\n" */
-#define FMT_MEM_ADDR              CODE_ARR(char, 0x598b) /* "MemoryAddress: %lx %bx %bx %bx %bx.\n" */
-#define FMT_BOARD_ID_INFO         CODE_ARR(char, 0x59b0) /* "Board ID is %bx, method is %bx, warning area:%bx.\n" */
-#define FMT_EXT_FLASH_MISSING     CODE_ARR(char, 0x59e3) /* "External flash is not exist.\n" */
-#define FMT_NO_MEM_CFG            CODE_ARR(char, 0x5a01) /* "Can't find memory config area...\n" */
-#define FMT_FLASH_MISSING         CODE_ARR(char, 0x5a23) /* "flash is not exist...\n" */
-#define FMT_BOARD_ID_UPDATE       CODE_ARR(char, 0x5a3a) /* "Update borad id form %bx to %bx.\n" */
-#define FMT_BOARD_ID_UNEXPECT     CODE_ARR(char, 0x5a5c) /* "Borad id is unexpect...  IDInFlash:%bx, CurrentID:%bx.\n" */
+#define FMT_FLASH_ID              "Flash ID:%bx %bx %bx.\n"
+#define FMT_FW_HDR_INFO           "Firmware header info: %lx %bx %bx %bx %bx.\n"
+#define FMT_FW_HDR_MISMATCH       "Firmware header(%x) is not match: %bx %bx %bx %bx.\n"
+#define FMT_ENTRY_NUM             "Entry num is %bd.\n"
+#define FMT_MEM_ADDR              "MemoryAddress: %lx %bx %bx %bx %bx.\n"
+#define FMT_BOARD_ID_INFO         "Board ID is %bx, method is %bx, warning area:%bx.\n"
+#define FMT_EXT_FLASH_MISSING     "External flash is not exist.\n"
+#define FMT_NO_MEM_CFG            "Can't find memory config area...\n"
+#define FMT_FLASH_MISSING         "flash is not exist...\n"
+#define FMT_BOARD_ID_UPDATE       "Update borad id form %bx to %bx.\n"
+#define FMT_BOARD_ID_UNEXPECT     "Borad id is unexpect...  IDInFlash:%bx, CurrentID:%bx.\n"
 
 /* --- Inline SMFI indirect command sequence helpers --- */
 static void smfi_cmd_begin(uint8_t ar3)
@@ -991,6 +991,27 @@ void smfi_pmc1_flash_boot_loop(void)
  * Applies 18 {addr_hi, addr_lo, val} records from g_smfi_sys_init_tbl (0x2952)
  * and clears bit 3 of ITE_SMFI_1032.
  * -------------------------------------------------------------------------- */
+static const __code reg_init_entry_t g_smfi_sys_init_tbl[18] = {
+    { 0x10U, 0x07U, 0x1fU },
+    { 0x20U, 0x0dU, 0x43U },
+    { 0x20U, 0x0aU, 0x02U },
+    { 0x14U, 0x08U, 0x4eU },
+    { 0x14U, 0x0aU, 0x00U },
+    { 0x20U, 0x06U, 0x84U },
+    { 0x13U, 0x02U, 0x00U },
+    { 0x13U, 0x00U, 0x48U },
+    { 0x15U, 0x06U, 0x41U },
+    { 0x15U, 0x16U, 0x41U },
+    { 0x17U, 0x00U, 0x11U },
+    { 0x17U, 0x01U, 0x11U },
+    { 0x17U, 0x02U, 0x11U },
+    { 0x17U, 0x04U, 0x04U },
+    { 0x17U, 0x05U, 0x04U },
+    { 0x17U, 0x06U, 0x04U },
+    { 0x1dU, 0x02U, 0x05U },
+    { 0x1dU, 0x05U, 0x04U }
+};
+
 void smfi_sys_reg_init_tbl(void) BANKED
 {
     uint8_t i;

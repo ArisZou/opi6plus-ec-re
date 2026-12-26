@@ -57,10 +57,10 @@ help:
 $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR)
 
-# Per-bank --codeseg assignment (COMMON modules use default CSEG)
-$(patsubst %,$(BUILD_DIR)/%.rel,$(BANK0_MODS)): CODESEG_FLAG := --codeseg BANK0
-$(patsubst %,$(BUILD_DIR)/%.rel,$(BANK1_MODS)): CODESEG_FLAG := --codeseg BANK1
-$(patsubst %,$(BUILD_DIR)/%.rel,$(BANK2_MODS)): CODESEG_FLAG := --codeseg BANK2
+# Per-bank --codeseg / --constseg assignment (COMMON modules use default CSEG/CONST)
+$(patsubst %,$(BUILD_DIR)/%.rel,$(BANK0_MODS)): CODESEG_FLAG := --codeseg BANK0 --constseg BANK0
+$(patsubst %,$(BUILD_DIR)/%.rel,$(BANK1_MODS)): CODESEG_FLAG := --codeseg BANK1 --constseg BANK1
+$(patsubst %,$(BUILD_DIR)/%.rel,$(BANK2_MODS)): CODESEG_FLAG := --codeseg BANK2 --constseg BANK2
 
 $(BUILD_DIR)/%.rel: src/%.c | $(BUILD_DIR)
 	$(SDCC) $(SDCC_CFLAGS) $(CODESEG_FLAG) -c $< -o $@

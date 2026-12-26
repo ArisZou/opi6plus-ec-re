@@ -28,27 +28,8 @@
 #include "it5570_mmio.h"
 #include "ec_globals.h"
 
-/* --- IDATA / DATA scratch used by misclassified KBS helpers --- */
-#if defined(__SDCC) || defined(SDCC)
-#define IDATA_REG(type, addr)     (*(__idata volatile type *)(addr))
-#else
-#define IDATA_REG(type, addr)     (*(volatile type *)(uintptr_t)(addr))
-#endif
-
-#define g_kbs_scan_state          DATA_REG(uint8_t, 0x49)
-#define g_kbs_scan_ctrl           DATA_REG(uint8_t, 0x4b)
-#define g_kbs_row_active          DATA_REG(uint8_t, 0x4c)
-#define g_kbs_row_col_curr        DATA_REG(uint8_t, 0x4d)
-#define g_kbs_row_col_last        DATA_REG(uint8_t, 0x4e)
-#define g_kbs_last_code           DATA_REG(uint8_t, 0x54)
-#define g_kbs_db_row              DATA_REG(uint8_t, 0x62)
-#define g_kbs_db_col              DATA_REG(uint8_t, 0x63)
-#define g_kbs_db_timer            DATA_REG(uint8_t, 0x64)
-#define g_kbs_ksi_inv             DATA_REG(uint8_t, 0x65)
-#define g_kbs_ksi_hit             DATA_REG(uint8_t, 0x66)
-#define g_kbs_matrix_byte         DATA_REG(uint8_t, 0x67)
-#define g_kbs_col_mask            DATA_REG(uint8_t, 0x68)
-#define g_kbs_key_released        DATA_REG(uint8_t, 0x69)
+/* --- Relocated KBS globals live in src/ec_globals.c (declared in ec_globals.h) --- */
+#define g_kbs_scan_ctrl           g_kbc_fifo_save
 
 /* --- Shared Keil overlay args for ec_log_printf --- */
 #define g_log_arg_u32_a           XDATA_REG(uint32_t, 0x96c1)
@@ -70,15 +51,15 @@
 #define EC_MIRROR_PULSE_DELAY     10000U
 
 /* --- ROM format strings --- */
-#define FMT_OS_SET_RPM            CODE_ARR(char, 0x4057)
-#define FMT_OS_PD_FW_UPD          CODE_ARR(char, 0x407f)
-#define FMT_EC_MIRROR             CODE_ARR(char, 0x40af)
-#define FMT_ACPI_EVT_SET          CODE_ARR(char, 0x40bd)
-#define FMT_SANITY_CMD            CODE_ARR(char, 0x56ea)
-#define STR_SANITY_PU             CODE_ARR(char, 0x5655)
-#define STR_SANITY_SPACE          CODE_ARR(char, 0x5658)
-#define STR_SANITY_PD             CODE_ARR(char, 0x565b)
-#define STR_SANITY_CRLF           CODE_ARR(char, 0x56d9)
+#define FMT_OS_SET_RPM            "OS set rpm:%ld (%bx %bx %bx %bx) done.\n"
+#define FMT_OS_PD_FW_UPD          "OS trigger PD FW update, size:0x%lx, index:%bd."
+#define FMT_EC_MIRROR             "EC mirror...\n"
+#define FMT_ACPI_EVT_SET          "ACPI_INT_EventSet IntVal:%lx BITx:0x%lx.\n"
+#define FMT_SANITY_CMD            "SanityCmd: %bx %bx %bx %bx.\n"
+#define STR_SANITY_PU             "PU"
+#define STR_SANITY_SPACE          "  "
+#define STR_SANITY_PD             "PD"
+#define STR_SANITY_CRLF           "\r\n"
 
 /* --- External subsystem declarations --- */
 extern void ec_log_printf(uint8_t enable, const char *fmt, ...);
@@ -941,7 +922,7 @@ static uint8_t kbs_extract_row_nibble(void)
  * -------------------------------------------------------------------------- */
 static uint8_t kbs_load_matrix_byte(uint8_t row_idx)
 {
-    return IDATA_REG(uint8_t, (uint8_t)(0x6dU + row_idx));
+    return g_kbs_matrix_all_rows[row_idx];
 }
 
 /* --------------------------------------------------------------------------
@@ -964,7 +945,7 @@ void kbs_commit_key_event(void)
 {
     uint8_t col = kbs_get_col_idx_9e6d();
     uint8_t row = kbs_extract_row_nibble();
-    __idata volatile uint8_t *slot = (__idata volatile uint8_t *)(uint8_t)(0x6dU + row);
+    volatile __xdata uint8_t *slot = &g_kbs_matrix_all_rows[row];
 
     g_kbs_col_mask = (uint8_t)(1U << col);
     g_kbs_matrix_byte = (uint8_t)(*slot ^ g_kbs_col_mask);

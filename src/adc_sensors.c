@@ -58,7 +58,7 @@
 #define g_adc_init_idx            XDATA_REG(uint8_t, 0x960b)
 #define g_adc_init_mask           XDATA_REG(uint8_t, 0x960c)
 #define g_adc_raw_cache           XDATA_REG(uint16_t, 0x96ac)
-#define g_adc_cfg_table           CODE_ARR(uint8_t, 0x62e2)
+#define g_adc_cfg_table           (&g_adc_chan_desc_tbl[3])
 
 #define g_tsl_vis_raw_global      XDATA_REG(int32_t, 0x931a)
 #define g_tsl_reg_addr            XDATA_REG(uint8_t, 0x9575)
@@ -77,12 +77,12 @@
 #define g_tsl_vis_cache           XDATA_REG(uint16_t, 0x9582)
 
 /* --- Format strings in CODE space --- */
-#define FMT_ADC_TEMP_LOG          ((const char *)CODE_ARR(char, 0x41ff))
-#define FMT_TSL_REVID             ((const char *)CODE_ARR(char, 0x5da2))
-#define STR_TSL_OK                ((const char *)CODE_ARR(char, 0x5dbb))
-#define STR_TSL_FAIL              ((const char *)CODE_ARR(char, 0x5dc1))
-#define FMT_TSL_VIS               ((const char *)CODE_ARR(char, 0x5dc7))
-#define FMT_TSL_STATUS            ((const char *)CODE_ARR(char, 0x5dea))
+#define FMT_ADC_TEMP_LOG          "Channel%bd: (%bx, %bx)%.3fV T:%.3f(%.1f C) Rt:%.3f.\n"
+#define FMT_TSL_REVID             "TSL revid is 0x%bx(%s).\n"
+#define STR_TSL_OK                "right"
+#define STR_TSL_FAIL              "wrong"
+#define FMT_TSL_VIS               "Visdata 0x%bx%bx\n"
+#define FMT_TSL_STATUS            "TSL_STATUS 0x%bx\n"
 
 /* --- External subsystem declarations --- */
 extern void ec_log_printf(uint8_t enable, const char *fmt, ...);

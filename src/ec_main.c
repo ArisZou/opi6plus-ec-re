@@ -31,7 +31,6 @@
 #include "ec_globals.h"
 
 /* --- 8051 core SFR / SBIT definitions used during reset/startup --- */
-SFR_AT(SFR_SP,             0x81);
 SFR_AT(SFR_PCON,           0x87);
 SFR_AT(SFR_WDT_KEY_F7,     0xf7);
 
@@ -39,20 +38,14 @@ SBIT_AT(SBIT_P1_0,         0x90);
 SBIT_AT(SBIT_P1_1,         0x91);
 SBIT_AT(SBIT_P1_2,         0x92);
 
-#define IRAM_BYTE(addr)           (*(__idata volatile uint8_t *)(addr))
-#define IRAM_EARLY_SLOT_08        IRAM_BYTE(0x08)
-#define IRAM_SLEEP_GUARD_26       IRAM_BYTE(0x26)
-#define IRAM_SLEEP_GUARD_27       IRAM_BYTE(0x27)
-
 #define XDATA_BOOT_CLEAR_BASE     0x8000U
 #define XDATA_BOOT_CLEAR_LEN      0x1800U /* 6144 bytes: 0x8000..0x97ff */
-#define C_INITSEG_TABLE_ADDR      0x0736U
 
 /* --- ROM format strings and build IDs patched into g_ec_version_str --- */
-#define FMT_EC_VER_HEX6           CODE_ARR(char, 0x1cbe)
-#define FMT_EC_BOOT_BANNER        CODE_ARR(char, 0x1cc2)
-#define STR_EC_BOOT_TAG_A         CODE_ARR(char, 0x1cd9)
-#define STR_EC_BOOT_TAG_B         CODE_ARR(char, 0x1ce5)
+#define FMT_EC_VER_HEX6           "%lx"
+#define FMT_EC_BOOT_BANNER        "Build at: %s, %s, %s.\n"
+#define STR_EC_BOOT_TAG_A         "Sep 15 2025"
+#define STR_EC_BOOT_TAG_B         "16:19:35"
 #define EC_BUILD_ID_HI            0x007e90edUL
 #define EC_BUILD_ID_LO            0x004de22cUL
 
@@ -109,7 +102,7 @@ extern void isr_timer2(void) INTERRUPT(5) USING_BANK(2);              /* common:
  * -------------------------------------------------------------------------- */
 static void early_pin_init_2a0a(void)
 {
-    IRAM_EARLY_SLOT_08 = 0x0aU;
+    g_iram_early_slot_08 = 0x0aU;
     SBIT_P1_0 = 1;
     SBIT_P1_1 = 0;
     SBIT_P1_2 = 0;
@@ -174,90 +167,130 @@ static uint8_t boot_loop_poll_ready(void)
 }
 
 /* --------------------------------------------------------------------------
- * keil_c_initseg_unpack
- * Original: common:00b5..00e4 & common:00ed..0130
- * Interprets the Keil C51 ?C_INITSEG record stream rooted at CODE 0x0736:
- *   mode 0x00: IDATA copy  (1-byte addr, N data bytes)
- *   mode 0x40: PDATA copy  (1-byte addr, N data bytes)
- *   mode 0x80: XDATA copy  (2-byte BE addr, N data bytes)
- *   mode 0xc0: BIT init    (N bytes: bit[7]=val, bits[6:3]=byte-0x20, bits[2:0]=bit)
- * Length uses 6 bits normally, or 13 bits when header bit 5 (0x20) is set.
+ * ec_init_xdata_defaults
+ * Verified C replacement for Keil ?C_INITSEG (ec_fw.bin 0x0736..0x09e1:
+ * 81 XDATA-only entries, 57 zero-filled + 24 non-zero; 0 IDATA/PDATA/BIT).
+ * Runs after XDATA 0x8000..0x97FF zero-clear so only non-zero blocks need
+ * copying into XDATA.
  * -------------------------------------------------------------------------- */
-static void keil_c_initseg_unpack(const __code uint8_t *tbl)
+static const __code uint8_t s_init_ec_version_str[22] =
+    "EC V1.13-0123456789AB";
+
+static const __code uint8_t s_init_pwr_reason_names[48] = {
+    'A', 'C', 0,   0,   0,   0,   0, 0,
+    'D', 'C', 0,   0,   0,   0,   0, 0,
+    'A', 'C', '_', 'L', 'I', 'D', 0, 0,
+    'D', 'C', '_', 'L', 'I', 'D', 0, 0,
+    'A', 'C', '_', 'D', 'C', 0,   0, 0,
+    'u', 'n', 'k', 'n', 'o', 'w', 0, 0
+};
+
+static const __code uint8_t s_init_fan_temp_hi[7] = {
+    0x00U, 0x28U, 0x32U, 0x3cU, 0x41U, 0x48U, 0xc8U
+};
+
+static const __code uint8_t s_init_fan_temp_lo[7] = {
+    0x00U, 0x19U, 0x2eU, 0x38U, 0x3eU, 0x43U, 0xc8U
+};
+
+static const __code uint8_t s_init_tstate_tbl[21] = {
+    0x00U, 0x00U, 0x00U,
+    0x01U, 0x00U, 0x00U,
+    0x02U, 0x28U, 0x16U,
+    0x03U, 0x3cU, 0x1dU,
+    0x04U, 0x50U, 0x23U,
+    0x05U, 0x5aU, 0x26U,
+    0x06U, 0x64U, 0x29U
+};
+
+static const __code uint8_t s_init_fan_mode_names[60] = {
+    'm', 'a', 'n', 'u', 'a', 'l', 0,   0,   0,   0,   0,   0,
+    'a', 'u', 't', 'o', 0,   0,   0,   0,   0,   0,   0,   0,
+    'm', 'u', 't', 'e', 0,   0,   0,   0,   0,   0,   0,   0,
+    'n', 'o', 'r', 'm', 'a', 'l', 0,   0,   0,   0,   0,   0,
+    'p', 'e', 'r', 'f', 'o', 'r', 'm', 'a', 'n', 'c', 'e', 0
+};
+
+static const __code uint8_t s_init_pd_pdo_950c[7] = {
+    0x00U, 0x2cU, 0x00U, 0x91U, 0x00U, 0x11U, 0x37U
+};
+
+static const __code uint8_t s_init_gpio_port_letters[11] = {
+    'A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J', 'M'
+};
+
+static const __code uint8_t s_init_os_wgpio_allowlist[7] = {
+    0x13U, 0x16U, 0x23U, 0x24U, 0x48U, 0x4aU, 0x55U
+};
+
+static const __code uint8_t s_init_pmic_tbl_95ab[92] = {
+    0x00U, 0x0fU, 0x0fU, 0x0eU, 0x01U, 0x66U, 0x66U, 0x66U,
+    0x02U, 0x00U, 0x00U, 0xc0U, 0x03U, 0x00U, 0x00U, 0x08U,
+    0x04U, 0x50U, 0x50U, 0x50U, 0x05U, 0x34U, 0x34U, 0x34U,
+    0x0aU, 0xc0U, 0x00U, 0xc0U, 0x0bU, 0x3cU, 0x00U, 0x3cU,
+    0x0cU, 0x00U, 0x00U, 0x00U, 0x0dU, 0x25U, 0x25U, 0x25U,
+    0x0eU, 0x00U, 0x00U, 0x00U, 0x0fU, 0x65U, 0x65U, 0x65U,
+    0x20U, 0x04U, 0x04U, 0x04U, 0x24U, 0x00U, 0x00U, 0x00U,
+    0x25U, 0x65U, 0x65U, 0x65U, 0x30U, 0x11U, 0x11U, 0x11U,
+    0x31U, 0x02U, 0x02U, 0x02U, 0x32U, 0x17U, 0x17U, 0x17U,
+    0x33U, 0x02U, 0x02U, 0x02U, 0x36U, 0x62U, 0x62U, 0x62U,
+    0x37U, 0xdaU, 0xdeU, 0xdaU, 0x38U, 0x2cU, 0x2cU, 0x2cU,
+    0x39U, 0x81U, 0x81U, 0x81U
+};
+
+static void xdata_copy_from_code(uint16_t dst, const __code uint8_t *src, uint8_t len)
 {
-    const __code uint8_t *p = tbl;
+    uint8_t i;
 
-    for (;;) {
-        uint8_t hdr = *p++;
-        uint8_t mode;
-        uint16_t count;
-        uint16_t i;
-
-        if (hdr == 0U) {
-            break;
-        }
-
-        if ((hdr & 0x20U) != 0U) {
-            count = (uint16_t)(((uint16_t)(hdr & 0x1fU) << 8) | *p++);
-        } else {
-            count = (uint16_t)(hdr & 0x3fU);
-            if (count == 0U) {
-                count = 256U;
-            }
-        }
-
-        mode = (uint8_t)(hdr & 0xc0U);
-        if (mode == 0x00U || mode == 0x40U) {
-            uint8_t dst = *p++;
-            for (i = 0U; i < count; i++) {
-                uint8_t val = *p++;
-                if (mode == 0x00U) {
-                    IRAM_BYTE((uint8_t)(dst + i)) = val;
-                } else {
-                    XDATA_REG(uint8_t, (uint16_t)((uint8_t)(dst + i))) = val;
-                }
-            }
-        } else if (mode == 0xc0U) {
-            for (i = 0U; i < count; i++) {
-                uint8_t rec = *p++;
-                uint8_t byte_addr = (uint8_t)(0x20U | ((rec >> 3) & 0x0fU));
-                uint8_t mask = (uint8_t)(1U << (rec & 0x07U));
-                if ((rec & 0x80U) != 0U) {
-                    IRAM_BYTE(byte_addr) |= mask;
-                } else {
-                    IRAM_BYTE(byte_addr) &= (uint8_t)~mask;
-                }
-            }
-        } else {
-            uint16_t xdst = (uint16_t)(((uint16_t)p[0] << 8) | p[1]);
-            p += 2;
-            for (i = 0U; i < count; i++) {
-                XDATA_REG(uint8_t, (uint16_t)(xdst + i)) = *p++;
-            }
-        }
+    for (i = 0U; i < len; i++) {
+        XDATA_REG(uint8_t, (uint16_t)(dst + i)) = src[i];
     }
+}
+
+static void ec_init_xdata_defaults(void)
+{
+    xdata_copy_from_code(0x9109U, s_init_ec_version_str,    22U);
+    XDATA_REG(uint8_t, 0x9241U) = 0x05U; /* g_pwr_state_prev */
+    xdata_copy_from_code(0x924dU, s_init_pwr_reason_names,  48U);
+    XDATA_REG(uint8_t, 0x9322U) = 0x64U; /* g_ec_cmd_param_931e[4] */
+    XDATA_REG(uint8_t, 0x9323U) = 0x01U; /* g_ec_cmd_ctrl_9323 */
+    XDATA_REG(uint8_t, 0x93a6U) = 0x01U; /* g_fan_mode_prev */
+    XDATA_REG(uint8_t, 0x93a7U) = 0x01U; /* g_fan_mode_curr */
+    xdata_copy_from_code(0x93c0U, s_init_fan_temp_hi,        7U);
+    xdata_copy_from_code(0x93c7U, s_init_fan_temp_lo,        7U);
+    xdata_copy_from_code(0x93ceU, s_init_tstate_tbl,        21U);
+    xdata_copy_from_code(0x93e4U, s_init_fan_mode_names,    60U);
+    XDATA_REG(uint8_t, 0x9420U) = 0xffU; /* g_led_state_curr */
+    XDATA_REG(uint8_t, 0x9421U) = 0xffU; /* g_led_state_prev */
+    xdata_copy_from_code(0x950cU, s_init_pd_pdo_950c,        7U);
+    xdata_copy_from_code(0x9531U, s_init_gpio_port_letters, 11U);
+    XDATA_REG(uint8_t, 0x9559U) = 0xffU; /* g_board_id_in_flash */
+    XDATA_REG(uint8_t, 0x955aU) = 0xffU; /* g_board_id_method */
+    XDATA_REG(uint8_t, 0x955eU) = 0x10U; /* g_ext_flash_hdr_addr = 0x00100000 BE */
+    XDATA_REG(uint8_t, 0x9565U) = 0x3fU;
+    XDATA_REG(uint8_t, 0x9566U) = 0x06U; /* g_pca9535_port1_cfg */
+    XDATA_REG(uint8_t, 0x9567U) = 0xffU; /* g_bat_rsoc_prev */
+    XDATA_REG(uint8_t, 0x9590U) = 0x19U; /* g_pvt_temp_cached = 25.0 (Q8.8 BE) */
+    xdata_copy_from_code(0x9595U, s_init_os_wgpio_allowlist, 7U);
+    xdata_copy_from_code(0x95abU, s_init_pmic_tbl_95ab,     92U);
 }
 
 /* --------------------------------------------------------------------------
  * ec_main_entry
  * Original: common:0070 (555B across 3 ranges: 0070, 00ed, 0200)
- * Full reset startup, ?C_INITSEG unpack, board-ID/PD init, and superloop.
+ * Full reset startup, XDATA default init, board-ID/PD init, and superloop.
+ * Note: SDCC crt0 initializes SP, DSEG, BSEG, and XSEG (0x0200..0x0FFF)
+ * before main(), so we never wipe IRAM or overwrite SP.
  * -------------------------------------------------------------------------- */
 void ec_main_entry(void)
 {
     uint16_t i;
-    uint8_t iram_idx;
 
-    /* --- Range 1 (0x0070..0x00b1): RAM clear & early SMFI/GCTRL setup --- */
-    for (iram_idx = 0xffU; iram_idx != 0U; iram_idx--) {
-        IRAM_BYTE(iram_idx) = 0U;
-    }
-
+    /* --- Range 1 (0x0070..0x00b1): XDATA clear & early SMFI/GCTRL setup --- */
     for (i = 0U; i < XDATA_BOOT_CLEAR_LEN; i++) {
         XDATA_REG(uint8_t, (uint16_t)(XDATA_BOOT_CLEAR_BASE + i)) = 0U;
     }
 
-    SFR_SP = 0xc0U;
     ITE_SMFI_FPCFG = 0x3fU;
     ITE_SMFI_1005 |= 0x80U;
 
@@ -269,12 +302,11 @@ void ec_main_entry(void)
     g_gctrl_rsts_saved = ITE_GCTRL_RSTS;
     gctrl_save_and_clear_rsts();
 
-    /* --- Range 2 (0x00ed..0x0130, 0x00b2..0x00e3): Keil ?C_INITSEG unpack --- */
-    keil_c_initseg_unpack(CODE_ARR(uint8_t, C_INITSEG_TABLE_ADDR));
+    /* --- Range 2 (0x00ed..0x0130): Verified XDATA defaults (replaces ?C_INITSEG) --- */
+    ec_init_xdata_defaults();
 
     /* --- Range 3 (0x0200..0x0370): Firmware entry & main superloop --- */
     disable_global_irqs();
-    SFR_SP = 0xc0U;
     early_pin_init_2a0a();
     gctrl_save_and_clear_rsts();
 
@@ -348,8 +380,8 @@ void ec_main_entry(void)
         ec_main_loop_dispatch();
         boot_irq_enable_072a();
         NOP(); NOP(); NOP(); NOP();
-        if (IRAM_SLEEP_GUARD_26 == 0U &&
-            IRAM_SLEEP_GUARD_27 == 0U &&
+        if (g_tmr_shared_bits == 0U &&
+            g_tmr_shared_bits_hi == 0U &&
             ec_any_flag_active() == 0U) {
             SFR_PCON = 0x01U;
         }

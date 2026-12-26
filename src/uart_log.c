@@ -26,21 +26,10 @@
 SBIT_AT(SBIT_RI,  0x98); /* SCON.0 */
 SBIT_AT(SBIT_TI,  0x99); /* SCON.1 */
 
-/* --- Internal DATA RAM flags shared with main loop & timers --- */
-#define g_task_flag_18            DATA_REG(uint8_t, 0x18)
-#define g_task_flag_19            DATA_REG(uint8_t, 0x19)
-#define g_tick_div10              DATA_REG(uint8_t, 0x43)
-#define g_tick_phase              DATA_REG(uint8_t, 0x44)
-#define g_tick_outer              DATA_REG(uint8_t, 0x45)
-#define g_tick_toggle             DATA_REG(uint8_t, 0x46)
-#define g_hid_mode_flags          DATA_REG(uint8_t, 0x40)
-
-#if defined(__SDCC) || defined(SDCC)
-#define IDATA_REG(type, addr)     (*(__idata volatile type *)(addr))
-#else
-#define IDATA_REG(type, addr)     (*(volatile type *)(uintptr_t)(addr))
-#endif
-#define g_hid_repeat_active       IDATA_REG(uint8_t, 0x92)
+/* --- Relocated IRAM flags shared with main loop & timers (src/ec_globals.c) --- */
+#define g_task_flag_18            g_pwr_flags
+#define g_task_flag_19            g_pwr_init_mask_19
+#define g_hid_repeat_active       g_hid_mod_bitmap
 
 /* --- Misc XDATA scratch addresses referenced by misclassified main-loop code --- */
 #define g_kbc_pending_byte        XDATA_REG(uint8_t, 0x0106)
@@ -98,12 +87,33 @@ int ec_printf_dispatch(char *out_buf, const char *fmt, va_list ap)
  * Original: bank2:8fff (90B)
  * Configures GPIO pin direction/open-drain/pull via descriptor table 0x63ec.
  * -------------------------------------------------------------------------- */
-#define GPIO_DESC_BASE_63EC        0x63ecU /* stride 12: [0]ALT, [3]OUT, [6]GPDR, [9]GPOT */
+static const __code uint8_t s_gpio_desc_63ec_tbl[228] = {
+    0x01U, 0x11U, 0x04U, 0x01U, 0x11U, 0x00U, 0x01U, 0x11U, 0x08U, 0x01U, 0x11U, 0x0cU,
+    0x01U, 0x11U, 0x05U, 0x01U, 0x11U, 0x01U, 0x01U, 0x11U, 0x09U, 0x01U, 0x11U, 0x0dU,
+    0x01U, 0x11U, 0x06U, 0x01U, 0x11U, 0x02U, 0x01U, 0x11U, 0x0aU, 0x01U, 0x11U, 0x0eU,
+    0x01U, 0x11U, 0x07U, 0x01U, 0x11U, 0x03U, 0x01U, 0x11U, 0x0bU, 0x01U, 0x11U, 0x0fU,
+    0x01U, 0x11U, 0x15U, 0x01U, 0x11U, 0x14U, 0x01U, 0x11U, 0x16U, 0x01U, 0x11U, 0x17U,
+    0x01U, 0x11U, 0x19U, 0x01U, 0x11U, 0x18U, 0x01U, 0x11U, 0x1aU, 0x01U, 0x11U, 0x1bU,
+    0x01U, 0x11U, 0x1dU, 0x01U, 0x11U, 0x1cU, 0x01U, 0x11U, 0x1eU, 0x01U, 0x11U, 0x1fU,
+    0x01U, 0x11U, 0x21U, 0x01U, 0x11U, 0x20U, 0x01U, 0x11U, 0x22U, 0x01U, 0x11U, 0x23U,
+    0x01U, 0x11U, 0x25U, 0x01U, 0x11U, 0x24U, 0x01U, 0x11U, 0x26U, 0x01U, 0x11U, 0x27U,
+    0x01U, 0x11U, 0x29U, 0x01U, 0x11U, 0x28U, 0x01U, 0x11U, 0x2aU, 0x01U, 0x11U, 0x2bU,
+    0x01U, 0x11U, 0x2dU, 0x01U, 0x11U, 0x2cU, 0x01U, 0x11U, 0x2eU, 0x01U, 0x11U, 0x2fU,
+    0x01U, 0x11U, 0x31U, 0x01U, 0x11U, 0x30U, 0x01U, 0x11U, 0x32U, 0x01U, 0x11U, 0x33U,
+    0x01U, 0x11U, 0x35U, 0x01U, 0x11U, 0x34U, 0x01U, 0x11U, 0x36U, 0x01U, 0x11U, 0x37U,
+    0x01U, 0x11U, 0x39U, 0x01U, 0x11U, 0x38U, 0x01U, 0x11U, 0x3aU, 0x01U, 0x11U, 0x3bU,
+    0x01U, 0x11U, 0x3dU, 0x01U, 0x11U, 0x3cU, 0x01U, 0x11U, 0x3eU, 0x01U, 0x11U, 0x3fU,
+    0x01U, 0x11U, 0x41U, 0x01U, 0x11U, 0x40U, 0x01U, 0x11U, 0x42U, 0x01U, 0x11U, 0x43U,
+    0x01U, 0x11U, 0x45U, 0x01U, 0x11U, 0x44U, 0x01U, 0x11U, 0x46U, 0x01U, 0x11U, 0x47U,
+    0x01U, 0x11U, 0x49U, 0x01U, 0x11U, 0x48U, 0x01U, 0x11U, 0x4aU, 0x01U, 0x11U, 0x4bU,
+    0x01U, 0x11U, 0x4dU, 0x01U, 0x11U, 0x4cU, 0x01U, 0x11U, 0x4eU, 0x01U, 0x11U, 0x4fU
+};
+
 #define GPIO_DESC_FLAG_9698        XDATA_REG(uint8_t, 0x9698)
 
 static __xdata volatile uint8_t *gpio_desc_63ec_ptr(uint8_t port, uint8_t off)
 {
-    const __code uint8_t *entry = CODE_ARR(uint8_t, GPIO_DESC_BASE_63EC) + (uint16_t)port * 12U + off;
+    const __code uint8_t *entry = s_gpio_desc_63ec_tbl + (uint16_t)port * 12U + off;
     uint16_t addr = (uint16_t)(((uint16_t)entry[1] << 8) | entry[2]);
     return XDATA_ARR(uint8_t, addr);
 }
@@ -188,18 +198,11 @@ void gpio_desc_clr_alt(uint8_t pin)
  * Clears bitmask CODE[0x63eb] in *CODE_PTR(0x63e5), then writes CODE[0x63eb]
  * to *CODE_PTR(0x63e8).
  * -------------------------------------------------------------------------- */
-#define DESC_63E5_REG_A_PTR       CODE_ARR(uint8_t, 0x63e5)
-#define DESC_63E5_REG_B_PTR       CODE_ARR(uint8_t, 0x63e8)
-#define DESC_63E5_MASK            (*CODE_ARR(uint8_t, 0x63eb))
-
+/* Verified descriptor bytes from ROM 0x63e5..0x63eb: 0x1121 (IER7), 0x1120 (ISR7), mask 0x04 */
 void desc_63e5_clr_and_set(void)
 {
-    uint16_t addr_a = (uint16_t)(((uint16_t)DESC_63E5_REG_A_PTR[1] << 8) | DESC_63E5_REG_A_PTR[2]);
-    uint16_t addr_b = (uint16_t)(((uint16_t)DESC_63E5_REG_B_PTR[1] << 8) | DESC_63E5_REG_B_PTR[2]);
-    uint8_t mask = DESC_63E5_MASK;
-
-    XDATA_REG(uint8_t, addr_a) &= (uint8_t)~mask;
-    XDATA_REG(uint8_t, addr_b) = mask;
+    XDATA_REG(uint8_t, 0x1121U) &= (uint8_t)~0x04U;
+    XDATA_REG(uint8_t, 0x1120U) = 0x04U;
 }
 
 /* --------------------------------------------------------------------------
@@ -209,13 +212,13 @@ void desc_63e5_clr_and_set(void)
  * -------------------------------------------------------------------------- */
 void main_loop_resume_hook(void)
 {
-    *(__idata volatile uint8_t *)0xb0 &= (uint8_t)~0x80U;
+    g_iram_b0_flags &= (uint8_t)~0x80U;
 }
 
 /* --- Shared ROM format strings referenced by ec_main_loop_dispatch --- */
-#define FMT_UART2_IRQ_TRIG        CODE_ARR(char, 0x1cee) /* "Uart2 interrupt trigger.\n" */
-#define FMT_WU65_GPF5             CODE_ARR(char, 0x1d08) /* "WU65 GPF5:%bd.\n" */
-#define FMT_NORMAL_DEBUG          CODE_ARR(char, 0x1d18) /* "Normal debug info:%bd.\n" */
+#define FMT_UART2_IRQ_TRIG        "Uart2 interrupt trigger.\n"
+#define FMT_WU65_GPF5             "WU65 GPF5:%bd.\n"
+#define FMT_NORMAL_DEBUG          "Normal debug info:%bd.\n"
 
 /* --------------------------------------------------------------------------
  * uart_ring_push_byte

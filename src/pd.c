@@ -112,51 +112,51 @@
 #define g_i2c_wr_pec_or_cnt       XDATA_REG(uint8_t, 0x96bc)
 
 /* --- ROM format strings & literals (COMMON bank) --- */
-#define FMT_PD_W_TIMEOUT          CODE_ARR(char, 0x4f73)
-#define FMT_PD_R_STATUS           CODE_ARR(char, 0x4fa1)
-#define FMT_PD_R_ERROR            CODE_ARR(char, 0x4fd1)
-#define FMT_PD_R_ALT_STATUS       CODE_ARR(char, 0x4ff7)
-#define FMT_PD_R_ALT_ERROR        CODE_ARR(char, 0x502b)
-#define FMT_PD_CAP_BYTE           CODE_ARR(char, 0x5055)
-#define FMT_PD_PDO_BYTE           CODE_ARR(char, 0x5092)
-#define FMT_PD_PDO_VAR            CODE_ARR(char, 0x50ab)
-#define FMT_PD_PDO_FIXED          CODE_ARR(char, 0x50f1)
-#define FMT_PD_PDO_APDO           CODE_ARR(char, 0x5120)
-#define FMT_PD_RDO_BYTE           CODE_ARR(char, 0x5166)
-#define FMT_PD_RDO_ENTRY          CODE_ARR(char, 0x517f)
-#define FMT_PD_PREPARE_SWITCH     CODE_ARR(char, 0x51c3)
-#define FMT_PD_SELECT_PD1         CODE_ARR(char, 0x5243)
-#define FMT_PD_SELECT_PD2         CODE_ARR(char, 0x5280)
-#define FMT_PD_SRC_PDO_BYTE       CODE_ARR(char, 0x52bd)
-#define FMT_PD_MAX_PDO_CHG        CODE_ARR(char, 0x52d9)
-#define FMT_PD_SRC_PDO_ENTRY      CODE_ARR(char, 0x531f)
-#define FMT_PD_TRIG_INT           CODE_ARR(char, 0x534f)
-#define FMT_PD_CONN_STATUS_BYTE   CODE_ARR(char, 0x5371)
-#define FMT_PD_RTK_STATUS_BYTE    CODE_ARR(char, 0x5397)
-#define FMT_PD_IC_STATUS_BYTE     CODE_ARR(char, 0x53c1)
-#define FMT_PD_FW_VERSION         CODE_ARR(char, 0x53e0)
-#define FMT_PD_INIT               CODE_ARR(char, 0x53fa)
-#define FMT_PD_USB_CABLE          CODE_ARR(char, 0x541c)
-#define STR_PD_ATTACHED           CODE_ARR(char, 0x542c)
-#define STR_PD_UNATTACHED         CODE_ARR(char, 0x5435)
-#define FMT_PD_PROG_CHUNK         CODE_ARR(char, 0x5440)
-#define FMT_PD_W_FLASH_FAIL       CODE_ARR(char, 0x5471)
-#define FMT_PD_FW_UPD_STATE       CODE_ARR(char, 0x549b)
-#define STR_PD_START              CODE_ARR(char, 0x54c4)
-#define STR_PD_STOP               CODE_ARR(char, 0x54ca)
-#define STR_PD_VENDOR_EN_FAIL     CODE_ARR(char, 0x54cf)
-#define STR_PD_ERR_BLANK_INFO     CODE_ARR(char, 0x54ee)
-#define FMT_PD_NOW_CODE_BANK      CODE_ARR(char, 0x5505)
-#define STR_PD_ROM                CODE_ARR(char, 0x553a)
-#define STR_PD_FLASH              CODE_ARR(char, 0x553e)
-#define STR_PD_ERR_CODE_INFO      CODE_ARR(char, 0x5544)
-#define STR_PD_FLASH_EN_FAIL      CODE_ARR(char, 0x555a)
-#define STR_PD_FLASH_DIS_FAIL     CODE_ARR(char, 0x5577)
-#define STR_PD_ISP_VAL_FAIL       CODE_ARR(char, 0x5595)
-#define STR_PD_REBOOT_FAIL        CODE_ARR(char, 0x55b3)
-#define FMT_PD_NOW_RUNNING_BANK   CODE_ARR(char, 0x55d3)
-#define STR_PD_FW_UPD_FINISH      CODE_ARR(char, 0x55f7)
-#define STR_PD_FW_UPD_TERMINATE   CODE_ARR(char, 0x560d)
+#define FMT_PD_W_TIMEOUT          "wPDTransProtocol timeout addr:%bx error:%bx.\n"
+#define FMT_PD_R_STATUS           "rPDTransProtocol addr:%bx status:%bx, len:%bd.\n"
+#define FMT_PD_R_ERROR            "rPDTransProtocol addr:%bx error:%bx.\n"
+#define FMT_PD_R_ALT_STATUS       "rPDTransProtocol_Alt addr:%bx status:%bx, len:%bd.\n"
+#define FMT_PD_R_ALT_ERROR        "rPDTransProtocol_Alt addr:%bx error:%bx.\n"
+#define FMT_PD_CAP_BYTE           "rLen:%bd, capability[%bd]:%bx.\n"
+#define FMT_PD_PDO_BYTE           "rLen:%bd, PDO[%bd]:%bx.\n"
+#define FMT_PD_PDO_VAR            "PDO_b[%bd]: MaxCurrent:%.2f A, MinVoltage:%.2f V, MaxVoltage:%.2f V.\n"
+#define FMT_PD_PDO_FIXED          "PDO_f[%bd]: MaxCurrent:%.2f A, Voltage:%.2f V\n"
+#define FMT_PD_PDO_APDO           "PDO_a[%bd]: MaxCurrent:%.2f A, MinVoltage:%.2f V, MaxVoltage:%.2f V.\n"
+#define FMT_PD_RDO_BYTE           "rLen:%bd, RDO[%bd]:%bx.\n"
+#define FMT_PD_RDO_ENTRY          "RDO[%bd]: MaxCurrent:%.2f A, MinVoltage:%.2f V, MaxVoltage:%.2f V.\n"
+#define FMT_PD_PREPARE_SWITCH     "Prepare pd switch, PD1 MaxPdoCapacity MaxCurrent:%.2f A, Voltage:%.2f V; PD2 MaxPdoCapacity MaxCurrent:%.2f A, Voltage:%.2f V \n"
+#define FMT_PD_SELECT_PD1         "Select PD1 MaxPdoCapacity MaxCurrent:%.2f A, Voltage:%.2f V\n"
+#define FMT_PD_SELECT_PD2         "Select PD2 MaxPdoCapacity MaxCurrent:%.2f A, Voltage:%.2f V\n"
+#define FMT_PD_SRC_PDO_BYTE       "rLen:%bd, SrcPDO[%bd]:%bx.\n"
+#define FMT_PD_MAX_PDO_CHG        "PD(0x%bx) MaxPdoCapacity change to MaxCurrent:%.2f A, Voltage:%.2f V\n"
+#define FMT_PD_SRC_PDO_ENTRY      "SrcPDO[%bd]: MaxCurrent:%.2f A, Voltage:%.2f V\n"
+#define FMT_PD_TRIG_INT           "Trigger interrupt SlaveAddr:%bx.\n"
+#define FMT_PD_CONN_STATUS_BYTE   "rLen:%bd, CONNECTOR_STATUS[%bd]:%bx.\n"
+#define FMT_PD_RTK_STATUS_BYTE    "addr:%bx, rLen:%bd, RTK_STATUS[%bd]:%bx.\n"
+#define FMT_PD_IC_STATUS_BYTE     "rLen:%bd, IC_STATUS[%bd]:%bx.\n"
+#define FMT_PD_FW_VERSION         "PD%bd FW version is %04x\n"
+#define FMT_PD_INIT               "PD init addr:%bx, trig_addr:%bx.\n"
+#define FMT_PD_USB_CABLE          "usb cable %s. \n"
+#define STR_PD_ATTACHED           "attached"
+#define STR_PD_UNATTACHED         "unattached"
+#define FMT_PD_PROG_CHUNK         "PD prog (Cmd:%bx, addr:%04x, Dlen:%bd) %bx-%bx.\n"
+#define FMT_PD_W_FLASH_FAIL       "PD w flash curaddr:0x%04x (cnt:%bd) fail."
+#define FMT_PD_FW_UPD_STATE       "PD FW update(addr:%bx, index:%bd) %s...\n"
+#define STR_PD_START              "start"
+#define STR_PD_STOP               "stop"
+#define STR_PD_VENDOR_EN_FAIL     "PD vendor command enable fail."
+#define STR_PD_ERR_BLANK_INFO     "PD Error blank info..."
+#define FMT_PD_NOW_CODE_BANK      "PD now is in %s(%bd) code, running in bank%bx(%bx).\n"
+#define STR_PD_ROM                "rom"
+#define STR_PD_FLASH              "flash"
+#define STR_PD_ERR_CODE_INFO      "PD Error code info..."
+#define STR_PD_FLASH_EN_FAIL      "PD flash access enable fail."
+#define STR_PD_FLASH_DIS_FAIL     "PD flash access disable fail."
+#define STR_PD_ISP_VAL_FAIL       "PD flash isp validation fail."
+#define STR_PD_REBOOT_FAIL        "PD reboot at another bank fail."
+#define FMT_PD_NOW_RUNNING_BANK   "PD now is running in bank%bx(%bx).\n"
+#define STR_PD_FW_UPD_FINISH      "PD FW update finish.\n"
+#define STR_PD_FW_UPD_TERMINATE   "Terminate PD FW update...\n"
 
 /* --- External declarations --- */
 extern void ec_log_printf(uint8_t enable, const char *fmt, ...);

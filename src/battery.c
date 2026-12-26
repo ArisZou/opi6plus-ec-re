@@ -90,30 +90,30 @@
 #define g_i2c_xfer_pec_en         XDATA_REG(uint8_t, 0x96c3)
 
 /* --- ROM format strings & literals --- */
-#define FMT_ENTER_CHG_MODE        CODE_ARR(char, 0x3d28)
-#define FMT_BAT_RD_FAIL           CODE_ARR(char, 0x5a9e)
-#define FMT_BAT_WR_FAIL           CODE_ARR(char, 0x5ab1)
-#define FMT_BAT_DESIGN_CAP        CODE_ARR(char, 0x5ac4)
-#define FMT_BAT_DESIGN_VOLT       CODE_ARR(char, 0x5ae7)
-#define FMT_BAT_CYCLES            CODE_ARR(char, 0x5b07)
-#define FMT_BAT_CHG_CURR_FAIL     CODE_ARR(char, 0x5b22)
-#define FMT_BAT_SHIP_MODE         CODE_ARR(char, 0x5b56)
-#define STR_BAT_ENTER             CODE_ARR(char, 0x5b71)
-#define STR_BAT_EXIT              CODE_ARR(char, 0x5b77)
-#define FMT_BAT_LOW_SHDN          CODE_ARR(char, 0x5b9a)
-#define FMT_BAT_LOW_ALERT         CODE_ARR(char, 0x5bc3)
-#define FMT_BAT_PRECHG_PROT       CODE_ARR(char, 0x5be7)
-#define FMT_BAT_STATUS_LOG        CODE_ARR(char, 0x5c0f)
-#define STR_BAT_CHGING            CODE_ARR(char, 0x5cb4)
-#define STR_BAT_DISCHGING         CODE_ARR(char, 0x5cbb)
-#define STR_LID_OPEN              CODE_ARR(char, 0x5ccc)
-#define FMT_BAT_QUIT_SHDN         CODE_ARR(char, 0x5cd1)
-#define FMT_BAT_QUIT_SHIP         CODE_ARR(char, 0x5cf1)
-#define FMT_SCM3218_WR_FAIL       CODE_ARR(char, 0x5d3b)
-#define FMT_SCM3218_RD_FAIL       CODE_ARR(char, 0x5d54)
-#define FMT_SCM3218_RAW           CODE_ARR(char, 0x5d6d)
-#define FMT_SCM3218_REG           CODE_ARR(char, 0x5d86)
-#define FMT_CHG_MODE_AC_OUT       CODE_ARR(char, 0x5dfc)
+#define FMT_ENTER_CHG_MODE        "Enter in charge mode...\n"
+#define FMT_BAT_RD_FAIL           "rBatReg fail(%bx)\n"
+#define FMT_BAT_WR_FAIL           "wBatReg fail(%bx)\n"
+#define FMT_BAT_DESIGN_CAP        "Design capacity: (%bx, %bx)%dmAh.\n"
+#define FMT_BAT_DESIGN_VOLT       "Design voltage: (%bx, %bx)%mV.\n"
+#define FMT_BAT_CYCLES            "BAT Cycles: (%bx, %bx)%d.\n"
+#define FMT_BAT_CHG_CURR_FAIL     "rBATChargingCurrent fail, use pre-charger current.\n"
+#define FMT_BAT_SHIP_MODE         "Battery %s shipping mode.\n"
+#define STR_BAT_ENTER             "enter"
+#define STR_BAT_EXIT              "exit"
+#define FMT_BAT_LOW_SHDN          "EC trigger shutdown by soc less than 2.\n"
+#define FMT_BAT_LOW_ALERT         "Send bat less than 5% event to OS.\n"
+#define FMT_BAT_PRECHG_PROT       "long than 6 hours pre-charger protect.\n"
+#define FMT_BAT_STATUS_LOG        "%s, sChg:%02x(%s), FCC:%d mAh, RmnC:%d mAh, RSOC:%bd, V:%d mV, I:%d mA, temp:%d C, BAT(ol:%bd, expt V:%d mV, I:%d mA. sta:%04x, mode:%04x). Lid:%s. (PCT:%d,CT:%d).\n"
+#define STR_BAT_CHGING            "chging"
+#define STR_BAT_DISCHGING         "dis-chging"
+#define STR_LID_OPEN              "open"
+#define FMT_BAT_QUIT_SHDN         "Bat try%bd quit shutdown mode.\n"
+#define FMT_BAT_QUIT_SHIP         "Bat try%bd quit shipping mode.\n"
+#define FMT_SCM3218_WR_FAIL       "wSCM3218_word fail(%bx)\n"
+#define FMT_SCM3218_RD_FAIL       "rSCM3218_word fail(%bx)\n"
+#define FMT_SCM3218_RAW           "rSCM3218 raw:(0x%bx%bx)\n"
+#define FMT_SCM3218_REG           "rSCM3218 reg%bd:(0x%bx%bx)\n"
+#define FMT_CHG_MODE_AC_OUT       "AC plug out in charge mode, ec self shutdown...\n"
 
 /* --- External declarations --- */
 extern void ec_log_printf(uint8_t enable, const char *fmt, ...);

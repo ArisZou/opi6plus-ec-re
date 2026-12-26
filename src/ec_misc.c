@@ -85,30 +85,36 @@ SBIT_AT(SBIT_EA,           0xaf); /* IE.7 */
 #define EC_SPI_ROM_PARAM_B        XDATA_REG(uint8_t, 0x96bb)
 #define EC_SPI_ROM_PARAM_C        XDATA_REG(uint8_t, 0x96bc)
 
-#define EC_STATE_LUT_ADDR         CODE_ARR(uint8_t, 0x0df9)
-#define EC_ROM_DISPATCH_LO        CODE_ARR(uint8_t, 0x3cb0)
-#define EC_ROM_DISPATCH_HI        CODE_ARR(uint8_t, 0x3cb2)
-#define EC_ROM_DISPATCH_AUX       CODE_ARR(uint8_t, 0x3cb4)
+/* Verified ROM lookup tables (was 0x0df9 and 0x3cb0..0x3cb5) */
+static const __code uint8_t s_ec_state_lut[64] = {
+    0x00U, 0xfaU, 0xabU, 0xaaU, 0xfcU, 0xeeU, 0xfaU, 0xfeU, 0xfaU, 0x83U, 0xfaU, 0xeeU, 0xaaU, 0xfaU, 0x02U, 0x84U,
+    0x00U, 0x43U, 0x41U, 0x3fU, 0x3dU, 0x3bU, 0x3cU, 0x58U, 0x64U, 0x44U, 0x42U, 0x40U, 0x3eU, 0x0fU, 0x29U, 0x59U,
+    0x65U, 0x38U, 0x2aU, 0x70U, 0x1dU, 0x10U, 0x02U, 0x5aU, 0x66U, 0x71U, 0x2cU, 0x1fU, 0x1eU, 0x11U, 0x03U, 0x5bU,
+    0x67U, 0x2eU, 0x2dU, 0x20U, 0x12U, 0x05U, 0x04U, 0x5cU, 0x68U, 0x39U, 0x2fU, 0x21U, 0x14U, 0x13U, 0x06U, 0x5dU
+};
+#define EC_ROM_DISPATCH_ADDR_LO   0x1042U /* was CODE[0x3cb0..0x3cb1] */
+#define EC_ROM_DISPATCH_ADDR_HI   0x1041U /* was CODE[0x3cb2..0x3cb3] */
+#define EC_ROM_DISPATCH_ADDR_AUX  0x1040U /* was CODE[0x3cb4..0x3cb5] */
 
-/* --- Direct IRAM/SFR scratch slots used in early startup --- */
-#define IRAM_STATE_REG            (*(__idata volatile uint8_t *)0x2b)
-#define IRAM_FLAG_REG             (*(__idata volatile uint8_t *)0x19)
-#define IRAM_EARLY_20             (*(__idata volatile uint8_t *)0x20)
-#define IRAM_EARLY_22             (*(__idata volatile uint8_t *)0x22)
-#define IRAM_EARLY_25             (*(__idata volatile uint8_t *)0x25)
-#define IRAM_EARLY_26             (*(__idata volatile uint8_t *)0x26)
-#define IRAM_EARLY_27             (*(__idata volatile uint8_t *)0x27)
-#define IRAM_EARLY_28             (*(__idata volatile uint8_t *)0x28)
-#define IRAM_EARLY_29             (*(__idata volatile uint8_t *)0x29)
-#define IRAM_EARLY_2A             (*(__idata volatile uint8_t *)0x2a)
-#define IRAM_EARLY_40             (*(__idata volatile uint8_t *)0x40)
-#define IRAM_EARLY_41             (*(__idata volatile uint8_t *)0x41)
-#define IRAM_EARLY_96             (*(__idata volatile uint8_t *)0x96)
-#define IRAM_EARLY_B0             (*(__idata volatile uint8_t *)0xb0)
-#define IRAM_EARLY_B1             (*(__idata volatile uint8_t *)0xb1)
-#define IRAM_EARLY_B2             (*(__idata volatile uint8_t *)0xb2)
-#define IRAM_EARLY_B4             (*(__idata volatile uint8_t *)0xb4)
-#define IRAM_EARLY_B5             (*(__idata volatile uint8_t *)0xb5)
+/* --- Relocated IRAM state/flag aliases (defined in src/ec_globals.c) --- */
+#define IRAM_STATE_REG            g_ec_state_reg
+#define IRAM_FLAG_REG             g_pwr_init_mask_19
+#define IRAM_EARLY_20             g_kbc_misc_bits_20
+#define IRAM_EARLY_22             g_iram_early_22
+#define IRAM_EARLY_25             g_iram_early_25
+#define IRAM_EARLY_26             g_tmr_shared_bits
+#define IRAM_EARLY_27             g_tmr_shared_bits_hi
+#define IRAM_EARLY_28             g_iram_early_28
+#define IRAM_EARLY_29             g_kbc_mod_bits_29
+#define IRAM_EARLY_2A             g_iram_early_2a
+#define IRAM_EARLY_40             g_hid_mode_flags
+#define IRAM_EARLY_41             g_tmr1_ctrl_flags
+#define IRAM_EARLY_96             g_kbs_typematic_lo
+#define IRAM_EARLY_B0             g_iram_b0_flags
+#define IRAM_EARLY_B1             g_iram_early_b1
+#define IRAM_EARLY_B2             g_kbc_status_b2
+#define IRAM_EARLY_B4             g_kbs_repeat_meta
+#define IRAM_EARLY_B5             g_iram_early_b5
 
 /* --- External helpers from other EC modules --- */
 extern void kbc_subsystem_init_987c(void) BANKED;
@@ -244,13 +250,10 @@ void early_boot_state_init(void)
 /* --------------------------------------------------------------------------
  * spi_rom_dispatch_write
  * Original: bank0:c846 (14B)
- * Reads a big-endian 16-bit XDATA address from CODE `tbl_addr` and writes val.
+ * Writes `val` to the resolved SMFI dispatch XDATA register `dst_addr`.
  * -------------------------------------------------------------------------- */
-void spi_rom_dispatch_write(uint16_t tbl_addr, uint8_t val)
+void spi_rom_dispatch_write(uint16_t dst_addr, uint8_t val)
 {
-    const __code uint8_t *tbl = CODE_ARR(uint8_t, tbl_addr);
-    uint16_t dst_addr = (uint16_t)(((uint16_t)tbl[0] << 8) | tbl[1]);
-
     XDATA_REG(uint8_t, dst_addr) = val;
 }
 
@@ -313,7 +316,7 @@ uint8_t ec_state_table_lookup(void)
     }
 
     IRAM_STATE_REG = (uint8_t)((IRAM_STATE_REG & 0xc0U) | EC_EARLY_STATE_BYTE);
-    return EC_STATE_LUT_ADDR[idx];
+    return s_ec_state_lut[idx];
 }
 
 /* --------------------------------------------------------------------------
@@ -400,18 +403,16 @@ void ec_early_init(void)
 /* --------------------------------------------------------------------------
  * ec_ram_zero_init
  * Original: common:28e1 (49B)
- * Zeroes XDATA 0x0000..0x00ff, IDATA 0x20..0xbf, and XDATA 0x9000..0x97ff.
+ * Zeroes fixed XDATA windows 0x0000..0x00ff and 0x9000..0x97ff.
+ * Note: Original IDATA 0x20..0xbf wipe is omitted because SDCC crt0 already
+ * zeroes DSEG/BSEG/XSEG and uses 0x21..0xFF for the --stack-auto stack.
  * -------------------------------------------------------------------------- */
 void ec_ram_zero_init(void)
 {
     uint16_t addr;
-    uint8_t iaddr;
 
     for (addr = 0x0000U; addr < 0x0100U; addr++) {
         XDATA_REG(uint8_t, addr) = 0U;
-    }
-    for (iaddr = 0x20U; iaddr < 0xc0U; iaddr++) {
-        *(__idata volatile uint8_t *)iaddr = 0U;
     }
     for (addr = 0x9000U; addr < 0x9800U; addr++) {
         XDATA_REG(uint8_t, addr) = 0U;
@@ -431,11 +432,10 @@ void spi_rom_call_setup(uint8_t param_a, uint16_t fn_ptr)
     EC_SPI_ROM_PARAM_B = (uint8_t)(fn_ptr >> 8);
     EC_SPI_ROM_PARAM_C = (uint8_t)(fn_ptr & 0xffU);
 
-    ctrl_ptr = (__xdata uint8_t *)(((uint16_t)EC_ROM_DISPATCH_LO[0] << 8) |
-                                   EC_ROM_DISPATCH_LO[1]);
+    ctrl_ptr = (__xdata uint8_t *)EC_ROM_DISPATCH_ADDR_LO;
     *ctrl_ptr = 0x80U;
-    spi_rom_dispatch_write(0x3cb2U, EC_SPI_ROM_PARAM_B);
-    spi_rom_dispatch_write(0x3cb4U, EC_SPI_ROM_PARAM_C);
+    spi_rom_dispatch_write(EC_ROM_DISPATCH_ADDR_HI, EC_SPI_ROM_PARAM_B);
+    spi_rom_dispatch_write(EC_ROM_DISPATCH_ADDR_AUX, EC_SPI_ROM_PARAM_C);
     *ctrl_ptr = 0x00U;
 }
 

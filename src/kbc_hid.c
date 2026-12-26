@@ -42,52 +42,10 @@
 #include "it5570_mmio.h"
 #include "ec_globals.h"
 
-/* --- IDATA / DATA scratch used by KBS, FIFO & PS/2 --- */
-#if defined(__SDCC) || defined(SDCC)
-#define IDATA_REG(type, addr)     (*(__idata volatile type *)(addr))
-#else
-#define IDATA_REG(type, addr)     (*(volatile type *)(uintptr_t)(addr))
-#endif
-
-#define g_hid_mode_flags          DATA_REG(uint8_t, 0x40)
-#define g_kbs_scan_state          DATA_REG(uint8_t, 0x49)
-#define g_kbc_fifo_idx            DATA_REG(uint8_t, 0x4a) /* hi=tail, lo=head */
-#define g_kbc_fifo_save           DATA_REG(uint8_t, 0x4b) /* lo=saved tail */
-#define g_kbs_row_active          DATA_REG(uint8_t, 0x4c)
-#define g_kbs_row_col_curr        DATA_REG(uint8_t, 0x4d)
-#define g_kbs_row_col_last        DATA_REG(uint8_t, 0x4e)
-#define g_kbs_ext_row_col_curr    DATA_REG(uint8_t, 0x4f)
-#define g_kbs_ext_scan_ctrl       DATA_REG(uint8_t, 0x51)
-#define g_kbs_ext_row_active      DATA_REG(uint8_t, 0x52)
-#define g_kbs_ext_scan_state      DATA_REG(uint8_t, 0x53)
-#define g_kbs_last_code           DATA_REG(uint8_t, 0x54)
-#define g_kbs_db_row              DATA_REG(uint8_t, 0x62)
-#define g_kbs_db_col              DATA_REG(uint8_t, 0x63)
-#define g_kbs_db_timer            DATA_REG(uint8_t, 0x64)
-#define g_kbs_matrix_byte         DATA_REG(uint8_t, 0x67)
-#define g_kbs_col_mask            DATA_REG(uint8_t, 0x68)
-#define g_kbs_key_released        DATA_REG(uint8_t, 0x69)
-#define g_kbs_ext_loop_flag       DATA_REG(uint8_t, 0x6a)
-#define g_kbs_matrix_rows         IDATA_REG(uint8_t, 0x6d) /* 16 std rows at 0x6d..0x7c */
-#define g_kbs_ext_matrix_rows     IDATA_REG(uint8_t, 0x7d) /* 3 ext rows at 0x7d..0x7f */
-#define g_ps2_active_ch           IDATA_REG(uint8_t, 0x84)
-#define g_hid_mod_bitmap          IDATA_REG(uint8_t, 0x92)
-#define g_ps2_ch1_data            IDATA_REG(uint8_t, 0x97)
-#define g_ps2_ch2_data            IDATA_REG(uint8_t, 0x98)
-#define g_ps2_ch3_data            IDATA_REG(uint8_t, 0x99)
-#define g_ps2_rx_timeout          IDATA_REG(uint8_t, 0xaa)
-#define g_kbc_status_b0           IDATA_REG(uint8_t, 0xb0)
-#define g_kbc_status_b2           IDATA_REG(uint8_t, 0xb2)
-#define g_kbs_repeat_meta         IDATA_REG(uint8_t, 0xb4)
-#define g_kbs_mod_state           IDATA_REG(uint8_t, 0xbc) /* bit1=LShift,2=RShift,3=Alt,6=Fn */
-
-/* --- Event flag bytes (DATA 0x20..0x2f bit-addressable area) --- */
-#define g_kbc_event_bits_26       DATA_REG(uint8_t, 0x26) /* bit0=0x30, bit4=0x34, bit6=0x36, bit7=0x37 */
-#define g_kbc_event_bits_27       DATA_REG(uint8_t, 0x27) /* bit1=0x39 */
-#define g_kbc_misc_bits_20        DATA_REG(uint8_t, 0x20) /* bit2=0x02 */
-#define g_kbc_irq_bits_23         DATA_REG(uint8_t, 0x23) /* bit0=0x18 */
-#define g_kbc_mod_bits_29         DATA_REG(uint8_t, 0x29) /* bit0=0x48, bit1=0x49, bit2=0x4a */
-#define g_ps2_mode_bits_2c        DATA_REG(uint8_t, 0x2c) /* bit0=0x60 */
+/* --- Relocated KBS/FIFO/PS2 globals live in src/ec_globals.c (ec_globals.h) --- */
+#define g_kbc_status_b0           g_iram_b0_flags
+#define g_kbc_event_bits_26       g_tmr_shared_bits
+#define g_kbc_event_bits_27       g_tmr_shared_bits_hi
 
 /* --- Constants --- */
 #define KBC_FIFO_SIZE             16U
@@ -99,24 +57,78 @@
 #define KBS_KEY_EVT_REPEAT        2U
 
 /* --- ROM strings & scancode sequence literals --- */
-#define FMT_HID_WIFI_PKT          CODE_ARR(char, 0x16f5)
-#define FMT_HID_MEDIA_PKT         CODE_ARR(char, 0x1724)
-#define FMT_HID_KB_PKT            CODE_ARR(char, 0x1754)
-#define FMT_KBS_KEY_EVENT         CODE_ARR(char, 0x299d)
-#define STR_KBS_BREAK             CODE_ARR(char, 0x29bc)
-#define STR_KBS_REPEAT            CODE_ARR(char, 0x29c2)
-#define STR_KBS_MAKE              CODE_ARR(char, 0x29c9)
-#define SEQ_KBC_E0_F0             CODE_ARR(uint8_t, 0x29e6)
-#define SEQ_KBC_E0_F0_LSHIFT      CODE_ARR(uint8_t, 0x29e9)
-#define SEQ_KBC_E0_F0_RSHIFT      CODE_ARR(uint8_t, 0x29ed)
-#define SEQ_KBC_E0_LSHIFT         CODE_ARR(uint8_t, 0x29f1)
-#define SEQ_KBC_E0_RSHIFT         CODE_ARR(uint8_t, 0x29f4)
-#define SEQ_KBC_E0_WRAP_START     CODE_ARR(uint8_t, 0x29f7)
-#define SEQ_KBC_E0_WRAP_END       CODE_ARR(uint8_t, 0x29fb)
-#define STR_HOTKEY_FN_F1          CODE_ARR(char, 0x35b3)
-#define STR_HOTKEY_FN_SPACE       CODE_ARR(char, 0x35c2)
-#define STR_HOOK_FN_MAKE          CODE_ARR(char, 0x35d4)
-#define STR_HOOK_FN_BREAK         CODE_ARR(char, 0x35e7)
+#define FMT_HID_WIFI_PKT          "HID_Wifi_Packet:0x%bx 0x%bx 0x%bx 0x%bx 0x%bx\n"
+#define FMT_HID_MEDIA_PKT         "HID_Media_Packet:0x%bx 0x%bx 0x%bx 0x%bx 0x%bx\n"
+#define FMT_HID_KB_PKT            "HID_KB_Packet:0x%bx(ctrl), 0x%bx 0x%bx 0x%bx 0x%bx 0x%bx 0x%bx\n"
+#define FMT_KBS_KEY_EVENT         "Ln:%bd, Col:%bd, PS:0x%bx %s.\n"
+#define STR_KBS_BREAK             "break"
+#define STR_KBS_REPEAT            "repeat"
+#define STR_KBS_MAKE              "make"
+static const __code uint8_t SEQ_KBC_E0_F0[]         = { 0xe0U, 0xf0U, 0x00U };
+
+static const __code uint8_t SEQ_KBC_E0_F0_LSHIFT[]  = { 0xe0U, 0xf0U, 0x12U, 0x00U };
+
+static const __code uint8_t SEQ_KBC_E0_F0_RSHIFT[]  = { 0xe0U, 0xf0U, 0x59U, 0x00U };
+
+static const __code uint8_t SEQ_KBC_E0_LSHIFT[]     = { 0xe0U, 0x12U, 0x00U };
+
+static const __code uint8_t SEQ_KBC_E0_RSHIFT[]     = { 0xe0U, 0x59U, 0x00U };
+
+static const __code uint8_t SEQ_KBC_E0_WRAP_START[] = { 0xe0U, 0x12U, 0xe0U, 0x00U };
+
+static const __code uint8_t SEQ_KBC_E0_WRAP_END[]   = { 0xe0U, 0xf0U, 0x12U, 0x00U };
+
+static const __code uint8_t s_kbs_ext_row_data[102] = {
+    0x3dU, 0xb0U, 0xb0U, 0xb0U, 0x3eU, 0xb1U, 0xb1U, 0xb1U, 0x46U, 0xb2U, 0xb2U, 0xb2U, 0x45U, 0xbeU, 0xbeU, 0xbeU,
+    0x3cU, 0xb4U, 0xb4U, 0xb4U, 0x43U, 0xb5U, 0xb5U, 0xb5U, 0x44U, 0xb6U, 0xb6U, 0xb6U, 0x4dU, 0xb3U, 0xb3U, 0xb3U,
+    0x3bU, 0xb8U, 0xb8U, 0xb8U, 0x42U, 0xb9U, 0xb9U, 0xb9U, 0x4bU, 0xbaU, 0xbaU, 0xbaU, 0x4cU, 0xb7U, 0xb7U, 0xb7U,
+    0x3aU, 0xbcU, 0xbcU, 0xbcU, 0x41U, 0x41U, 0x41U, 0x41U, 0x49U, 0xbdU, 0xbdU, 0xbdU, 0x4aU, 0xbbU, 0xbbU, 0xbbU,
+    0x5aU, 0x81U, 0xa0U, 0xd0U, 0xa2U, 0xd1U, 0xa1U, 0xd2U, 0x0cU, 0xd3U, 0x03U, 0xd4U, 0x0bU, 0xd5U, 0x80U, 0xd6U,
+    0x0aU, 0xd7U, 0x01U, 0xd8U, 0x09U, 0xd9U, 0x78U, 0xdaU, 0xabU, 0xdbU, 0x76U, 0xdcU, 0x98U, 0xddU, 0x99U, 0xdeU,
+    0x9aU, 0xdfU, 0x9bU, 0xcfU, 0x29U, 0xceU
+};
+
+typedef struct { uint8_t mod_flags; uint8_t data_off; } kbs_ext_row_desc_t;
+static const __code kbs_ext_row_desc_t g_kbs_ext_row_map_tbl[35] = {
+    { 0x30U, 0x00U }, { 0x30U, 0x04U }, { 0x30U, 0x08U }, { 0x30U, 0x0cU }, { 0x30U, 0x10U },
+    { 0x30U, 0x14U }, { 0x30U, 0x18U }, { 0x30U, 0x1cU }, { 0x30U, 0x20U }, { 0x30U, 0x24U },
+    { 0x30U, 0x28U }, { 0x30U, 0x2cU }, { 0x30U, 0x30U }, { 0x30U, 0x34U }, { 0x30U, 0x38U },
+    { 0x30U, 0x3cU }, { 0x20U, 0x40U }, { 0x20U, 0x42U }, { 0x20U, 0x44U }, { 0x20U, 0x46U },
+    { 0x20U, 0x48U }, { 0x20U, 0x4aU }, { 0x20U, 0x4cU }, { 0x20U, 0x4eU }, { 0x20U, 0x50U },
+    { 0x20U, 0x52U }, { 0x20U, 0x54U }, { 0x20U, 0x56U }, { 0x20U, 0x58U }, { 0x20U, 0x5aU },
+    { 0x20U, 0x5cU }, { 0x20U, 0x5eU }, { 0x20U, 0x60U }, { 0x20U, 0x62U }, { 0x20U, 0x64U }
+};
+
+static const __code uint8_t g_kbs_ext_scancode_tbl[32] = {
+    0xc3U, 0xc1U, 0x77U, 0x7eU, 0xc0U, 0xc0U, 0xc2U, 0xc2U, 0x98U, 0xddU, 0x99U, 0xdeU, 0x9aU, 0xdfU, 0x9bU, 0xe0U,
+    0x94U, 0x9fU, 0x96U, 0x9eU, 0x97U, 0x9dU, 0x95U, 0x9cU, 0x76U, 0xdcU, 0xbeU, 0xbeU, 0xc4U, 0xc4U, 0xc5U, 0xc5U
+};
+
+static const __code uint8_t g_kbs_action_idx_tbl[156] = {
+    0x83U, 0x00U, 0x5aU, 0x01U, 0x1fU, 0x01U, 0x27U, 0x01U, 0x2fU, 0x01U, 0x37U, 0x01U, 0x3fU, 0x01U, 0x5eU, 0x01U,
+    0x02U, 0x05U, 0x04U, 0x05U, 0x08U, 0x05U, 0x08U, 0x06U, 0x10U, 0x05U, 0x10U, 0x06U, 0x40U, 0x05U, 0x20U, 0x05U,
+    0x00U, 0x00U, 0x00U, 0x04U, 0x01U, 0x04U, 0x84U, 0x00U, 0x6cU, 0x01U, 0x69U, 0x01U, 0x7dU, 0x01U, 0x7aU, 0x01U,
+    0x75U, 0x01U, 0x72U, 0x01U, 0x6bU, 0x01U, 0x74U, 0x01U, 0x4dU, 0x01U, 0x15U, 0x01U, 0x3bU, 0x01U, 0x34U, 0x01U,
+    0x23U, 0x01U, 0x32U, 0x01U, 0x21U, 0x01U, 0x48U, 0x01U, 0x10U, 0x01U, 0x3aU, 0x01U, 0x38U, 0x01U, 0x30U, 0x01U,
+    0x28U, 0x01U, 0x20U, 0x01U, 0x18U, 0x01U, 0x2bU, 0x01U, 0x40U, 0x01U, 0x50U, 0x01U, 0x00U, 0x00U, 0x00U, 0x00U,
+    0x6cU, 0x00U, 0x75U, 0x00U, 0x7dU, 0x00U, 0x7cU, 0x00U, 0x6bU, 0x00U, 0x73U, 0x00U, 0x74U, 0x00U, 0x7bU, 0x00U,
+    0x69U, 0x00U, 0x72U, 0x00U, 0x7aU, 0x00U, 0x79U, 0x00U, 0x70U, 0x00U, 0x71U, 0x00U, 0x4aU, 0x01U, 0x00U, 0x00U,
+    0x71U, 0x01U, 0x84U, 0x00U, 0x70U, 0x01U, 0x7cU, 0x01U, 0x41U, 0x01U, 0x49U, 0x01U, 0x00U, 0x00U, 0x00U, 0x00U,
+    0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U
+};
+
+static const __code uint8_t KBS_TYPEMATIC_RATE_LUT[32] = {
+    0x03U, 0x04U, 0x04U, 0x05U, 0x05U, 0x05U, 0x06U, 0x06U, 0x07U, 0x07U, 0x08U, 0x09U, 0x0aU, 0x0bU, 0x0bU, 0x0cU,
+    0x0dU, 0x0fU, 0x10U, 0x12U, 0x14U, 0x15U, 0x17U, 0x19U, 0x1bU, 0x1eU, 0x21U, 0x25U, 0x28U, 0x2bU, 0x2fU, 0x32U
+};
+
+static const __code uint8_t KBS_TYPEMATIC_DELAY_LUT[4] = {
+    0x19U, 0x32U, 0x4bU, 0x64U
+};
+#define STR_HOTKEY_FN_F1          "HotKey_Fn_F1.\n"
+#define STR_HOTKEY_FN_SPACE       "HotKey_Fn_SPACE.\n"
+#define STR_HOOK_FN_MAKE          "Hook_Fn_Key_Make.\n"
+#define STR_HOOK_FN_BREAK         "Hook_Fn_Key_Break.\n"
 
 /* --- External declarations (functions residing in other modules) --- */
 extern void ec_log_printf(uint8_t enable, const char *fmt, ...);
@@ -151,8 +163,8 @@ SBIT_AT(SBIT_TF1, 0x8f);
 #define KBC_KSO_SCAN_200B         XDATA_REG(uint8_t, 0x200b)
 #define KBS_EXT_ACTION_ARG_A5     XDATA_REG(uint8_t, 0x96a5)
 #define KBS_EXT_ACTION_ARG_A6     XDATA_REG(uint8_t, 0x96a6)
-#define KBS_EXT_COL_BITS_BC       (*(__idata volatile uint8_t *)0xbc)
-#define KBS_LED_STATUS_92         (*(__idata volatile uint8_t *)0x92)
+#define KBS_EXT_COL_BITS_BC       g_kbs_mod_state
+#define KBS_LED_STATUS_92         g_hid_mod_bitmap
 
 /* Original: bank0:8ccf (11B) — clears 16-byte KBC scan buffer 0x00e0..0x00ef */
 void kbc_clear_buf_e0(void)
@@ -192,7 +204,7 @@ void kbs_scan_prep_8ff3(void)
 /* Original: bank0:9e6d (2B) — returns current column index in IRAM 0x4d */
 uint8_t kbs_get_col_idx_9e6d(void)
 {
-    return *(__idata volatile uint8_t *)0x4d;
+    return g_kbs_row_col_curr;
 }
 
 /* Original: bank0:9e79 (11B) — drives KSO high (0xffff) at 0x1d00..0x1d01 */
@@ -260,7 +272,7 @@ void kbs_ext_action_930f(uint8_t arg, uint8_t evt)
 /* Original: bank0:9c34 (128B) — extended matrix debounce step */
 void kbs_ext_debounce_step(void)
 {
-    uint8_t curr = *(__idata volatile uint8_t *)0x4f;
+    uint8_t curr = g_kbs_ext_row_col_curr;
     uint8_t row = (uint8_t)((curr >> 4) & 0x0fU);
     uint8_t col = (uint8_t)(curr & 0x07U);
     uint8_t ksi_inv;
@@ -273,30 +285,30 @@ void kbs_ext_debounce_step(void)
     hit = (uint8_t)(ksi_inv & (uint8_t)(1U << col));
     KBC_KSO_CTRL_03 = 0xffU;
 
-    state = *(__idata volatile uint8_t *)0x53;
+    state = g_kbs_ext_scan_state;
     if (((hit != 0U) && ((state & 0x02U) == 0U)) ||
         ((hit == 0U) && ((state & 0x02U) != 0U))) {
         state &= (uint8_t)~0x10U;
     } else {
         state |= 0x10U;
     }
-    *(__idata volatile uint8_t *)0x53 = state;
+    g_kbs_ext_scan_state = state;
 
     if ((state & 0x10U) == 0U) {
-        *(__idata volatile uint8_t *)0x4f = 0U;
-        *(__idata volatile uint8_t *)0x53 = 0U;
+        g_kbs_ext_row_col_curr = 0U;
+        g_kbs_ext_scan_state = 0U;
         return;
     }
 
-    mat = *(__idata volatile uint8_t *)(uint8_t)(0x7dU + row);
+    mat = g_kbs_ext_matrix_rows[row];
     if (((mat & (uint8_t)(1U << col)) != 0U) ||
-        (*(__idata volatile uint8_t *)0x62 != (uint8_t)(row + 0x10U)) ||
-        (*(__idata volatile uint8_t *)0x63 != col) ||
-        (*(__idata volatile uint8_t *)0x64 == 0U)) {
+        (g_kbs_db_row != (uint8_t)(row + 0x10U)) ||
+        (g_kbs_db_col != col) ||
+        (g_kbs_db_timer == 0U)) {
         kbs_commit_ext_key_event();
     } else {
-        *(__idata volatile uint8_t *)0x4f = 0U;
-        *(__idata volatile uint8_t *)0x53 = 0U;
+        g_kbs_ext_row_col_curr = 0U;
+        g_kbs_ext_scan_state = 0U;
     }
 }
 
@@ -542,7 +554,7 @@ void kbs_select_ext_row(uint8_t row)
  */
 uint8_t kbs_detect_ghost_key(uint8_t new_mask, uint8_t row)
 {
-    __idata uint8_t *rows = &g_kbs_matrix_rows;
+    volatile __xdata uint8_t *rows = g_kbs_matrix_rows;
     uint8_t ign_inv = (uint8_t)~g_kbc_state_0026;
     uint8_t delta = (uint8_t)(new_mask & ign_inv);
     uint8_t combined;
@@ -623,7 +635,7 @@ static void kbs_arm_std_debounce(uint8_t col, uint8_t row, uint8_t is_make)
  */
 static void kbs_handle_matrix_bit(uint8_t col, uint8_t row)
 {
-    __idata uint8_t *rows = &g_kbs_matrix_rows;
+    volatile __xdata uint8_t *rows = g_kbs_matrix_rows;
     uint8_t bit_mask = (uint8_t)(1U << col);
 
     if ((rows[row] & bit_mask) != 0U) {
@@ -645,7 +657,7 @@ static void kbs_handle_matrix_bit(uint8_t col, uint8_t row)
  */
 void kbs_process_row_changes(uint8_t ksi_diff, uint8_t row)
 {
-    __idata uint8_t *rows = &g_kbs_matrix_rows;
+    volatile __xdata uint8_t *rows = g_kbs_matrix_rows;
     uint8_t pending = 0U;
     uint8_t col = 0U;
 
@@ -695,7 +707,7 @@ static void kbs_arm_ext_debounce(uint8_t col, uint8_t row, uint8_t is_make)
  */
 void kbs_process_ext_row_changes(uint8_t ksi_diff, uint8_t row)
 {
-    __idata uint8_t *rows = &g_kbs_matrix_rows;
+    volatile __xdata uint8_t *rows = g_kbs_matrix_rows;
     uint8_t pending = 0U;
     uint8_t col = 0U;
 
@@ -820,7 +832,7 @@ static void kbs_key_repeat_std(void)
 {
     uint8_t col = (uint8_t)(g_kbs_evt_code_arg & 0x07U);
     uint8_t row = (uint8_t)((g_kbs_evt_code_arg >> 4) & 0x0fU);
-    __idata uint8_t *rows = &g_kbs_matrix_rows;
+    volatile __xdata uint8_t *rows = g_kbs_matrix_rows;
 
     if ((rows[row] & (uint8_t)(1U << col)) == 0U) {
         g_kbs_row_col_last = 0U;
@@ -853,7 +865,7 @@ static void kbs_key_repeat_ext(void)
 {
     uint8_t col = (uint8_t)(g_kbs_evt_code_arg & 0x07U);
     uint8_t row = (uint8_t)((g_kbs_evt_code_arg >> 4) & 0x0fU);
-    __idata uint8_t *ext_rows = &g_kbs_ext_matrix_rows;
+    volatile __xdata uint8_t *ext_rows = g_kbs_ext_matrix_rows;
 
     if ((ext_rows[row] & (uint8_t)(1U << col)) == 0U) {
         g_kbs_last_code = 0U;
@@ -885,7 +897,7 @@ static void kbs_commit_ext_key_event(void)
 {
     uint8_t col = (uint8_t)(g_kbs_ext_row_col_curr & 0x07U);
     uint8_t row = (uint8_t)((g_kbs_ext_row_col_curr >> 4) & 0x0fU);
-    __idata uint8_t *ext_rows = &g_kbs_ext_matrix_rows;
+    volatile __xdata uint8_t *ext_rows = g_kbs_ext_matrix_rows;
     uint8_t mask = (uint8_t)(1U << col);
     uint8_t evt;
 
@@ -916,7 +928,7 @@ static void kbs_commit_ext_key_event(void)
  */
 static uint8_t kbs_scan_std_rows(void)
 {
-    __idata uint8_t *rows = &g_kbs_matrix_rows;
+    volatile __xdata uint8_t *rows = g_kbs_matrix_rows;
     uint8_t active = 0U;
     uint8_t row;
 
@@ -978,7 +990,7 @@ static uint8_t kbs_scan_std_rows(void)
  */
 static uint8_t kbs_scan_ext_rows(void)
 {
-    __idata uint8_t *ext_rows = &g_kbs_ext_matrix_rows;
+    volatile __xdata uint8_t *ext_rows = g_kbs_ext_matrix_rows;
     uint8_t active = 0U;
     uint8_t row;
 
@@ -1569,12 +1581,11 @@ void kbs_matrix_dispatch(uint8_t key_code, uint8_t event)
         }
         mapped = g_kbs_ext_scancode_tbl[idx];
     } else if (key_code >= 0x9cU) {
-        uint8_t desc_off = (uint8_t)((key_code - 0x9cU) * 3U);
-        uint8_t mod_flags = g_kbs_ext_row_map_tbl[desc_off];
-        uint8_t ptr_hi = g_kbs_ext_row_map_tbl[desc_off + 1U];
-        uint8_t ptr_lo = g_kbs_ext_row_map_tbl[desc_off + 2U];
+        uint8_t desc_idx = (uint8_t)(key_code - 0x9cU);
+        uint8_t mod_flags = g_kbs_ext_row_map_tbl[desc_idx].mod_flags;
+        uint8_t data_off = g_kbs_ext_row_map_tbl[desc_idx].data_off;
         uint8_t mod_idx = kbs_eval_modifier_flags(mod_flags, key_code, event);
-        mapped = kbs_read_rom_ptr_byte(ptr_hi, ptr_lo, mod_idx);
+        mapped = s_kbs_ext_row_data[(uint8_t)(data_off + mod_idx)];
     }
 
     kbs_dispatch_mapped_key(mapped, event);
@@ -1922,9 +1933,7 @@ void kbc_host_irq_poll(void)
  * Decodes 16-bit typematic parameter into reload timers 0x0023 (rate, 5-bit
  * LUT at CODE 0x344e) and 0x0024 (delay, 2-bit LUT at CODE 0x346e).
  * -------------------------------------------------------------------------- */
-#define KBS_TYPEMATIC_RATE_LUT    CODE_ARR(uint8_t, 0x344e)
-#define KBS_TYPEMATIC_DELAY_LUT   CODE_ARR(uint8_t, 0x346e)
-#define IRAM_TYPEMATIC_LO         (*(__idata volatile uint8_t *)0x96)
+#define IRAM_TYPEMATIC_LO         g_kbs_typematic_lo
 
 void kbs_set_typematic_rate(uint16_t raw_param)
 {

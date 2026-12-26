@@ -241,34 +241,101 @@ typedef enum {
 #define g_boot_mode_flag          XDATA_REG(uint8_t, 0x0081)        // Boot mode byte read by early power init
 #define g_boot_zero_block_d       XDATA_ARR(uint8_t, 0x00a2)        // uint8_t[3]: cleared during early power init
 
-// Internal DATA RAM flags & tick state (shared between ISRs and power.c)
-#if defined(__SDCC) || defined(SDCC)
-#define DATA_REG(type, addr)      (*(__data volatile type *)(addr))
-#else
-#define DATA_REG(type, addr)      (*(volatile type *)(uintptr_t)(addr))
-#endif
-#define g_pwr_irq_flags_a         DATA_REG(uint8_t, 0x09)
-#define g_pwr_irq_flags_b         DATA_REG(uint8_t, 0x0a)
-#define g_pwr_flags               DATA_REG(uint8_t, 0x18)           // bit0=boot_done,bit1=g3_resume,bit2=str,bit5=btn_db,bit6=lid_db
-#define g_pwr_init_mask_19        DATA_REG(uint8_t, 0x19)
-#define g_pwr_init_mask_1a        DATA_REG(uint8_t, 0x1a)
-#define g_pwr_wake_mask           DATA_REG(uint8_t, 0x1b)           // Wake/event mask cleared on S0 entry
-#define g_sys_event_flags         DATA_REG(uint8_t, 0x1c)           // bit4=pwr_hold_en,bit5=lid_event
-#define g_pwr_init_mask_1d        DATA_REG(uint8_t, 0x1d)
-#define g_pwr_init_mask_1e        DATA_REG(uint8_t, 0x1e)
-#define g_btn_event_flags         DATA_REG(uint8_t, 0x1f)           // bit0=pwr_btn_event
-#define g_tmr_shared_bits         DATA_REG(uint8_t, 0x26)           // bit2=tmr1_done (bit 0x32), bit5=tmr0_tick (bit 0x35)
-#define g_tmr1_ctrl_flags         DATA_REG(uint8_t, 0x41)           // bit4=tmr1_reload_req
-#define g_delay_flag_lo           DATA_REG(uint8_t, 0x62)
-#define g_delay_flag_hi           DATA_REG(uint8_t, 0x63)
-#define g_delay_ms_cnt            DATA_REG(int8_t, 0x64)
+// SDCC-allocated software globals relocated from fixed 8051 IRAM (defined in src/ec_globals.c)
+extern volatile __data uint8_t g_pwr_irq_flags_a;        // was IRAM 0x09
+extern volatile __data uint8_t g_pwr_irq_flags_b;        // was IRAM 0x0a
+extern volatile __data uint8_t g_pwr_flags;              // was IRAM 0x18: bit0=boot_done,bit1=g3_resume,bit2=str,bit5=btn_db,bit6=lid_db
+extern volatile __data uint8_t g_pwr_init_mask_19;       // was IRAM 0x19
+extern volatile __data uint8_t g_pwr_init_mask_1a;       // was IRAM 0x1a
+extern volatile __data uint8_t g_pwr_wake_mask;          // was IRAM 0x1b: Wake/event mask cleared on S0 entry
+extern volatile __data uint8_t g_sys_event_flags;        // was IRAM 0x1c: bit4=pwr_hold_en,bit5=lid_event
+extern volatile __data uint8_t g_pwr_init_mask_1d;       // was IRAM 0x1d
+extern volatile __data uint8_t g_pwr_init_mask_1e;       // was IRAM 0x1e
+extern volatile __data uint8_t g_btn_event_flags;        // was IRAM 0x1f: bit0=pwr_btn_event
+extern volatile __data uint8_t g_tmr_shared_bits;        // was IRAM 0x26: bit2=tmr1_done, bit5=tmr0_tick
+extern volatile __data uint8_t g_tmr_shared_bits_hi;     // was IRAM 0x27: Event flags byte (bits 0x38..0x3f)
+extern volatile __data uint8_t g_intc_override_byte;     // was IRAM 0x2d: bit1=kbc_ctrl, bit6=intc_override
+extern volatile __data uint8_t g_tmr1_ctrl_flags;        // was IRAM 0x41: bit4=tmr1_reload_req
+extern volatile __data uint8_t g_kbs_db_timer;           // was IRAM 0x64: 1ms debounce countdown
 
-// COMMON ROM power & init lookup tables
-#define g_init_gpio_tbl           CODE_ARR(reg_init_entry_t, 0x3472) // 107 entries: 0x3472..0x35b3
-#define g_init_sys_tbl            CODE_ARR(reg_init_entry_t, 0x3b9c) // 36 entries:  0x3b9c..0x3c08
-#define g_init_smb_a_tbl          CODE_ARR(reg_init_entry_t, 0x3c08) // 38 entries:  0x3c08..0x3c7a
-#define g_init_smb_b_tbl          CODE_ARR(reg_init_entry_t, 0x3c7a) // 18 entries:  0x3c7a..0x3cb0
-#define g_pwr_state_names         CODE_ARR(pwr_state_name_t, 0x3f25) // char[6][5]: S0,STR,SD,G3,G3P,G3PP
+extern volatile __xdata uint8_t g_iram_early_slot_08;    // was IRAM 0x08
+extern volatile __xdata uint8_t g_kbc_misc_bits_20;      // was IRAM 0x20
+extern volatile __xdata uint8_t g_iram_early_22;         // was IRAM 0x22
+extern volatile __xdata uint8_t g_kbc_irq_bits_23;       // was IRAM 0x23
+extern volatile __xdata uint8_t g_iram_early_25;         // was IRAM 0x25
+extern volatile __xdata uint8_t g_iram_early_28;         // was IRAM 0x28
+extern volatile __xdata uint8_t g_kbc_mod_bits_29;       // was IRAM 0x29
+extern volatile __xdata uint8_t g_iram_early_2a;         // was IRAM 0x2a
+extern volatile __xdata uint8_t g_ec_state_reg;          // was IRAM 0x2b
+extern volatile __xdata uint8_t g_ps2_mode_bits_2c;      // was IRAM 0x2c
+extern volatile __xdata uint8_t g_hid_mode_flags;        // was IRAM 0x40
+extern volatile __xdata uint8_t g_tick_div10;            // was IRAM 0x43
+extern volatile __xdata uint8_t g_tick_phase;            // was IRAM 0x44
+extern volatile __xdata uint8_t g_tick_outer;            // was IRAM 0x45
+extern volatile __xdata uint8_t g_tick_toggle;           // was IRAM 0x46
+extern volatile __xdata uint8_t g_kbs_scan_state;        // was IRAM 0x49
+extern volatile __xdata uint8_t g_kbc_fifo_idx;          // was IRAM 0x4a
+extern volatile __xdata uint8_t g_kbc_fifo_save;         // was IRAM 0x4b
+extern volatile __xdata uint8_t g_kbs_row_active;        // was IRAM 0x4c
+extern volatile __xdata uint8_t g_kbs_row_col_curr;      // was IRAM 0x4d
+extern volatile __xdata uint8_t g_kbs_row_col_last;      // was IRAM 0x4e
+extern volatile __xdata uint8_t g_kbs_ext_row_col_curr;  // was IRAM 0x4f
+extern volatile __xdata uint8_t g_kbs_ext_scan_ctrl;     // was IRAM 0x51
+extern volatile __xdata uint8_t g_kbs_ext_row_active;    // was IRAM 0x52
+extern volatile __xdata uint8_t g_kbs_ext_scan_state;    // was IRAM 0x53
+extern volatile __xdata uint8_t g_kbs_last_code;         // was IRAM 0x54
+extern volatile __xdata uint8_t g_kbs_db_row;            // was IRAM 0x62
+extern volatile __xdata uint8_t g_kbs_db_col;            // was IRAM 0x63
+extern volatile __xdata uint8_t g_kbs_ksi_inv;           // was IRAM 0x65 (KBS)
+extern volatile __xdata uint8_t g_kbs_ksi_hit;           // was IRAM 0x66 (KBS)
+extern volatile __xdata uint8_t g_kbs_matrix_byte;       // was IRAM 0x67 (KBS)
+extern volatile __xdata uint8_t g_kbs_col_mask;          // was IRAM 0x68
+extern volatile __xdata uint8_t g_kbs_key_released;      // was IRAM 0x69
+extern volatile __xdata uint8_t g_kbs_ext_loop_flag;     // was IRAM 0x6a
+extern volatile __xdata uint8_t g_kbs_matrix_all_rows[19]; // was IRAM 0x6d..0x7f (16 std + 3 ext)
+extern volatile __xdata uint8_t g_ps2_active_ch;         // was IRAM 0x84
+extern volatile __xdata uint8_t g_hid_mod_bitmap;        // was IRAM 0x92
+extern volatile __xdata uint8_t g_kbs_typematic_lo;      // was IRAM 0x96
+extern volatile __xdata uint8_t g_ps2_ch1_data;          // was IRAM 0x97
+extern volatile __xdata uint8_t g_ps2_ch2_data;          // was IRAM 0x98
+extern volatile __xdata uint8_t g_ps2_ch3_data;          // was IRAM 0x99
+extern volatile __xdata uint8_t g_ps2_rx_timeout;        // was IRAM 0xaa
+extern volatile __xdata uint8_t g_smb_pec_acc;           // was IRAM 0xaf
+extern volatile __xdata uint8_t g_iram_b0_flags;         // was IRAM 0xb0
+extern volatile __xdata uint8_t g_iram_early_b1;         // was IRAM 0xb1
+extern volatile __xdata uint8_t g_kbc_status_b2;         // was IRAM 0xb2
+extern volatile __xdata uint8_t g_kbs_repeat_meta;       // was IRAM 0xb4
+extern volatile __xdata uint8_t g_iram_early_b5;         // was IRAM 0xb5
+extern volatile __xdata uint8_t g_smba_slave_tx_idx;     // was IRAM 0xb6
+extern volatile __xdata uint8_t g_smb_rx_tmp_b7;         // was IRAM 0xb7
+extern volatile __xdata uint8_t g_smba_slave_rd_ptr_hi;  // was IRAM 0xb9
+extern volatile __xdata uint8_t g_smba_slave_rd_ptr_lo;  // was IRAM 0xba
+extern volatile __xdata uint8_t g_kbs_mod_state;         // was IRAM 0xbc
+extern volatile __xdata uint8_t g_smba_slave_rx_idx;     // was IRAM 0xbd
+extern volatile __xdata uint8_t g_smbb_slave_tx_idx;     // was IRAM 0xbe
+extern volatile __xdata uint8_t g_smbb_slave_rx_idx;     // was IRAM 0xbf
+extern volatile __xdata uint8_t g_smb_slave_io_a;        // was IRAM 0x65 (SMBus)
+extern volatile __xdata uint8_t g_smb_slave_io_b;        // was IRAM 0x66 (SMBus)
+extern volatile __xdata uint8_t g_smb_slave_copy_idx;    // was IRAM 0x67 (SMBus)
+
+#define g_delay_flag_lo           g_kbs_db_row
+#define g_delay_flag_hi           g_kbs_db_col
+#define g_delay_ms_cnt            g_kbs_db_timer
+#define g_kbs_matrix_rows         g_kbs_matrix_all_rows
+#define g_kbs_ext_matrix_rows     (&g_kbs_matrix_all_rows[16])
+
+// Shared COMMON ROM tables (defined in src/ec_rom_tables.c)
+extern const __code pwr_state_name_t      g_pwr_state_names[6];
+extern const __code smbus_ctl_desc_t      g_smbus_ctl_tbl[6];
+extern const __code smbus_chan_reg_desc_t g_smbus_chan_reg_tbl[6];
+extern const __code smbus_poll_desc_t     g_smbus_poll_desc_tbl[6];  // Phase 5B-2: ok_fn/err_fn ptrs
+extern const __code smbus_state_desc_t    g_smbus_state_desc_tbl[6]; // Phase 5B-2: cb ptrs
+extern const __code uint8_t               g_adc_chan_desc_tbl[136];
+extern const __code uint8_t               g_kbs_std_keymap[384];
+extern const __code uint8_t               g_kbs_ext_keymap[176];
+#define g_smbus_chan_desc_tbl             (&((const __code uint8_t *)g_smbus_chan_reg_tbl)[2])
+
+// [Phase 5B-2: indirect code-pointer / jump tables — vendor ROM addresses]
 #define g_pwr_seq_ac_tbl          CODE_ARR(pwr_seq_entry_t, 0x3f43)  // 14 entries (84B)
 #define g_pwr_seq_dc_tbl          CODE_ARR(pwr_seq_entry_t, 0x3fc7)  // 13 entries (78B)
 #define g_pwr_seq_g3_to_s0_tbl    CODE_ARR(pwr_seq_entry_t, 0x4015)  // 11 entries (66B)
@@ -298,15 +365,9 @@ typedef enum {
 #define g_kbs_fn_held             XDATA_REG(uint8_t, 0x9141)        // 1 while Fn modifier key is held
 #define g_kbs_fn_lock             XDATA_REG(uint8_t, 0x9142)        // Fn-lock / NumLock mode toggle
 
-// COMMON ROM PS/2 Set-2 lookup tables
-#define g_ps2_std_to_hid_tbl      CODE_ARR(uint8_t, 0x183c)         // Standard scancode -> HID usage
-#define g_ps2_ext_to_hid_tbl      CODE_ARR(uint8_t, 0x18cc)         // E0-prefixed scancode -> HID usage
-#define g_ps2_ext_meta_tbl        CODE_ARR(uint8_t, 0x1954)         // E0-prefixed scancode -> report class/meta
+// [Phase 5B-2: indirect code-pointer / jump tables — vendor ROM addresses]
 #define g_kbs_action_fn_tbl       CODE_ARR(uint8_t, 0x29ce)         // 8x 3-byte Keil CODE ptrs (key action dispatch)
 #define g_kbs_hotkey_fn_tbl       CODE_ARR(uint8_t, 0x382b)         // 18x 3-byte Keil CODE ptrs (Fn hotkeys)
-#define g_kbs_ext_row_map_tbl     CODE_ARR(uint8_t, 0x38c7)         // Extended keymap descriptor triples (stride 3)
-#define g_kbs_ext_scancode_tbl    CODE_ARR(uint8_t, 0x3930)         // 0xe0..0xff scancode pair lookup
-#define g_kbs_action_idx_tbl      CODE_ARR(uint8_t, 0x3950)         // {arg, fn_idx} pairs for mapped codes >= 0x80
 
 // Verified persistent XDATA globals (uart_log subsystem)
 #define g_uart_ring_buf           XDATA_ARR(uint8_t, 0x9000)        // uint8_t[255]: debug trace ring buffer
@@ -330,8 +391,7 @@ typedef enum {
 #define g_intc_isr20_bit0_flag    XDATA_REG(uint8_t, 0x91bd)        // Set by INTC ISR20.0 handler
 #define g_intc_isr20_bit1_flag    XDATA_REG(uint8_t, 0x91be)        // Set by INTC ISR20.1 handler
 #define g_main_loop_flag_91ee     XDATA_REG(uint8_t, 0x91ee)        // Cleared each main-loop iteration
-#define g_tmr_shared_bits_hi      DATA_REG(uint8_t, 0x27)           // Event flags byte 0x27 (bits 0x38..0x3f)
-#define g_ec2i_sio_init_tbl       CODE_ARR(uint8_t, 0x3cb6)         // 20 {index,value} EC2I/SIO init pairs
+// [Phase 5B-2: indirect code-pointer / jump table — vendor ROM address]
 #define g_intc_ivect_tbl          CODE_ARR(uint8_t, 0x09c1)         // 2-byte CODE ptr table indexed by IVECT
 
 // Verified persistent XDATA globals (host_cmd subsystem)
@@ -497,19 +557,8 @@ typedef enum {
 #define g_gpdrb_log_cnt           XDATA_REG(uint8_t, 0x9594)        // Toggle counter in log_gpdrb_helper
 #define g_os_wgpio_allowlist      XDATA_ARR(uint8_t, 0x9595)        // uint8_t[7]: allowed OS_WGPIO pin IDs
 
-// COMMON ROM data tables (verified)
-#define g_smbus_ctl_tbl           CODE_ARR(smbus_ctl_desc_t, 0x25aa)     // 6 entries (stride 21)
-#define g_smbus_chan_reg_tbl      CODE_ARR(smbus_chan_reg_desc_t, 0x2628)// 6 entries (stride 15)
-#define g_smfi_sys_init_tbl       CODE_ARR(reg_init_entry_t, 0x2952)     // 18 entries (stride 3)
-#define g_charger_init_a_tbl      CODE_ARR(charger_init_step_t, 0x3a72)  // Charger init steps A
-#define g_charger_init_b_tbl      CODE_ARR(charger_init_step_t, 0x3ad2)  // Charger init steps B
-#define g_smbus_poll_desc_tbl     CODE_ARR(smbus_poll_desc_t, 0x3afa)    // 6 entries (stride 13)
-#define g_smbus_state_desc_tbl    CODE_ARR(smbus_state_desc_t, 0x3b48)   // 6 entries (stride 14)
-#define g_adc_chan_desc_tbl       CODE_ARR(uint8_t, 0x62df)         // ADC channel descriptor table (stride 0x0f)
-#define g_smbus_chan_desc_tbl     CODE_ARR(uint8_t, 0x262a)         // SMBus channel descriptor table (stride 0x0f)
+// [Phase 5B-2: indirect code-pointer / jump table — vendor ROM address]
 #define g_smbus_slave_cb_tbl      CODE_ARR(uint8_t, 0x6cb0)         // SMBus slave ISR callback pointers (stride 6)
-#define g_hid_desc_rpt_20         CODE_ARR(uint8_t, 0x181e)         // HID-over-I2C descriptor block (cmd 0x0001/0x0020)
-#define g_hid_desc_rpt_21         CODE_ARR(uint8_t, 0x1794)         // HID-over-I2C report descriptor (cmd 0x0021)
 
 // Verified persistent XDATA globals (smbus_i2c subsystem)
 #define g_smb_bus_err_limit       XDATA_REG(uint8_t, 0x008f)        // Retry threshold before SMBus channel reset
@@ -577,15 +626,7 @@ typedef enum {
 #define g_bat_quit_ship_tries     XDATA_REG(uint8_t, 0x956f)        // Retry counter: quit shipping mode
 #define g_bat_full_chg_latch      XDATA_REG(uint8_t, 0x9570)        // Full-charge (100%) notification latch
 
-// COMMON ROM PMIC & battery lookup tables (verified)
-#define g_pmic_dump_head_regs     CODE_ARR(uint8_t, 0x4f6e)         // 5-byte head reg list {5,6,7,8,9}
-#define g_pmic_reg_map_tbl        CODE_ARR(pmic_cfg_entry_t, 0x4bac)// 37 entries (74B)
-#define g_pmic2_cfg_sku0_tbl      CODE_ARR(pmic_cfg_entry_t, 0x4c40)// 37 entries (74B): SKU 0..3 PMIC2
-#define g_pmic3_cfg_sku0_tbl      CODE_ARR(pmic_cfg_entry_t, 0x4c8a)// 37 entries (74B): SKU 0..3 PMIC3
-#define g_pmic1_cfg_sku56_tbl     CODE_ARR(pmic_cfg_entry_t, 0x4d1e)// 37 entries (74B): SKU 5..6 PMIC1
-#define g_pmic2_cfg_sku46_tbl     CODE_ARR(pmic_cfg_entry_t, 0x4d68)// 37 entries (74B): SKU 4..6 PMIC2
-#define g_pmic1_cfg_sku4_tbl      CODE_ARR(pmic_cfg_entry_t, 0x4dfc)// 37 entries (74B): SKU 4 PMIC1
-#define g_pmic1_cfg_sku0_tbl      CODE_ARR(pmic_cfg_entry_t, 0x4e46)// 37 entries (74B): SKU 0..3 PMIC1
+// PMIC lookup tables now live as static const __code arrays in src/pmic.c (BANK2)
 
 // Verified persistent XDATA globals (pd subsystem: Realtek RTS54xx over I2C ch5)
 // Note: 0x8330/8340/8350 hold current (mA), 0x8332/8342/8352 hold voltage (mV),

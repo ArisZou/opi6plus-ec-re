@@ -23,14 +23,7 @@ SFR_AT(SFR_PCON,  0x87);
 SBIT_AT(SBIT_EX1, 0xaa); /* IE.2 */
 SBIT_AT(SBIT_EA,  0xaf); /* IE.7 */
 
-/* --- IDATA helper byte accessed indirectly via @R0 in common:002e --- */
-#if defined(__SDCC) || defined(SDCC)
-#define IDATA_REG(type, addr)     (*(__idata volatile type *)(addr))
-#else
-#define IDATA_REG(type, addr)     (*(volatile type *)(uintptr_t)(addr))
-#endif
-#define g_iram_b0_flags           IDATA_REG(uint8_t, 0xb0)
-#define g_intc_override_byte      DATA_REG(uint8_t, 0x2d) /* bit 6 = 8051 bit 0x6e */
+/* --- g_iram_b0_flags and g_intc_override_byte relocated to src/ec_globals.c --- */
 
 /* --- Shared Keil overlay scratch used by misclassified ADC routines --- */
 #define g_adc_mask_scratch        XDATA_REG(uint8_t, 0x9698)
@@ -199,6 +192,13 @@ void gctrl_save_and_clear_rsts(void)
  * Enables EC2I bridge, writes 20 {index, data} pairs from ROM 0x3cb6,
  * polling IBCTL bit 2 between writes, then disables the bridge.
  * -------------------------------------------------------------------------- */
+static const __code uint8_t g_ec2i_sio_init_tbl[40] = {
+    0x07U, 0x06U, 0x70U, 0x01U, 0x30U, 0x01U, 0x07U, 0x05U, 0x70U, 0x0cU,
+    0x30U, 0x01U, 0x07U, 0x11U, 0x70U, 0x00U, 0x30U, 0x01U, 0x07U, 0x12U,
+    0x70U, 0x00U, 0x30U, 0x01U, 0x07U, 0x04U, 0x30U, 0x00U, 0x07U, 0x10U,
+    0x62U, 0x03U, 0x63U, 0x80U, 0x30U, 0x01U, 0x07U, 0x0fU, 0x30U, 0x01U
+};
+
 void ec2i_write_sio_table(void)
 {
     uint8_t i;
