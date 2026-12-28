@@ -2369,16 +2369,38 @@ _smba_slave_hw_isr::
 # ---------------------------------------------------------------------------
 
 TEST_WUC_ENABLE_C = r"""
+#include <stdarg.h>
 #include "sdcc_compat.h"
 #include "it5570_mmio.h"
 #include "ec_globals.h"
 #include "sim_harness.h"
 
 extern void ite_wuc_enable_pin(uint8_t wuc_id, uint8_t edge_mode, uint8_t intc_en);
+extern uint8_t pca9535_read_board_id(void);
+extern void charger_pre_step_a900(void);
+extern void charger_mirror_opt_regs(void);
+extern void charger_budget_and_rate_update(void);
+
+static __xdata uint8_t  m_pca_log_hits;
+static __xdata uint16_t m_pca_log_word;
+static __xdata uint8_t  m_pca_log_b0;
+static __xdata uint8_t  m_pca_log_b1;
 
 /* Minimal stubs for unrelated externs referenced by other functions in src/gpio.c */
-void ec_log_printf(uint8_t enable, const char *fmt, ...) { (void)enable; (void)fmt; }
-uint8_t i2c_master_cmd_xfer(uint8_t ch, uint8_t mode, uint8_t addr) { (void)ch; (void)mode; (void)addr; return 0U; }
+void ec_log_printf(uint8_t enable, const char *fmt, ...)
+{
+    va_list ap;
+    (void)enable;
+    if (fmt[0] == 'I' && fmt[1] == 'D') {
+        va_start(ap, fmt);
+        m_pca_log_word = va_arg(ap, unsigned int);
+        m_pca_log_b0   = (uint8_t)va_arg(ap, int);
+        m_pca_log_b1   = (uint8_t)va_arg(ap, int);
+        va_end(ap);
+        m_pca_log_hits++;
+    }
+}
+uint8_t i2c_master_cmd_xfer(uint8_t ch, uint8_t mode, uint8_t addr) { (void)ch; (void)mode; (void)addr; return 1U; }
 uint8_t i2c_master_write_read(uint8_t ch, uint8_t addr_r, uint8_t addr_w) { (void)ch; (void)addr_r; (void)addr_w; return 0U; }
 uint8_t i2c_bus_wait_ready(uint8_t ch, uint8_t timeout_mode) { (void)ch; (void)timeout_mode; return 0U; }
 void acpi_int_event_set(uint32_t event_mask) { (void)event_mask; }
@@ -2465,6 +2487,76 @@ void main(void)
     ite_wuc_enable_pin(0x00U, 1U, 1U);
     sim_record((REG_WUC_WUEMR1 == 0x03U) && (REG_WUC_WUBEMR1 == 0x02U),
                "ite_wuc_enable_pin(0x00, edge=1, both=1): sets WUEMR1.0, clears WUBEMR1.0");
+
+    /* 4. pca9535_read_board_id: 0x9557..0x9558 = {0x00, encoded} & FMT_PCA_ID = 0x00XX */
+    {
+        uint8_t ret;
+        m_pca_log_hits = 0U;
+        XDATA_REG(uint8_t, 0x9557) = 0xeeU;
+        XDATA_REG(uint8_t, 0x9558) = 0xddU;
+        ITE_GPIO_GPDRJ = 0x02U; /* raw_straps = (2<<2)|1 = 0x09 -> encoded = 0x8c */
+        ITE_GPIO_GPDRF = 0x01U;
+        ret = pca9535_read_board_id();
+        sim_record((ret == 0x0cU) &&
+                   (g_ec_cmd_status_9557[0] == 0x00U) &&
+                   (g_board_id_cur == 0x8cU) &&
+                   (m_pca_log_hits == 1U) &&
+                   (m_pca_log_word == 0x008cU) &&
+                   (m_pca_log_b0 == 0x00U) &&
+                   (m_pca_log_b1 == 0x8cU),
+                   "pca9535_read_board_id: 0x9557..0x9558={0x00,0x8c}, FMT_PCA_ID=0x008c");
+    }
+
+    /* 5. charger_pre_step_a900 + charger_mirror_opt_regs: SDCC LE -> SMBus LE shadow */
+    charger_pre_step_a900();
+    g_chg_opt_regs[1]  = 0xc210U;
+    g_charger_mode_reg = 0x0bb8U;
+    g_chg_max_volt_reg = 0x3390U;
+    charger_mirror_opt_regs();
+    sim_record((g_charger_timeout_reg == 0xe108U) &&
+               (XDATA_REG(uint8_t, 0x8380) == 0x08U) &&
+               (XDATA_REG(uint8_t, 0x8381) == 0xe1U) &&
+               (g_chg_shadow_regs[1] == 0xc210U) &&
+               (XDATA_REG(uint8_t, 0x838e) == 0xb8U) &&
+               (XDATA_REG(uint8_t, 0x838f) == 0x0bU) &&
+               (g_chg_shadow_regs[8] == 0x3390U),
+               "charger_pre_step_a900 & charger_mirror_opt_regs preserve SMBus LE bytes");
+
+    /* 6. charger_budget_and_rate_update: LE 0x8504 temp, LE 0x8528 bits 5/6, LE 0x8310 override */
+    ITE_GPIO_GPDRB      = 0x00U; /* AC in & battery present */
+    g_chg_init_flags    = 0U;
+    g_chg_init_step     = 0U;
+    g_chg_reg_word_8518 = 0x3390U;
+    g_chg_reg_word_8520 = 0x0001U;
+    g_chg_rate_override = 0x00U;
+    g_chg_mode_override = 0x0000U;
+    g_pwr_seq_hold_copy = 0U;
+    g_chg_idle_tick_div = 0U;
+    /* 25 C = 2980 (0.1 K) = 0x0ba4 in raw SMBus LE bytes {0xa4, 0x0b} */
+    XDATA_REG(uint8_t, 0x8504) = 0xa4U;
+    XDATA_REG(uint8_t, 0x8505) = 0x0bU;
+    /* SMBus LE 0x8528: low byte bits 5&6 clear, high byte bits 5&6 set (catches leftover swap) */
+    XDATA_REG(uint8_t, 0x8528) = 0x00U;
+    XDATA_REG(uint8_t, 0x8529) = 0x60U;
+    charger_budget_and_rate_update();
+    sim_record((g_chg_target_pct == 25U) &&
+               (g_charger_mode_reg == 0x10ccU) &&
+               (g_charger_timeout_reg == 0xe108U) &&
+               (g_chg_idle_tick_div == 1U),
+               "charger_budget_and_rate_update: LE 0x8504=25C -> 0x10cc, LE 0x8528=0x6000 keeps charging");
+
+    /* Override 0x8310 = 0x07d0 (LE {0xd0, 0x07}); 0x8528 = 0x0060 (FULLY_CHARGED | DISCHARGING) */
+    XDATA_REG(uint8_t, 0x8310) = 0xd0U;
+    XDATA_REG(uint8_t, 0x8311) = 0x07U;
+    XDATA_REG(uint8_t, 0x8528) = 0x60U;
+    XDATA_REG(uint8_t, 0x8529) = 0x00U;
+    charger_budget_and_rate_update();
+    sim_record((g_charger_mode_reg == 0x07d0U) &&
+               (XDATA_REG(uint8_t, 0x858e) == 0xd0U) &&
+               (XDATA_REG(uint8_t, 0x858f) == 0x07U) &&
+               (g_charger_timeout_reg == 0xe109U) &&
+               (g_chg_idle_tick_div == 1U),
+               "charger_budget_and_rate_update: LE 0x8310 override & LE 0x8528 bits 5/6 inhibit");
 
     sim_done();
 }
@@ -4151,6 +4243,192 @@ void main(void)
 }
 """
 
+
+# ---------------------------------------------------------------------------
+# Unit Test Suite 12: smbus_i2c.c *hosaddr R/W bit & readback
+# ---------------------------------------------------------------------------
+
+TEST_SMBUS_I2C_C = r"""
+#include "sdcc_compat.h"
+#include "it5570_mmio.h"
+#include "ec_globals.h"
+#include "sim_harness.h"
+
+extern uint8_t i2c_master_cmd_xfer(uint8_t ch, uint8_t mode, uint8_t slave_addr);
+extern uint8_t i2c_master_write_read(uint8_t ch, uint8_t proto, uint8_t slave_addr);
+extern uint8_t i2c_master_block_xfer(uint8_t ch, uint8_t mode, uint8_t slave_addr);
+extern void smbus_async_send_byte_tail(uint8_t ch, uint8_t addr);
+extern void smbus_async_send_byte(uint8_t ch, uint8_t addr, uint8_t cmd);
+extern void smbus_async_write_byte(uint8_t ch, uint8_t addr, uint8_t cmd);
+extern void smbus_async_write_byte_data(uint8_t ch, uint8_t addr, uint8_t cmd);
+extern void smbus_async_read_word_data(uint8_t ch, uint8_t addr, uint8_t cmd);
+extern void smbus_async_write_block(uint8_t ch, uint8_t addr, uint8_t cmd);
+
+/* Minimal stubs for unrelated externs referenced by other functions in src/smbus_i2c.c */
+void ec_log_printf(uint8_t enable, const char *fmt, ...) { (void)enable; (void)fmt; }
+void smbus_channel_reset(uint8_t ch) { (void)ch; }
+void smbus_irq_poll_channel(uint8_t ch) { (void)ch; }
+uint8_t smbus_write_chan_cmd_11(const uint8_t *chan) { (void)chan; return 0U; }
+void ec_cmd_rx_byte(uint8_t idx, uint8_t byte_val) { (void)idx; (void)byte_val; }
+uint8_t ec_cmd_read_resp_byte(uint8_t idx) { (void)idx; return 0U; }
+void charger_pre_step_a900(void) {}
+void charger_post_step_a8e8(void) {}
+void charger_secondary_poll(void) {}
+uint8_t rRenByte(uint8_t slave_idx, uint8_t sub_addr, uint8_t reg, uint8_t *out_val)
+{ (void)slave_idx; (void)sub_addr; (void)reg; (void)out_val; return 0U; }
+void rGreenPakChip(uint8_t addr, uint8_t ch) { (void)addr; (void)ch; }
+uint8_t ec_mode_get_05_c36c(uint8_t slot) { (void)slot; return 0U; }
+
+/* SMBus ch0 registers (from g_smbus_ctl_tbl[0] & g_smbus_chan_reg_tbl[0]) */
+#define REG_SMB0_HOSTA    XDATA_REG(uint8_t, 0x1c00)
+#define REG_SMB0_HOCTL    XDATA_REG(uint8_t, 0x1c01)
+#define REG_SMB0_HOCMD    XDATA_REG(uint8_t, 0x1c02)
+#define REG_SMB0_HOSADDR  XDATA_REG(uint8_t, 0x1c03)
+#define REG_SMB0_D0       XDATA_REG(uint8_t, 0x1c04)
+#define REG_SMB0_D1       XDATA_REG(uint8_t, 0x1c05)
+#define REG_SMB0_HOBDB    XDATA_REG(uint8_t, 0x1c06)
+#define REG_SMB0_HCTL2    XDATA_REG(uint8_t, 0x1c10)
+#define REG_SMB0_GPCRA    XDATA_REG(uint8_t, 0x163a)
+#define REG_SMB0_GPCRB    XDATA_REG(uint8_t, 0x163b)
+
+#define g_i2c_xfer_cmd       XDATA_REG(uint8_t, 0x96c0)
+#define g_i2c_xfer_buf_hi    XDATA_REG(uint8_t, 0x96c1)
+#define g_i2c_xfer_buf_lo    XDATA_REG(uint8_t, 0x96c2)
+#define g_i2c_xfer_pec_en    XDATA_REG(uint8_t, 0x96c3)
+#define g_i2c_wr_cmd         XDATA_REG(uint8_t, 0x96b8)
+#define g_i2c_wr_buf_hi      XDATA_REG(uint8_t, 0x96b9)
+#define g_i2c_wr_buf_lo      XDATA_REG(uint8_t, 0x96ba)
+#define g_i2c_wr_len         XDATA_REG(uint8_t, 0x96bb)
+#define g_i2c_wr_pec_or_cnt  XDATA_REG(uint8_t, 0x96bc)
+
+SFR_AT(SFR_TMOD, 0x89);
+SFR_AT(SFR_TL0,  0x8a);
+SFR_AT(SFR_TH0,  0x8c);
+SBIT_AT(SBIT_TR0, 0x8c);
+SBIT_AT(SBIT_ET0, 0xa9);
+SBIT_AT(SBIT_EA,  0xaf);
+
+static volatile __xdata uint8_t m_hosta_done_val;
+static __xdata uint8_t m_xfer_buf[4];
+
+/* Simulate IT5570E SMBus controller clearing HOSTA=0xfe -> done status */
+void isr_timer0(void) INTERRUPT(1) USING_BANK(2)
+{
+    if (REG_SMB0_HOSTA == 0xfeU) {
+        REG_SMB0_HOSTA = m_hosta_done_val;
+    }
+}
+
+static void smb0_bus_idle_setup(void)
+{
+    REG_SMB0_GPCRA = 0x00U;
+    REG_SMB0_GPCRB = 0x00U;
+    REG_SMB0_HCTL2 = 0x03U;
+    REG_SMB0_HOSTA = 0x00U;
+}
+
+void main(void)
+{
+    uint8_t ok;
+    uint16_t buf_addr = (uint16_t)m_xfer_buf;
+
+    /* Timer 0 Mode 2 auto-reload every 12 cycles to service HOSTA=0xfe -> done */
+    SFR_TMOD = 0x12U; /* T1=mode1 (16-bit), T0=mode2 (8-bit auto-reload) */
+    SFR_TH0  = 0xf4U;
+    SFR_TL0  = 0xf4U;
+    SBIT_ET0 = 1;
+    SBIT_EA  = 1;
+    SBIT_TR0 = 1;
+
+    /* 1. i2c_master_cmd_xfer READ word (0x0c) with even addr 0x40: sets |0x01 & reads D0/D1 */
+    smb0_bus_idle_setup();
+    m_hosta_done_val = 0x02U;
+    m_xfer_buf[0] = 0x00U;
+    m_xfer_buf[1] = 0x00U;
+    REG_SMB0_D0 = 0x34U;
+    REG_SMB0_D1 = 0x12U;
+    g_i2c_xfer_cmd    = 0x08U;
+    g_i2c_xfer_buf_hi = (uint8_t)(buf_addr >> 8);
+    g_i2c_xfer_buf_lo = (uint8_t)(buf_addr & 0xffU);
+    g_i2c_xfer_pec_en = 0U;
+    ok = i2c_master_cmd_xfer(0U, 0x0cU, 0x40U);
+    sim_record((ok == 1U) && (REG_SMB0_HOSADDR == 0x41U) &&
+               (m_xfer_buf[0] == 0x34U) && (m_xfer_buf[1] == 0x12U),
+               "i2c_master_cmd_xfer READ word(0x40): HOSADDR=0x41 & reads D0/D1");
+
+    /* 2. i2c_master_cmd_xfer READ byte (0x08) with even addr 0x40: reads D0 only */
+    smb0_bus_idle_setup();
+    m_xfer_buf[0] = 0x00U;
+    m_xfer_buf[1] = 0x55U;
+    REG_SMB0_D0 = 0xabU;
+    REG_SMB0_D1 = 0xcdU;
+    ok = i2c_master_cmd_xfer(0U, 0x08U, 0x40U);
+    sim_record((ok == 1U) && (REG_SMB0_HOSADDR == 0x41U) &&
+               (m_xfer_buf[0] == 0xabU) && (m_xfer_buf[1] == 0x55U),
+               "i2c_master_cmd_xfer READ byte(0x40): HOSADDR=0x41 & reads D0 only");
+
+    /* 3. i2c_master_cmd_xfer WRITE word (0x8c) with even addr 0x40: keeps even & no readback */
+    smb0_bus_idle_setup();
+    m_xfer_buf[0] = 0x78U;
+    m_xfer_buf[1] = 0x56U;
+    REG_SMB0_D0 = 0x00U;
+    REG_SMB0_D1 = 0x00U;
+    ok = i2c_master_cmd_xfer(0U, 0x8cU, 0x40U);
+    sim_record((ok == 1U) && (REG_SMB0_HOSADDR == 0x40U) &&
+               (REG_SMB0_D0 == 0x78U) && (REG_SMB0_D1 == 0x56U) &&
+               (m_xfer_buf[0] == 0x78U) && (m_xfer_buf[1] == 0x56U),
+               "i2c_master_cmd_xfer WRITE word(0x40): HOSADDR=0x40, writes D0/D1, no readback");
+
+    /* 4. i2c_master_write_read (block READ, common:208e): sets |0x01 on even addr 0x16 */
+    smb0_bus_idle_setup();
+    m_hosta_done_val = 0x80U;
+    m_xfer_buf[0] = 0x00U;
+    REG_SMB0_D0    = 0x01U;
+    REG_SMB0_HOBDB = 0x9aU;
+    g_i2c_wr_cmd    = 0x20U;
+    g_i2c_wr_buf_hi = (uint8_t)(buf_addr >> 8);
+    g_i2c_wr_buf_lo = (uint8_t)(buf_addr & 0xffU);
+    ok = i2c_master_write_read(0U, 0x14U, 0x16U);
+    sim_record((ok == 1U) && (REG_SMB0_HOSADDR == 0x17U) && (m_xfer_buf[0] == 0x9aU),
+               "i2c_master_write_read(0x16): HOSADDR=0x17 (|0x01) & reads block");
+
+    /* 5. i2c_master_block_xfer (block WRITE, common:21bb): keeps even addr 0x16 */
+    smb0_bus_idle_setup();
+    m_xfer_buf[0] = 0x11U;
+    REG_SMB0_HOBDB = 0x00U;
+    g_i2c_wr_len        = 1U;
+    g_i2c_wr_pec_or_cnt = 0U;
+    ok = i2c_master_block_xfer(0U, 0x94U, 0x16U);
+    sim_record((ok == 1U) && (REG_SMB0_HOSADDR == 0x16U) && (REG_SMB0_HOBDB == 0x11U),
+               "i2c_master_block_xfer(0x16): HOSADDR=0x16 (write-only)");
+
+    /* 6. smbus_async_* callers feeding smbus_async_start_common R/W bit polarity */
+    SBIT_TR0 = 0;
+    SBIT_EA  = 0;
+    smb0_bus_idle_setup();
+    smbus_async_send_byte_tail(0U, 0x40U);
+    sim_record(REG_SMB0_HOSADDR == 0x41U, "smbus_async_send_byte_tail(b259): HOSADDR |= 0x01");
+
+    smb0_bus_idle_setup();
+    smbus_async_write_byte(0U, 0x40U, 0x10U);
+    sim_record(REG_SMB0_HOSADDR == 0x41U, "smbus_async_write_byte(b2db): HOSADDR |= 0x01");
+
+    smb0_bus_idle_setup();
+    smbus_async_write_byte_data(0U, 0x41U, 0x10U);
+    sim_record(REG_SMB0_HOSADDR == 0x40U, "smbus_async_write_byte_data(b32f): HOSADDR &= 0xfe");
+
+    smb0_bus_idle_setup();
+    smbus_async_read_word_data(0U, 0x41U, 0x10U);
+    sim_record(REG_SMB0_HOSADDR == 0x40U, "smbus_async_read_word_data(b3e5): HOSADDR &= 0xfe");
+
+    smb0_bus_idle_setup();
+    smbus_async_write_block(0U, 0x41U, 0x10U);
+    sim_record(REG_SMB0_HOSADDR == 0x40U, "smbus_async_write_block(b4ac): HOSADDR &= 0xfe");
+
+    sim_done();
+}
+"""
+
 def compile_rel(src_c: Path, out_rel: Path, extra_inc: Path, use_banked: bool = False) -> None:
     cflags = [f for f in SDCC_UNIT_CFLAGS if not (use_banked and f == "-DBANKED=")]
     cmd = [SDCC_BIN, *cflags, f"-I{extra_inc}", "-c", str(src_c), "-o", str(out_rel)]
@@ -4392,6 +4670,16 @@ def main() -> int:
             "battery.c SMBus LE/BE, protection polarity, RSOC/ALS & failed reads",
             TEST_BATTERY_C,
             [ROOT_DIR / "src" / "battery.c"],
+            [ec_globals_rel, ec_rom_tables_rel],
+            None,
+            None,
+            False,
+        ),
+        (
+            "smbus_i2c",
+            "smbus_i2c.c *hosaddr R/W bit, readback & async wrappers",
+            TEST_SMBUS_I2C_C,
+            [ROOT_DIR / "src" / "smbus_i2c.c"],
             [ec_globals_rel, ec_rom_tables_rel],
             None,
             None,
