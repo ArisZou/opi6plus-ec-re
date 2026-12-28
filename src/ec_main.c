@@ -212,10 +212,6 @@ static const __code uint8_t s_init_fan_mode_names[60] = {
     'p', 'e', 'r', 'f', 'o', 'r', 'm', 'a', 'n', 'c', 'e', 0
 };
 
-static const __code uint8_t s_init_pd_pdo_950c[7] = {
-    0x00U, 0x2cU, 0x00U, 0x91U, 0x00U, 0x11U, 0x37U
-};
-
 static const __code uint8_t s_init_gpio_port_letters[11] = {
     'A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J', 'M'
 };
@@ -263,15 +259,18 @@ static void ec_init_xdata_defaults(void)
     xdata_copy_from_code(0x93e4U, s_init_fan_mode_names,    60U);
     XDATA_REG(uint8_t, 0x9420U) = 0xffU; /* g_led_state_curr */
     XDATA_REG(uint8_t, 0x9421U) = 0xffU; /* g_led_state_prev */
-    xdata_copy_from_code(0x950cU, s_init_pd_pdo_950c,        7U);
+    g_pd_pdo_curr_raw     = 0x002cU; /* 0x950c..0x950d (Keil BE: 00 2c) */
+    g_pd_pdo_min_volt_raw = 0x0091U; /* 0x950e..0x950f (Keil BE: 00 91) */
+    g_pd_pdo_max_volt_raw = 0x0011U; /* 0x9510..0x9511 (Keil BE: 00 11) */
+    g_pd_pdo_type_tmp     = 0x37U;   /* 0x9512 */
     xdata_copy_from_code(0x9531U, s_init_gpio_port_letters, 11U);
     XDATA_REG(uint8_t, 0x9559U) = 0xffU; /* g_board_id_in_flash */
     XDATA_REG(uint8_t, 0x955aU) = 0xffU; /* g_board_id_method */
-    XDATA_REG(uint8_t, 0x955eU) = 0x10U; /* g_ext_flash_hdr_addr = 0x00100000 BE */
+    g_ext_flash_hdr_addr        = 0x00100000UL; /* 0x955d..0x9560 (Keil BE: 00 10 00 00) */
     XDATA_REG(uint8_t, 0x9565U) = 0x3fU;
     XDATA_REG(uint8_t, 0x9566U) = 0x06U; /* g_pca9535_port1_cfg */
     XDATA_REG(uint8_t, 0x9567U) = 0xffU; /* g_bat_rsoc_prev */
-    XDATA_REG(uint8_t, 0x9590U) = 0x19U; /* g_pvt_temp_cached = 25.0 (Q8.8 BE) */
+    g_pvt_temp_cached           = 0x1900U; /* 0x9590..0x9591: 25.0 deg C Q8.8 (Keil BE: 19 00) */
     xdata_copy_from_code(0x9595U, s_init_os_wgpio_allowlist, 7U);
     xdata_copy_from_code(0x95abU, s_init_pmic_tbl_95ab,     92U);
 }

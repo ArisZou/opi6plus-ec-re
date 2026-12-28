@@ -25,14 +25,13 @@ extern void busy_wait_nop_loops(uint16_t loops);
 
 extern void ite_wuc_enable_pin(uint8_t pin_idx, uint8_t edge_mode, uint8_t intc_en) BANKED;
 extern void smbus_slave_ab_init(uint8_t sub_a, uint8_t sub_b, uint8_t addr_arg) BANKED;
-extern void ite_intc_init(void);
+extern void uart2_init(void);
 extern void ite_adc_init(void) BANKED;
 extern void fan0_pwm_init(void) BANKED;
 extern void fan1_pwm_init(void) BANKED;
 extern void fan_control_update(void) BANKED;
 extern void gpio_config_gcr_mux_cbc9(void) BANKED;
 extern void charger_sc8886_init(void) BANKED;
-extern void pd_init_port(uint8_t port_addr) BANKED;
 extern void bat_poll_status_and_protect(void) BANKED;
 extern void bat_refresh_static_info(void) BANKED;
 extern uint8_t bat_read_rsoc(void) BANKED;
@@ -48,7 +47,6 @@ extern uint8_t flash_backup_erase_sector(uint8_t bank, uint8_t mid, uint8_t low)
 extern void early_boot_state_init(void);
 extern void OS_WGPIO(uint8_t pin_id, uint8_t value) BANKED;
 extern void pwm_set_duty_pct(uint8_t channel, uint8_t duty_pct) BANKED;
-extern uint16_t swap_u16_bytes(uint16_t val) BANKED;
 
 /* Cross-bank power sequence step targets (BANK1 gpio.c, BANK2 pmic.c & battery.c) */
 extern uint8_t gpio_stage_check_alw_pg_a4(void) BANKED;
@@ -490,16 +488,15 @@ void cix_function_init(void)
     g_ec_version_tag[1] = '.';
     g_ec_version_tag[2] = '1';
 
+    uart2_init();
     smbus_slave_ab_init(0U, 1U, 0x3aU);
-    ite_intc_init();
+    ITE_GPIO_GPCRB3 = 0x80U; /* bank1:c89d: configure GPB3 (PWR_BTN_N) input */
     ite_adc_init();
     fan0_pwm_init();
     fan1_pwm_init();
     power_wuc_pins_init();
     gpio_config_gcr_mux_cbc9();
     charger_sc8886_init();
-    pd_init_port(0xceU);
-    pd_init_port(0xd0U);
     bat_poll_status_and_protect();
     bat_refresh_static_info();
     (void)rPMIC15475_byte(0x52U, &pmic1_ver);
@@ -609,7 +606,7 @@ uint8_t dc_power_on_check(void)
     if ((ITE_GPIO_GPDRB & GPDRB_PWR_BTN_N) == 0U) {
         timer2_hw_stop();
         busy_wait_nop_loops(200U);
-        if ((ITE_GPIO_GPDRB & GPDRB_PWR_BTN_N) == 0U) {
+        if ((ITE_GPIO_GPDRB & GPDRB_PWR_BTN_N) != 0U) {
             return 0U;
         }
         while ((ITE_GPIO_GPDRB & GPDRB_PWR_BTN_N) == 0U) {
@@ -621,6 +618,7 @@ uint8_t dc_power_on_check(void)
     g_pwr_seq_stage = 0x40U;
     ec_log_printf(1U, "Power on by DC and no longer power key press, ec self shutdown...\n");
     ec_self_shutdown_hold();
+    NOP(); NOP(); NOP(); NOP();
     return 0U;
 }
 
@@ -777,8 +775,8 @@ void power_seq_sx_to_s0(const __code pwr_seq_entry_t *table, uint8_t step_count,
             g_charger_mode_reg = 0U;
         }
 
-        if (((ITE_GPIO_GPDRB & GPDRB_AC_IN_N) == 0U) ||
-            ((ITE_GPIO_GPDRB & GPDRB_DC_IN_N) == 0U)) {
+        if (((ITE_GPIO_GPDRB & GPDRB_AC_IN_N) != 0U) ||
+            ((ITE_GPIO_GPDRB & GPDRB_DC_IN_N) != 0U)) {
             g_pwr_seq_hold_cnt = 0U;
         }
     }
@@ -795,10 +793,10 @@ uint8_t log_ac_dc_status(void)
 
     ec_log_printf(1U, "AC %s, DC:%s\n", ac_str, dc_str);
 
-    if ((ITE_GPIO_GPDRB & GPDRB_AC_IN_N) != 0U) {
+    if ((ITE_GPIO_GPDRB & GPDRB_AC_IN_N) == 0U) {
         return PWR_REASON_AC;
     }
-    if ((ITE_GPIO_GPDRB & GPDRB_DC_IN_N) != 0U) {
+    if ((ITE_GPIO_GPDRB & GPDRB_DC_IN_N) == 0U) {
         return PWR_REASON_DC;
     }
     return PWR_REASON_UNKNOWN;
@@ -815,7 +813,7 @@ void check_power_on_reason(void)
     ec_log_printf(1U, "Power on reason %s.\n", g_pwr_reason_names[reason]);
 
     if (reason == PWR_REASON_DC) {
-        while (((ITE_GPIO_GPDRB & GPDRB_AC_IN_N) == 0U) &&
+        while (((ITE_GPIO_GPDRB & GPDRB_AC_IN_N) != 0U) &&
                (bat_read_rsoc() < 5U)) {
             if ((ITE_GPIO_GPDRA & GPDRA_CHG_LED_BIT3) != 0U) {
                 ITE_GPIO_GPDRA &= (uint8_t)~GPDRA_CHG_LED_BIT3;
@@ -837,10 +835,10 @@ void check_power_on_reason(void)
     g_pwr_flags |= PWR_FLAG_BOOT_DONE;
     g_pwr_wake_mask &= (uint8_t)~0x0fU;
 
-    if ((ITE_GPIO_GPDRB & GPDRB_DC_IN_N) != 0U) {
+    if ((ITE_GPIO_GPDRB & GPDRB_DC_IN_N) == 0U) {
         g_pwr_init_flags |= PWR_INIT_FLAG_DC;
     }
-    if ((ITE_GPIO_GPDRB & GPDRB_AC_IN_N) != 0U) {
+    if ((ITE_GPIO_GPDRB & GPDRB_AC_IN_N) == 0U) {
         g_ac_present_flag = 1U;
         g_pwr_init_flags |= PWR_INIT_FLAG_AC;
     }
@@ -912,9 +910,9 @@ void ec_power_state_handler(void)
 
     switch ((sys_power_state_t)g_sys_power_state) {
     case PWR_STATE_SD:
-        ac_present = ((ITE_GPIO_GPDRB & GPDRB_AC_IN_N) != 0U) ? 1U : 0U;
+        ac_present = ((ITE_GPIO_GPDRB & GPDRB_AC_IN_N) == 0U) ? 1U : 0U;
         if ((ac_present == 0U) &&
-            ((ITE_GPIO_GPDRB & GPDRB_DC_IN_N) != 0U) &&
+            ((ITE_GPIO_GPDRB & GPDRB_DC_IN_N) == 0U) &&
             ((ITE_GPIO_GPDRH & GPDRH_SLP_STATE_BIT7) != 0U)) {
             g_ac_remove_cnt++;
             if (g_ac_remove_cnt >= 2U) {
@@ -929,8 +927,8 @@ void ec_power_state_handler(void)
         break;
 
     case PWR_STATE_G3:
-        ac_present = ((ITE_GPIO_GPDRB & GPDRB_AC_IN_N) != 0U) ? 1U : 0U;
-        if ((ac_present == 0U) && ((ITE_GPIO_GPDRB & GPDRB_DC_IN_N) != 0U)) {
+        ac_present = ((ITE_GPIO_GPDRB & GPDRB_AC_IN_N) == 0U) ? 1U : 0U;
+        if ((ac_present == 0U) && ((ITE_GPIO_GPDRB & GPDRB_DC_IN_N) == 0U)) {
             g_dc_shutdown_cnt++;
             if (g_dc_shutdown_cnt >= 30U) {
                 g_dc_shutdown_cnt = 0U;
@@ -943,7 +941,7 @@ void ec_power_state_handler(void)
             g_dc_shutdown_cnt = 0U;
         }
 
-        if ((ITE_GPIO_GPDRB & GPDRB_AC_IN_N) != 0U) {
+        if ((ITE_GPIO_GPDRB & GPDRB_AC_IN_N) == 0U) {
             ITE_GPIO_GPDRH |= GPDRH_RAIL_EN_BIT5;
             ITE_GPIO_GPDRD |= GPDRD_RAIL_EN_BIT7;
             g_sys_power_state = PWR_STATE_SD;
@@ -955,12 +953,13 @@ void ec_power_state_handler(void)
             g_pwr_flags &= (uint8_t)~PWR_FLAG_G3_RESUME_REQ;
             power_seq_sx_to_s0(g_pwr_seq_g3_to_s0_tbl, PWR_SEQ_G3_TO_S0_COUNT, "G3->S0");
             g_sys_power_state = PWR_STATE_S0;
+            g_dc_shutdown_cnt = 0U;
         }
         break;
 
     case PWR_STATE_G3PP:
-        ac_present = ((ITE_GPIO_GPDRB & GPDRB_AC_IN_N) != 0U) ? 1U : 0U;
-        if ((ac_present == 0U) && ((ITE_GPIO_GPDRB & GPDRB_DC_IN_N) != 0U)) {
+        ac_present = ((ITE_GPIO_GPDRB & GPDRB_AC_IN_N) == 0U) ? 1U : 0U;
+        if ((ac_present == 0U) && ((ITE_GPIO_GPDRB & GPDRB_DC_IN_N) == 0U)) {
             ec_log_printf(1U, "EC self shutdown again...\n");
             ec_self_shutdown_hold();
         }
@@ -975,7 +974,7 @@ void ec_power_state_handler(void)
         ec_log_printf(1U, "Power state from %s to %s.\n",
                       g_pwr_state_names[prev_state],
                       g_pwr_state_names[g_sys_power_state]);
-        if ((g_sys_power_state == PWR_STATE_S0) && (prev_state < PWR_STATE_G3)) {
+        if ((g_sys_power_state == PWR_STATE_S0) && (prev_state <= PWR_STATE_G3)) {
             OS_Resume(prev_state);
         }
         if (((g_sys_power_state == PWR_STATE_STR) || (g_sys_power_state == PWR_STATE_SD)) &&
@@ -997,7 +996,8 @@ void led_blink_update(void)
     if ((ITE_GPIO_GPDRB & GPDRB_DC_IN_N) != 0U) {
         led_on = 1U;
     } else if ((ITE_GPIO_GPDRB & GPDRB_AC_IN_N) == 0U) {
-        if (((swap_u16_bytes(g_bat_soc_cache) & 0x0040U) == 0U) &&
+        /* SMBus word at 0x8528 is already LE on SDCC (bit 6 = DISCHARGING). */
+        if (((g_bat_soc_cache & 0x0040U) == 0U) &&
             ((ITE_GPIO_GPDRA & GPDRA_CHG_LED_BIT3) != 0U)) {
             led_on = 1U;
         }
@@ -1037,27 +1037,48 @@ void led_blink_update(void)
  * -------------------------------------------------------------------------- */
 void ec_reset(void)
 {
+    uint16_t delay_sec;
     uint32_t delay_ms_val;
 
     ec_log_printf(1U, "Reset EC...\n");
-    delay_ms_val = (uint32_t)g_ec_reset_delay_sec * 1000UL;
+    /* UART2 sanity packet bytes [2..3] at 0x953e..0x953f are big-endian;
+     * match stock 16-bit C_IMUL zero-extended to uint32_t. */
+    delay_sec = ((uint16_t)g_sanity_cmd_buf[2] << 8) | g_sanity_cmd_buf[3];
+    delay_ms_val = (uint32_t)(uint16_t)(delay_sec * 1000U);
     ite_etwd_watchdog_init(delay_ms_val);
 }
 
 /* --------------------------------------------------------------------------
  * ec_read_backup_regs
  * Original: BANK1::c202 (76 bytes; absorbs BANK1::c30d, 8 bytes)
+ * Backup flash 0x01fcfb = AutoPwrOnFlg, 0x01fcfc..0x01fcff = POffR (BE).
  * -------------------------------------------------------------------------- */
 void ec_read_backup_regs(void)
 {
-    uint8_t idx;
-    __xdata volatile uint8_t *dst = &g_backup_auto_pwr_on;
+    uint8_t b0;
+    uint8_t b1;
+    uint8_t b2;
+    uint8_t b3;
 
-    for (idx = 0U; idx < BACKUP_BYTES_LEN; idx++) {
-        dst[idx] = flash_backup_read_byte(BACKUP_FLASH_ADDR_HI,
-                                          BACKUP_FLASH_ADDR_MID,
-                                          (uint8_t)(BACKUP_FLASH_ADDR_BASE + idx));
-    }
+    g_backup_auto_pwr_on = flash_backup_read_byte(BACKUP_FLASH_ADDR_HI,
+                                                  BACKUP_FLASH_ADDR_MID,
+                                                  (uint8_t)(BACKUP_FLASH_ADDR_BASE + 0U));
+    b0 = flash_backup_read_byte(BACKUP_FLASH_ADDR_HI,
+                                BACKUP_FLASH_ADDR_MID,
+                                (uint8_t)(BACKUP_FLASH_ADDR_BASE + 1U));
+    b1 = flash_backup_read_byte(BACKUP_FLASH_ADDR_HI,
+                                BACKUP_FLASH_ADDR_MID,
+                                (uint8_t)(BACKUP_FLASH_ADDR_BASE + 2U));
+    b2 = flash_backup_read_byte(BACKUP_FLASH_ADDR_HI,
+                                BACKUP_FLASH_ADDR_MID,
+                                (uint8_t)(BACKUP_FLASH_ADDR_BASE + 3U));
+    b3 = flash_backup_read_byte(BACKUP_FLASH_ADDR_HI,
+                                BACKUP_FLASH_ADDR_MID,
+                                (uint8_t)(BACKUP_FLASH_ADDR_BASE + 4U));
+    g_backup_pwr_off_reason = ((uint32_t)b0 << 24) |
+                              ((uint32_t)b1 << 16) |
+                              ((uint32_t)b2 << 8)  |
+                              (uint32_t)b3;
 
     ec_log_printf(1U, "EC r_backup AutoPwrOnFlg: %bx, POffR:%lx.\n",
                   g_backup_auto_pwr_on, g_backup_pwr_off_reason);
@@ -1066,21 +1087,27 @@ void ec_read_backup_regs(void)
 /* --------------------------------------------------------------------------
  * ec_write_backup_reg
  * Original: BANK1::c24e (77 bytes; absorbs BANK1::c30d, 8 bytes)
+ * Writes AutoPwrOnFlg (0x01fcfb) and big-endian POffR (0x01fcfc..0x01fcff).
  * -------------------------------------------------------------------------- */
 void ec_write_backup_reg(void)
 {
     uint8_t idx;
     uint8_t low_addr;
-    __xdata volatile uint8_t *src = &g_backup_auto_pwr_on;
+    uint8_t val;
 
     for (idx = 0U; idx < BACKUP_BYTES_LEN; idx++) {
         low_addr = (uint8_t)(BACKUP_FLASH_ADDR_BASE + idx);
+        if (idx == 0U) {
+            val = g_backup_auto_pwr_on;
+        } else {
+            val = (uint8_t)(g_backup_pwr_off_reason >> (uint8_t)((4U - idx) * 8U));
+        }
         flash_backup_write_byte(BACKUP_FLASH_ADDR_HI,
                                 BACKUP_FLASH_ADDR_MID,
                                 low_addr,
-                                src[idx]);
+                                val);
         ec_log_printf(1U, "EC w_backup addr 0x01FC%bx, val:0x%bx.\n",
-                      low_addr, src[idx]);
+                      low_addr, val);
     }
 }
 
