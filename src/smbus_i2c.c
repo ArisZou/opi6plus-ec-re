@@ -75,7 +75,9 @@ __xdata uint16_t g_smb_ext_buf_96bc;
 #define g_smb_probe_out           XDATA_REG(uint8_t, 0x96aa)
 #define g_smb_probe_idx           XDATA_REG(uint8_t, 0x96ab)
 #define g_smb_probe_status        XDATA_REG(uint8_t, 0x96ac)
-static __xdata uint8_t *__xdata g_smb_probe_ptr;
+#define g_smb_ab_addr_a2_969b     XDATA_REG(uint8_t, 0x969b)
+#define g_smb_ab_addr_b1_969c     XDATA_REG(uint8_t, 0x969c)
+#define g_smb_ab_addr_b2_969d     XDATA_REG(uint8_t, 0x969d)
 
 /* --- Slave offset & callback state block (typed SDCC pointers; no raw casts) --- */
 typedef void (*smbus_cb_fn_t)(void);
@@ -1189,9 +1191,9 @@ static void smbus_poll_dispatch_cb(uint8_t cb_id)
  * bf92, bfa6, bfa8, bfb1, bfc5, bfd9, c035, c15a, c15c, c165, c168, c16f,
  * c172, c1b5, c1d4, c1db, c1e2, c1e9, c1f0, c1f7.
  */
-static __xdata uint8_t g_smb_slave_blk_idx[6];
+#define g_smb_blk_len_0058        XDATA_REG(uint8_t, 0x0058)
 
-static void smbus_ch_slave_irq_common(uint8_t ch, uint8_t *blk_buf)
+static void smbus_ch_slave_irq_common(uint8_t ch, __xdata uint8_t *blk_ptr)
 {
     /* Non-ISR-reachable (main-only): keep locals in XRAM to shrink SSEG frame. */
     static const __code smbus_ctl_desc_t * __xdata desc;
@@ -1209,7 +1211,7 @@ static void smbus_ch_slave_irq_common(uint8_t ch, uint8_t *blk_buf)
     static __xdata uint8_t clear_mask;
 
     desc = &g_smbus_ctl_tbl[ch];
-    pdesc = &g_smbus_poll_desc_tbl[g_smb_poll_idx[ch]];
+    pdesc = &g_smbus_poll_desc_tbl[ch + g_smb_poll_idx[ch]];
     hosta = reg_ptr_u8(desc->hosta_hi, desc->hosta_lo);
     hoctl = reg_ptr_u8(desc->hoctl_hi, desc->hoctl_lo);
     d0reg = reg_ptr_u8(desc->d0reg_hi, desc->d0reg_lo);
@@ -1236,19 +1238,27 @@ static void smbus_ch_slave_irq_common(uint8_t ch, uint8_t *blk_buf)
             if ((status & 0x82U) == 0U) {
                 *irq_state |= err_bit;
             } else {
+                uint16_t addr;
                 if (g_smb_slave_blk_len[ch] == 0U) {
                     uint8_t len;
-                    blk_buf[0] = *hobdb;
-                    g_smb_slave_blk_idx[ch] = 1U;
+                    /* pdesc->target_hi/lo (+3..+4) is the ROM data buffer pointer. */
+                    blk_ptr[0] = pdesc->target_hi;
+                    blk_ptr[1] = pdesc->target_lo;
                     len = *d0reg;
-                    if (len >= SMBUS_MAX_BLOCK_LEN) {
+                    if (len > SMBUS_MAX_BLOCK_LEN) {
                         len = SMBUS_MAX_BLOCK_LEN;
                     }
                     g_smb_slave_blk_len[ch] = len;
                     g_smb_last_xfer_len = len;
+                    g_smb_blk_len_0058 = len;
+                    addr = read_u16_be(blk_ptr[0], blk_ptr[1]);
+                    *(__xdata uint8_t *)addr = *hobdb;
                     g_smb_slave_blk_len[ch]--;
                 } else {
-                    blk_buf[g_smb_slave_blk_idx[ch]++] = *hobdb;
+                    addr = (uint16_t)(read_u16_be(blk_ptr[0], blk_ptr[1]) + 1U);
+                    blk_ptr[0] = (uint8_t)(addr >> 8);
+                    blk_ptr[1] = (uint8_t)(addr & 0xffU);
+                    *(__xdata uint8_t *)addr = *hobdb;
                     g_smb_slave_blk_len[ch]--;
                     if (g_smb_slave_blk_len[ch] == 1U) {
                         *hoctl |= SMBUS_HOCTL_LAST_BYTE;
@@ -1256,7 +1266,8 @@ static void smbus_ch_slave_irq_common(uint8_t ch, uint8_t *blk_buf)
                 }
                 if (g_smb_slave_blk_len[ch] != 0U) {
                     *hosta = SMBUS_HOSTA_CLR_ALL;
-                    *ier |= desc->irq_mask;
+                    /* Preserve stock vendor quirk at bank0:ba35 (ch3 block read sets IER0 |= 0x01). */
+                    *ier |= (ch == 3U) ? 0x01U : desc->irq_mask;
                 } else {
                     *hoctl &= (uint8_t)~SMBUS_HOCTL_LAST_BYTE;
                     *irq_state |= ok_bit;
@@ -1265,19 +1276,24 @@ static void smbus_ch_slave_irq_common(uint8_t ch, uint8_t *blk_buf)
         } else if (pdesc->flags == 0x08U) {
             if ((status & 0x82U) == 0U) {
                 *irq_state |= err_bit;
-            } else if (g_smb_slave_blk_len[ch] == 0U) {
-                *irq_state |= ok_bit;
             } else {
-                *hobdb = blk_buf[g_smb_slave_blk_idx[ch]++];
                 g_smb_slave_blk_len[ch]--;
-                *hosta = SMBUS_HOSTA_CLR_ALL;
-                *ier |= desc->irq_mask;
+                if (g_smb_slave_blk_len[ch] == 0U) {
+                    *irq_state |= ok_bit;
+                } else {
+                    uint16_t addr = (uint16_t)(read_u16_be(blk_ptr[0], blk_ptr[1]) + 1U);
+                    blk_ptr[0] = (uint8_t)(addr >> 8);
+                    blk_ptr[1] = (uint8_t)(addr & 0xffU);
+                    *hobdb = *(__xdata uint8_t *)addr;
+                    *hosta = SMBUS_HOSTA_CLR_ALL;
+                    *ier |= desc->irq_mask;
+                }
             }
         } else if ((status & SMBUS_HOSTA_INTR) != 0U) {
-            __xdata uint8_t *dst = (__xdata uint8_t *)read_u16_be(pdesc->buf_hi, pdesc->buf_lo);
+            /* pdesc->target_hi/lo (+3..+4) is the ROM data buffer pointer. */
+            __xdata uint8_t *dst = (__xdata uint8_t *)read_u16_be(pdesc->target_hi, pdesc->target_lo);
             *dst = *d0reg;
             if (pdesc->flags == 0x05U) {
-                g_smb_rx_tmp_b7 = *d0reg;
                 dst[1] = *d1reg;
             }
             *irq_state |= ok_bit;
@@ -1287,17 +1303,18 @@ static void smbus_ch_slave_irq_common(uint8_t ch, uint8_t *blk_buf)
     }
 
     if ((*irq_state & (ok_bit | err_bit)) != 0U) {
-        __xdata uint8_t *st_dst = (__xdata uint8_t *)read_u16_be(pdesc->target_hi, pdesc->target_lo);
+        /* pdesc->buf_hi/lo (+6..+7) is the status var pointer; pdesc->len (+5) is its clear mask. */
+        __xdata uint8_t *st_dst = (__xdata uint8_t *)read_u16_be(pdesc->buf_hi, pdesc->buf_lo);
         uint8_t cb_id;
 
         *hosta = SMBUS_HOSTA_CLR_ALL;
         g_smb_ch_active[ch] = 0U;
-        *st_dst = pdesc->status_bit;
+        *st_dst &= (uint8_t)~pdesc->len;
 
-        if ((*irq_state & ok_bit) != 0U) {
-            cb_id = pdesc->ok_cb_id;
-        } else {
+        if ((*irq_state & err_bit) != 0U) {
             cb_id = pdesc->err_cb_id;
+        } else {
+            cb_id = pdesc->ok_cb_id;
         }
         smbus_poll_dispatch_cb(cb_id);
         *irq_state &= clear_mask;
@@ -1357,20 +1374,35 @@ void smbus_poll_pending_irqs(void)
 /*
  * ite_smbus_intc_setup
  * Original: BANK2::939b (117 bytes)
- * Absorbs outlined fragments bank2:96bf, 96d9, 96e4.
+ * Absorbs outlined fragments bank2:96bf, 96d9, 96e4 and ROM pin table 0x6cb0.
  */
+static const __code uint16_t g_smbus_slave_gpcr_tbl[3][2] = {
+    { 0x161bU, 0x161cU }, /* sub_idx 0: GPCRB3, GPCRB4 */
+    { 0x1621U, 0x1622U }, /* sub_idx 1: GPCRC1, GPCRC2 */
+    { 0x163eU, 0x163fU }  /* sub_idx 2: GPCRF6, GPCRF7 */
+};
+
+static void smbus_slave_gpcr_alt(uint8_t sub_idx)
+{
+    XDATA_REG(uint8_t, g_smbus_slave_gpcr_tbl[sub_idx][0]) = 0U;
+    XDATA_REG(uint8_t, g_smbus_slave_gpcr_tbl[sub_idx][1]) = 0U;
+}
+
 void ite_smbus_intc_setup(uint8_t bus_grp, uint8_t sub_idx)
 {
-    if (bus_grp == 0U && sub_idx == 0U) {
+    if (bus_grp == 0U && sub_idx <= 1U) {
         ITE_SMBA_HOCTL2 |= 0x20U;
+        smbus_slave_gpcr_alt(sub_idx);
         ITE_INTC_ISR1 = 0x02U;
         ITE_INTC_IER1 |= 0x02U;
-    } else if (bus_grp == 1U && sub_idx == 0U) {
+    } else if (bus_grp == 1U && sub_idx <= 1U) {
         ITE_SMBB_HOCTL2 |= 0x20U;
+        smbus_slave_gpcr_alt(sub_idx);
         ITE_INTC_ISR1 = 0x04U;
         ITE_INTC_IER1 |= 0x04U;
-    } else if (bus_grp == 2U && sub_idx < 2U) {
+    } else if (bus_grp == 2U && sub_idx <= 2U) {
         ITE_SMBC_HOCTL2 |= 0x20U;
+        smbus_slave_gpcr_alt(sub_idx);
         ITE_INTC_ISR2 = 0x01U;
         ITE_INTC_IER2 |= 0x01U;
     }
@@ -1424,14 +1456,13 @@ void smbe_slave_addr_cfg(uint8_t addr1, uint8_t addr2)
 /* Original: BANK2::932b (72 bytes) */
 void smbus_slave_ab_init(uint8_t sub_a, uint8_t sub_b, uint8_t addr_arg) BANKED
 {
-    (void)addr_arg;
     ite_smbus_intc_setup(0U, sub_a);
     ite_smbus_intc_setup(1U, sub_b);
-    if (sub_a < 1U) {
-        smba_slave_addr_cfg(0U, 0U);
+    if (sub_a <= 1U) {
+        smba_slave_addr_cfg(addr_arg, g_smb_ab_addr_a2_969b);
     }
-    if (sub_b < 1U) {
-        smbb_slave_addr_cfg(0U, 0U);
+    if (sub_b <= 1U) {
+        smbb_slave_addr_cfg(g_smb_ab_addr_b1_969c, g_smb_ab_addr_b2_969d);
     }
 }
 
@@ -1439,7 +1470,7 @@ void smbus_slave_ab_init(uint8_t sub_a, uint8_t sub_b, uint8_t addr_arg) BANKED
 void smbus_slave_c_init(uint8_t sub_c, uint8_t addr1, uint8_t addr2)
 {
     ite_smbus_intc_setup(2U, sub_c);
-    if (sub_c < 2U) {
+    if (sub_c <= 2U) {
         smbe_slave_addr_cfg(addr1, addr2);
     }
 }
@@ -1606,6 +1637,8 @@ void smba_slave_tx_byte(void)
 
     if (g_smb_slave_cmd_id == 0x0001U || g_smb_slave_cmd_id == 0x0020U) {
         byte = g_hid_desc_rpt_20[g_smba_slave_tx_idx];
+        g_smb_slave_io_a = byte;
+        g_smb_slave_io_b = byte;
         ITE_SMBA_SLDA = byte;
         ITE_SMBA_SLDA = byte;
         g_smba_slave_tx_idx++;
@@ -1614,6 +1647,8 @@ void smba_slave_tx_byte(void)
 
     if (g_smb_slave_cmd_id == 0x0021U) {
         byte = g_hid_desc_rpt_21[g_smba_slave_tx_idx];
+        g_smb_slave_io_a = byte;
+        g_smb_slave_io_b = byte;
         ITE_SMBA_SLDA = byte;
         ITE_SMBA_SLDA = byte;
         g_smba_slave_tx_idx++;
@@ -1623,22 +1658,36 @@ void smba_slave_tx_byte(void)
     if (g_smb_slave_cmd_id == 0x0022U) {
         if (g_smba_slave_tx_idx < 3U) {
             byte = g_smb_slave_resp_hdr[g_smba_slave_tx_idx];
-        } else {
-            __xdata uint8_t *rd_ptr = (__xdata uint8_t *)read_u16_be(g_smba_slave_rd_ptr_hi,
-                                                                    g_smba_slave_rd_ptr_lo);
-            byte = *rd_ptr++;
-            g_smba_slave_rd_ptr_hi = (uint8_t)((uint16_t)rd_ptr >> 8);
-            g_smba_slave_rd_ptr_lo = (uint8_t)((uint16_t)rd_ptr & 0xffU);
+            g_smb_slave_io_a = byte;
+            g_smb_slave_io_b = byte;
+        } else if (g_smb_slave_pwr_mode <= 2U) {
+            uint16_t addr = read_u16_be(g_smba_slave_rd_ptr_hi, g_smba_slave_rd_ptr_lo);
+            if (g_smb_slave_pwr_mode == 2U) {
+                byte = *(__idata uint8_t *)(uint8_t)(addr & 0xffU);
+            } else {
+                byte = *(__xdata uint8_t *)addr;
+            }
+            g_smb_slave_io_a = byte;
+            g_smb_slave_io_b = byte;
+            addr++;
+            g_smba_slave_rd_ptr_hi = (uint8_t)(addr >> 8);
+            g_smba_slave_rd_ptr_lo = (uint8_t)(addr & 0xffU);
         }
-        ITE_SMBA_SLDA = byte;
-        ITE_SMBA_SLDA = byte;
+        ITE_SMBA_SLDA = g_smb_slave_io_a;
+        ITE_SMBA_SLDA = g_smb_slave_io_b;
         g_smba_slave_tx_idx++;
         return;
     }
 
-    if (g_smb_slave_req_zero == 0U && g_smb_slave_req_cmd == 0xecU) {
+    if (g_smb_slave_req_zero != 0U) {
+        return;
+    }
+
+    if (g_smb_slave_req_cmd == 0xecU) {
         if (g_hid_pkt_buf[0] != 0U) {
             byte = g_hid_pkt_buf[g_smba_slave_tx_idx];
+            g_smb_slave_io_a = byte;
+            g_smb_slave_io_b = byte;
             ITE_SMBA_SLDA = byte;
             ITE_SMBA_SLDA = byte;
         } else {
@@ -1660,7 +1709,7 @@ void smba_slave_tx_byte(void)
 /*
  * smba_slave_protocol_poll
  * Original: COMMON::11ad (531 bytes, covers 0fd5..11e7)
- * Absorbs outlined fragments common:0ed8 (empty ret), 19dc, 1a23, 1a2d.
+ * Absorbs outlined fragments common:0ed8 (empty ret), 19dc, 1a15, 1a23, 1a2d.
  */
 void smba_slave_protocol_poll(void)
 {
@@ -1674,15 +1723,14 @@ void smba_slave_protocol_poll(void)
     }
 
     g_smb_slave_rx_buf[g_smba_slave_rx_idx++] = g_smb_slave_io_a;
-    /* Faithful to ROM common:11ca..11d7: dead <1 check + reads rx_buf[1] on byte 0. */
-    if (g_smba_slave_rx_idx < 1U) {
+    if (g_smba_slave_rx_idx < 2U) {
         return;
     }
 
     g_smb_slave_cmd_id = read_u16_be(g_smb_slave_rx_buf[1], g_smb_slave_rx_buf[0]);
 
     if (g_smb_slave_cmd_id == 0x0022U) {
-        if (g_smba_slave_rx_idx < 3U) {
+        if (g_smba_slave_rx_idx < 4U) {
             return;
         }
         g_smb_slave_rpt_type = (uint8_t)(g_smb_slave_rx_buf[3] & 0x0fU);
@@ -1698,9 +1746,10 @@ void smba_slave_protocol_poll(void)
             }
         } else if (g_smb_slave_rpt_type == 0x03U) {
             if (g_smb_slave_rx_buf[4] == 0x39U && g_smba_slave_rx_idx == 0x11U) {
-                __xdata uint8_t *dst = (__xdata uint8_t *)read_u16_be(g_smb_slave_rx_buf[12],
-                                                                     g_smb_slave_rx_buf[11]);
+                uint16_t addr = read_u16_be(g_smb_slave_rx_buf[11], g_smb_slave_rx_buf[12]);
                 uint8_t sub_op = g_smb_slave_rx_buf[10];
+                g_smba_slave_rd_ptr_hi = (uint8_t)(addr >> 8);
+                g_smba_slave_rd_ptr_lo = (uint8_t)(addr & 0xffU);
                 if (sub_op == 0x81U) {
                     uint8_t cnt = g_smb_slave_rx_buf[13];
                     uint8_t i;
@@ -1708,8 +1757,11 @@ void smba_slave_protocol_poll(void)
                         cnt = 4U;
                     }
                     for (i = 0U; i < cnt; i++) {
-                        dst[i] = g_smb_slave_rx_buf[14U + i];
+                        *(__xdata uint8_t *)addr++ = g_smb_slave_rx_buf[14U + i];
                     }
+                    g_smba_slave_rd_ptr_hi = (uint8_t)(addr >> 8);
+                    g_smba_slave_rd_ptr_lo = (uint8_t)(addr & 0xffU);
+                    g_smb_slave_rx_buf[10] = 0U;
                 } else if (sub_op == 0x80U) {
                     g_smb_slave_pwr_mode = 0U;
                     if (g_smb_slave_rx_buf[11] == 0x80U) {
@@ -1717,18 +1769,19 @@ void smba_slave_protocol_poll(void)
                     } else if (g_smb_slave_rx_buf[11] == 0xc0U) {
                         g_smb_slave_pwr_mode = 2U;
                     }
+                    g_smb_slave_rx_buf[10] = 0U;
                 } else if (sub_op == 0xbbU) {
                     g_smb_slave_mode_bb = g_smb_slave_rx_buf[11];
                 }
-                g_smb_slave_rx_buf[10] = 0U;
             } else if (g_smb_slave_rx_buf[4] == 0x3aU && g_smba_slave_rx_idx == 0x4aU) {
-                __xdata uint8_t *dst = (__xdata uint8_t *)read_u16_be(g_smba_slave_rd_ptr_hi,
-                                                                     g_smba_slave_rd_ptr_lo);
+                uint16_t addr = read_u16_be(g_smba_slave_rd_ptr_hi, g_smba_slave_rd_ptr_lo);
                 uint8_t i;
                 g_smb_slave_pwr_mode = 0U;
                 for (i = 0U; i < 0x40U; i++) {
-                    dst[i] = g_smb_slave_rx_buf[10U + i];
+                    *(__xdata uint8_t *)addr++ = g_smb_slave_rx_buf[10U + i];
                 }
+                g_smba_slave_rd_ptr_hi = (uint8_t)(addr >> 8);
+                g_smba_slave_rd_ptr_lo = (uint8_t)(addr & 0xffU);
             }
         } else if (g_smb_slave_rpt_type == 0x01U) {
             uint8_t i;
@@ -1738,6 +1791,9 @@ void smba_slave_protocol_poll(void)
             g_smb_slave_req_cmd = 0xecU;
             g_smb_slave_req_zero = 0U;
             g_smb_slave_req_arg = 0U;
+            ITE_GPIO_GPDRF |= 0x10U;
+            ITE_GCTRL_BADDRSEL = 0U;
+            ITE_GCTRL_BADDRSEL = 0U;
             ITE_GPIO_GPDRF &= (uint8_t)~0x10U;
         } else if (g_smb_slave_rpt_type == 0x08U) {
             g_smb_slave_feature_id = g_smb_slave_rx_buf[2];
@@ -1746,7 +1802,7 @@ void smba_slave_protocol_poll(void)
     }
 
     if (g_smb_slave_cmd_id == 0x0017U) {
-        if (g_smba_slave_rx_idx >= 5U && g_smb_slave_rx_buf[4] == 0x32U) {
+        if (g_smba_slave_rx_idx >= 6U && g_smb_slave_rx_buf[4] == 0x32U) {
             uint8_t bits = g_smb_slave_rx_buf[5];
             if ((bits & 0x01U) != 0U) {
                 hid_i2c_feat_9f90();
@@ -1883,8 +1939,7 @@ void smbb_slave_hw_isr(void) BANKED
 /*
  * i2c_ch5_write_byte
  * Original: BANK1::bf15 (29 bytes)
- * Absorbs outlined fragment bank1:c178.
- * Note: ROM leaves R3 (slave_addr) unset from caller; passing reg matches existing C signature.
+ * Absorbs outlined fragment bank1:c178/c179 (sets R3 = 0x72, TSL2540 ALS addr).
  */
 uint8_t i2c_ch5_write_byte(uint8_t reg, uint8_t value) BANKED
 {
@@ -1893,14 +1948,13 @@ uint8_t i2c_ch5_write_byte(uint8_t reg, uint8_t value) BANKED
     g_i2c_xfer_buf_hi = (uint8_t)((uint16_t)&g_i2c_ch5_tx_byte >> 8);
     g_i2c_xfer_buf_lo = (uint8_t)((uint16_t)&g_i2c_ch5_tx_byte & 0xffU);
     g_i2c_xfer_pec_en = 0U;
-    return i2c_master_cmd_xfer(5U, 0x88U, reg);
+    return i2c_master_cmd_xfer(5U, 0x88U, 0x72U);
 }
 
 /*
  * i2c_ch5_read_byte
  * Original: BANK1::bf32 (40 bytes)
- * Absorbs outlined fragment bank1:c179.
- * Note: ROM leaves R3 (slave_addr) unset from caller; passing reg matches existing C signature.
+ * Absorbs outlined fragment bank1:c179 (sets R3 = 0x72, TSL2540 ALS addr).
  */
 uint8_t i2c_ch5_read_byte(uint8_t reg, __xdata uint8_t *out_val) BANKED
 {
@@ -1909,7 +1963,7 @@ uint8_t i2c_ch5_read_byte(uint8_t reg, __xdata uint8_t *out_val) BANKED
     g_i2c_xfer_buf_hi = (uint8_t)(g_i2c_ch5_rx_ptr >> 8);
     g_i2c_xfer_buf_lo = (uint8_t)(g_i2c_ch5_rx_ptr & 0xffU);
     g_i2c_xfer_pec_en = 0U;
-    return i2c_master_cmd_xfer(5U, 0x08U, reg);
+    return i2c_master_cmd_xfer(5U, 0x08U, 0x72U);
 }
 
 /*
@@ -1973,8 +2027,7 @@ uint16_t i2c_check_slave_addr(void)
     g_smb_probe_status = 1U;
     for (g_smb_probe_idx = 0U; g_smb_probe_idx < 0x0fU; g_smb_probe_idx++) {
         uint8_t addr_7bit = (uint8_t)((g_smb_probe_idx << 3) & 0xf8U);
-        g_smb_probe_ptr = (__xdata uint8_t *)&g_smb_probe_out;
-        g_smb_probe_status = rRenByte(0U, addr_7bit, 0xcaU, &g_smb_probe_out);
+        g_smb_probe_status = rRenByte(g_smb_probe_idx, 0U, 0xcaU, &g_smb_probe_out);
         if (g_smb_probe_status == 1U) {
             ec_log_printf(1U, FMT_SLAVE_PROBE,
                           (uint8_t)(addr_7bit << 1),
