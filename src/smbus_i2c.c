@@ -286,7 +286,7 @@ static void smbus_timer1_stop(void)
 {
     SBIT_TR1 = 0;
     SBIT_TF1 = 0;
-    SBIT_ET1 = 0;
+    SBIT_ET1 = 1;
 }
 
 /* ==========================================================================
@@ -332,7 +332,7 @@ void smbus_pec_update(uint8_t data)
 uint8_t smbus_is_bus_busy(uint8_t ch)
 {
     const __code smbus_chan_reg_desc_t *desc = &g_smbus_chan_reg_tbl[ch];
-    uint8_t state = (uint8_t)(*reg_ptr_u8(desc->hctl2_hi, desc->hctl2_lo) & 0x03U);
+    uint8_t state = (uint8_t)(*reg_ptr_u8(desc->srst_hi, desc->srst_lo) & 0x03U);
     return (uint8_t)((state == 0x03U) ? 0U : 1U);
 }
 
@@ -377,16 +377,16 @@ uint8_t i2c_bus_wait_ready(uint8_t ch, uint8_t issue_quick_cmd) BANKED
 
     desc = &g_smbus_chan_reg_tbl[ch];
     if (smbus_is_bus_busy(ch) == 1U) {
-        volatile __xdata uint8_t *srst = reg_ptr_u8(desc->srst_hi, desc->srst_lo);
-        retries = *srst;
-        *srst = (uint8_t)(retries + 1U);
-        if (retries >= g_smb_bus_err_limit) {
+        volatile __xdata uint8_t *err_cnt = reg_ptr_u8(desc->flags, desc->chan_id);
+        retries = *err_cnt;
+        *err_cnt = (uint8_t)(retries + 1U);
+        if (retries > g_smb_bus_err_limit) {
             smbus_channel_reset(ch);
         }
         return 0U;
     }
 
-    *reg_ptr_u8(desc->srst_hi, desc->srst_lo) = 0U;
+    *reg_ptr_u8(desc->flags, desc->chan_id) = 0U;
     return 1U;
 }
 
@@ -406,14 +406,14 @@ uint8_t i2c_master_cmd_xfer(uint8_t ch, uint8_t mode, uint8_t slave_addr) BANKED
 {
     /* Non-ISR-reachable (main-only): keep locals in XRAM to shrink SSEG frame. */
     static const __code smbus_ctl_desc_t * __xdata desc;
-    static uint8_t * __xdata buf;
+    static __xdata uint8_t * __xdata buf;
     static volatile __xdata uint8_t * __xdata hoctl;
     static volatile __xdata uint8_t * __xdata hosaddr;
     static volatile __xdata uint8_t * __xdata hocmd;
     static volatile __xdata uint8_t * __xdata hosta;
     static volatile __xdata uint8_t * __xdata d0reg;
     static volatile __xdata uint8_t * __xdata d1reg;
-    static volatile __xdata uint8_t * __xdata hobdb;
+    static volatile __xdata uint8_t * __xdata pecerc;
     static __xdata uint8_t is_write;
     static __xdata uint8_t proto;
     static __xdata uint8_t pec;
@@ -428,7 +428,7 @@ uint8_t i2c_master_cmd_xfer(uint8_t ch, uint8_t mode, uint8_t slave_addr) BANKED
     hosta = reg_ptr_u8(desc->hosta_hi, desc->hosta_lo);
     d0reg = reg_ptr_u8(desc->d0reg_hi, desc->d0reg_lo);
     d1reg = reg_ptr_u8(desc->d1reg_hi, desc->d1reg_lo);
-    hobdb = reg_ptr_u8(desc->hobdb_hi, desc->hobdb_lo);
+    pecerc = reg_ptr_u8(desc->hoctl2_hi, desc->hoctl2_lo);
     is_write = (uint8_t)((mode & 0x80U) != 0U ? 1U : 0U);
     proto = (uint8_t)(mode & 0x7fU);
     pec = g_i2c_xfer_pec_en;
@@ -471,7 +471,7 @@ uint8_t i2c_master_cmd_xfer(uint8_t ch, uint8_t mode, uint8_t slave_addr) BANKED
     *hosta = SMBUS_HOSTA_CLR_ALL;
 
     if (pec != 0U) {
-        *hobdb = g_smb_pec_acc;
+        *pecerc = g_smb_pec_acc;
         *hoctl = (uint8_t)(proto | SMBUS_HOCTL_START | SMBUS_HOCTL_PEC_EN);
     } else {
         *hoctl = (uint8_t)(proto | SMBUS_HOCTL_START);
@@ -487,7 +487,7 @@ uint8_t i2c_master_cmd_xfer(uint8_t ch, uint8_t mode, uint8_t slave_addr) BANKED
 
     while (!SBIT_TF1) {
         status = *hosta;
-        if ((status & SMBUS_HOSTA_CLR_ALL) != 0U) {
+        if ((status & 0x7eU) != 0U) {
             smbus_timer1_stop();
             break;
         }
@@ -684,8 +684,7 @@ uint8_t i2c_master_block_xfer(uint8_t ch, uint8_t mode, uint8_t slave_addr)
             *hobdb = *buf;
             smbus_pec_update(*buf);
             if (rem == 1U) {
-                *hoctl = (uint8_t)(*hoctl | SMBUS_HOCTL_LAST_BYTE);
-                *hobdb = g_smb_pec_acc;
+                *reg_ptr_u8(desc->hoctl2_hi, desc->hoctl2_lo) = g_smb_pec_acc;
             }
         } else {
             *hobdb = *buf;
@@ -736,7 +735,7 @@ uint8_t i2c_master_read(uint8_t ch, uint8_t slave_addr, uint8_t *out_val)
 
     while (!SBIT_TF1) {
         status = *hosta;
-        if ((status & SMBUS_HOSTA_CLR_ALL) != 0U) {
+        if ((status & 0x7eU) != 0U) {
             smbus_timer1_stop();
             break;
         }
@@ -779,11 +778,12 @@ uint8_t i2c_master_read(uint8_t ch, uint8_t slave_addr, uint8_t *out_val)
 uint8_t ite_smbus_ext_xfer(uint8_t ch, uint8_t slave_addr) BANKED
 {
     const __code smbus_ctl_desc_t *desc = &g_smbus_ctl_tbl[ch];
+    const __code smbus_chan_reg_desc_t *rdesc = &g_smbus_chan_reg_tbl[ch];
     volatile __xdata uint8_t *hoctl = reg_ptr_u8(desc->hoctl_hi, desc->hoctl_lo);
     volatile __xdata uint8_t *hosaddr = reg_ptr_u8(desc->hosaddr_hi, desc->hosaddr_lo);
     volatile __xdata uint8_t *hosta = reg_ptr_u8(desc->hosta_hi, desc->hosta_lo);
     volatile __xdata uint8_t *hobdb = reg_ptr_u8(desc->hobdb_hi, desc->hobdb_lo);
-    volatile __xdata uint8_t *hoctl2 = reg_ptr_u8(desc->hoctl2_hi, desc->hoctl2_lo);
+    volatile __xdata uint8_t *hoctl2 = reg_ptr_u8(rdesc->hctl2_hi, rdesc->hctl2_lo);
     __xdata uint8_t *buf = (__xdata uint8_t *)g_smb_ext_buf_96bc;
     uint16_t rem = g_smb_ext_len_96ba;
     uint8_t pec = g_smb_ext_pec_96be;
@@ -791,7 +791,7 @@ uint8_t ite_smbus_ext_xfer(uint8_t ch, uint8_t slave_addr) BANKED
     uint8_t ok = 0U;
     uint8_t status;
 
-    if (rem != 0U && i2c_bus_wait_ready(ch, 1U) == 0U) {
+    if (rem == 0U || i2c_bus_wait_ready(ch, 1U) == 0U) {
         return 0U;
     }
 
@@ -801,6 +801,7 @@ uint8_t ite_smbus_ext_xfer(uint8_t ch, uint8_t slave_addr) BANKED
         *hoctl |= SMBUS_HOCTL_LAST_BYTE;
     }
     *hoctl = 0x5cU;
+    SBIT_TR1 = 0;
     SBIT_ET1 = 0;
     smbus_timer1_arm();
 
@@ -813,11 +814,13 @@ uint8_t ite_smbus_ext_xfer(uint8_t ch, uint8_t slave_addr) BANKED
             if ((status & SMBUS_HOSTA_TIMEOUT_MASK) != 0U) {
                 smbus_channel_reset(ch);
             }
-            smbus_timer1_stop();
+            SBIT_TR1 = 0;
+            SBIT_TF1 = 0;
             break;
         }
         if ((status & 0x80U) == 0U) {
-            smbus_timer1_stop();
+            SBIT_TR1 = 0;
+            SBIT_TF1 = 0;
             if (rem == 0U) {
                 ok = 1U;
             }
@@ -831,6 +834,12 @@ uint8_t ite_smbus_ext_xfer(uint8_t ch, uint8_t slave_addr) BANKED
             if (pec != 0U && pec_rem != 0U) {
                 pec_rem--;
                 g_smb_ext_buf_96c1[pec_rem] = byte;
+                if (pec_rem == 0U) {
+                    rem = read_u16_be(g_smb_ext_buf_96c1[0], g_smb_ext_buf_96c1[1]);
+                    if (rem > 2U) {
+                        rem -= 2U;
+                    }
+                }
             }
         }
         if (rem == 1U) {
@@ -843,10 +852,9 @@ uint8_t ite_smbus_ext_xfer(uint8_t ch, uint8_t slave_addr) BANKED
     if (SBIT_TF1) {
         smbus_channel_reset(ch);
     }
+    smbus_write_chan_cmd_11(&ch);
+    *hosta = SMBUS_HOSTA_CLR_ALL;
     smbus_timer1_stop();
-    SBIT_ET1 = 0;
-    smbus_write_chan_cmd_11((const uint8_t *)&g_smbus_chan_reg_tbl[ch]);
-    (void)hoctl2;
     return ok;
 }
 
@@ -859,17 +867,18 @@ uint8_t ite_smbus_ext_xfer(uint8_t ch, uint8_t slave_addr) BANKED
 uint8_t ite_smbus_ext_helper(uint8_t ch) BANKED
 {
     const __code smbus_ctl_desc_t *desc = &g_smbus_ctl_tbl[ch];
+    const __code smbus_chan_reg_desc_t *rdesc = &g_smbus_chan_reg_tbl[ch];
     volatile __xdata uint8_t *hoctl = reg_ptr_u8(desc->hoctl_hi, desc->hoctl_lo);
     volatile __xdata uint8_t *hosaddr = reg_ptr_u8(desc->hosaddr_hi, desc->hosaddr_lo);
     volatile __xdata uint8_t *hosta = reg_ptr_u8(desc->hosta_hi, desc->hosta_lo);
     volatile __xdata uint8_t *hobdb = reg_ptr_u8(desc->hobdb_hi, desc->hobdb_lo);
-    volatile __xdata uint8_t *hoctl2 = reg_ptr_u8(desc->hoctl2_hi, desc->hoctl2_lo);
+    volatile __xdata uint8_t *hoctl2 = reg_ptr_u8(rdesc->hctl2_hi, rdesc->hctl2_lo);
     __xdata uint8_t *buf = (__xdata uint8_t *)g_smb_ext_buf_96b4;
     uint16_t rem = g_smb_ext_len_96b2;
     uint8_t ok = 0U;
     uint8_t status;
 
-    if (rem != 0U && i2c_bus_wait_ready(ch, 1U) == 0U) {
+    if (rem == 0U || i2c_bus_wait_ready(ch, 1U) == 0U) {
         return 0U;
     }
 
@@ -877,6 +886,7 @@ uint8_t ite_smbus_ext_helper(uint8_t ch) BANKED
     *hosaddr = g_smb_ext_addr_96b1;
     *hobdb = *buf;
     *hoctl = 0x5cU;
+    SBIT_TR1 = 0;
     SBIT_ET1 = 0;
     smbus_timer1_arm();
 
@@ -889,12 +899,12 @@ uint8_t ite_smbus_ext_helper(uint8_t ch) BANKED
             if ((status & SMBUS_HOSTA_TIMEOUT_MASK) != 0U) {
                 smbus_channel_reset(ch);
             }
-            smbus_timer1_stop();
             ok = 0U;
             break;
         }
         if ((status & SMBUS_HOSTA_INTR) != 0U) {
-            smbus_timer1_stop();
+            SBIT_TR1 = 0;
+            SBIT_TF1 = 0;
             if (rem == 0U) {
                 ok = 1U;
             }
@@ -907,8 +917,7 @@ uint8_t ite_smbus_ext_helper(uint8_t ch) BANKED
                 buf++;
                 *hobdb = *buf;
             } else {
-                const __code smbus_chan_reg_desc_t *rdesc = &g_smbus_chan_reg_tbl[ch];
-                *reg_ptr_u8(rdesc->hctl2_hi, rdesc->hctl2_lo) = 0x11U;
+                *hoctl2 = 0x11U;
             }
             *hosta = 0xfcU;
         }
@@ -918,9 +927,9 @@ uint8_t ite_smbus_ext_helper(uint8_t ch) BANKED
     if (SBIT_TF1) {
         smbus_channel_reset(ch);
     }
+    smbus_write_chan_cmd_11(&ch);
+    *hosta = SMBUS_HOSTA_CLR_ALL;
     smbus_timer1_stop();
-    SBIT_ET1 = 0;
-    smbus_write_chan_cmd_11((const uint8_t *)&g_smbus_chan_reg_tbl[ch]);
     return ok;
 }
 
@@ -938,7 +947,7 @@ uint8_t ite_smbus_ext_poll(uint8_t ch, uint8_t slave_addr)
     volatile __xdata uint8_t *hosaddr = reg_ptr_u8(desc->hosaddr_hi, desc->hosaddr_lo);
     volatile __xdata uint8_t *hosta = reg_ptr_u8(desc->hosta_hi, desc->hosta_lo);
     volatile __xdata uint8_t *hobdb = reg_ptr_u8(desc->hobdb_hi, desc->hobdb_lo);
-    volatile __xdata uint8_t *hoctl2 = reg_ptr_u8(desc->hoctl2_hi, desc->hoctl2_lo);
+    volatile __xdata uint8_t *hoctl2 = reg_ptr_u8(rdesc->hctl2_hi, rdesc->hctl2_lo);
     __xdata uint8_t *wr_buf = (__xdata uint8_t *)g_smb_ext_buf_96af;
     uint16_t wr_rem = g_smb_ext_len_96ad;
     __xdata uint8_t *rd_buf = (__xdata uint8_t *)g_smb_ext_buf_96b4;
@@ -948,7 +957,7 @@ uint8_t ite_smbus_ext_poll(uint8_t ch, uint8_t slave_addr)
     uint8_t phase_ok = 0U;
     uint8_t status;
 
-    if (wr_rem != 0U && i2c_bus_wait_ready(ch, 1U) == 0U) {
+    if (wr_rem == 0U || i2c_bus_wait_ready(ch, 1U) == 0U) {
         return 0U;
     }
 
@@ -956,6 +965,7 @@ uint8_t ite_smbus_ext_poll(uint8_t ch, uint8_t slave_addr)
     *hosaddr = (uint8_t)(slave_addr & 0xfeU);
     *hobdb = *wr_buf;
     *hoctl = 0x5cU;
+    SBIT_TR1 = 0;
     SBIT_ET1 = 0;
     smbus_timer1_arm();
 
@@ -968,12 +978,13 @@ uint8_t ite_smbus_ext_poll(uint8_t ch, uint8_t slave_addr)
             if ((status & SMBUS_HOSTA_TIMEOUT_MASK) != 0U) {
                 smbus_channel_reset(ch);
             }
-            smbus_timer1_stop();
-            SBIT_ET1 = 0;
-            return 0U;
+            phase_ok = 0U;
+            break;
         }
         if ((status & SMBUS_HOSTA_INTR) != 0U) {
-            smbus_timer1_stop();
+            SBIT_TR1 = 0;
+            SBIT_TF1 = 0;
+            phase_ok = 0U;
             continue;
         }
         if (wr_rem == 0U) {
@@ -987,71 +998,72 @@ uint8_t ite_smbus_ext_poll(uint8_t ch, uint8_t slave_addr)
             *hosta = 0xfcU;
             smbus_timer1_arm();
         } else {
+            *hoctl2 |= 0x0cU;
             *hosta = 0xfcU;
             if (rd_rem == 1U) {
                 *hoctl |= SMBUS_HOCTL_LAST_BYTE;
             }
-            *hoctl2 = (uint8_t)((*hoctl2 | 0x0cU) & (uint8_t)~0x04U);
+            *hoctl2 &= (uint8_t)~0x04U;
             phase_ok = 1U;
             break;
         }
     }
 
-    if (phase_ok == 0U) {
-        smbus_timer1_stop();
-        SBIT_ET1 = 0;
-        return 0U;
-    }
-
-    phase_ok = 0U;
-    smbus_timer1_arm();
-
-    while (!SBIT_TF1) {
-        status = *hosta;
-        if ((status & SMBUS_HOSTA_CLR_ALL) == 0U) {
-            continue;
-        }
-        if ((status & SMBUS_HOSTA_ERR_MASK) != 0U) {
-            if ((status & SMBUS_HOSTA_TIMEOUT_MASK) != 0U) {
-                smbus_channel_reset(ch);
-            }
-            SBIT_TR1 = 0;
-            SBIT_TF1 = 0;
-            break;
-        }
-        if ((status & 0x80U) == 0U) {
-            SBIT_TR1 = 0;
-            SBIT_TF1 = 0;
-            if (rd_rem == 0U) {
-                phase_ok = 1U;
-            }
-            break;
-        }
-
-        if (rd_rem != 0U) {
-            uint8_t byte = *hobdb;
-            *rd_buf++ = byte;
-            rd_rem--;
-            if (pec != 0U && pec_rem != 0U) {
-                pec_rem--;
-                g_smb_ext_buf_96b8[pec_rem] = byte;
-            }
-        }
-        if (rd_rem == 1U) {
-            *hoctl |= SMBUS_HOCTL_LAST_BYTE;
-        }
-        *hosta = 0xfcU;
+    if (phase_ok != 0U) {
+        phase_ok = 0U;
         smbus_timer1_arm();
+
+        while (!SBIT_TF1) {
+            status = *hosta;
+            if ((status & SMBUS_HOSTA_CLR_ALL) == 0U) {
+                continue;
+            }
+            if ((status & SMBUS_HOSTA_ERR_MASK) != 0U) {
+                if ((status & SMBUS_HOSTA_TIMEOUT_MASK) != 0U) {
+                    smbus_channel_reset(ch);
+                }
+                SBIT_TR1 = 0;
+                SBIT_TF1 = 0;
+                break;
+            }
+            if ((status & 0x80U) == 0U) {
+                SBIT_TR1 = 0;
+                SBIT_TF1 = 0;
+                if (rd_rem == 0U) {
+                    phase_ok = 1U;
+                }
+                break;
+            }
+
+            if (rd_rem != 0U) {
+                uint8_t byte = *hobdb;
+                *rd_buf++ = byte;
+                rd_rem--;
+                if (pec != 0U && pec_rem != 0U) {
+                    pec_rem--;
+                    g_smb_ext_buf_96b8[pec_rem] = byte;
+                    if (pec_rem == 0U) {
+                        rd_rem = read_u16_be(g_smb_ext_buf_96b8[0], g_smb_ext_buf_96b8[1]);
+                        if (rd_rem > 2U) {
+                            rd_rem -= 2U;
+                        }
+                    }
+                }
+            }
+            if (rd_rem == 1U) {
+                *hoctl |= SMBUS_HOCTL_LAST_BYTE;
+            }
+            *hosta = 0xfcU;
+            smbus_timer1_arm();
+        }
     }
 
     if (SBIT_TF1) {
         smbus_channel_reset(ch);
     }
     *hosta = SMBUS_HOSTA_CLR_ALL;
-    *reg_ptr_u8(rdesc->hctl2_hi, rdesc->hctl2_lo) = 0x11U;
-    SBIT_TR1 = 0;
-    SBIT_TF1 = 0;
-    SBIT_ET1 = 0;
+    *hoctl2 = 0x11U;
+    smbus_timer1_stop();
     return phase_ok;
 }
 
@@ -1093,7 +1105,6 @@ static void smbus_async_start_common(uint8_t ch, uint8_t slave_addr, uint8_t cmd
     if (use_cmd != 0U) {
         *reg_ptr_u8(desc->hocmd_hi, desc->hocmd_lo) = cmd;
     }
-    *reg_ptr_u8(desc->hosta_hi, desc->hosta_lo) = SMBUS_HOSTA_CLR_ALL;
     *reg_ptr_u8(desc->hoctl_hi, desc->hoctl_lo) = hoctl_val;
 }
 
