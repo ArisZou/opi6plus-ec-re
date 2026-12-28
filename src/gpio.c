@@ -417,8 +417,7 @@ void charger_post_step_a8e8(void) BANKED
  * -------------------------------------------------------------------------- */
 void charger_pre_step_a900(void) BANKED
 {
-    XDATA_REG(uint8_t, 0x8580) = 0xe1U;
-    XDATA_REG(uint8_t, 0x8581) = 0x08U;
+    g_charger_timeout_reg = 0xe108U;
 }
 
 /* --------------------------------------------------------------------------
@@ -729,10 +728,10 @@ uint8_t pca9535_read_board_id(void) BANKED
     encoded = (uint8_t)(encoded | ((raw_straps & 0x08U) << 4));
     encoded = (uint8_t)(encoded | 0x04U);
 
-    g_board_id_encoded = encoded;
-    g_board_id_word    = (uint16_t)encoded;
-    g_board_id_cur     = encoded;
-    ec_log_printf(1U, FMT_PCA_ID, g_board_id_word, 0U, encoded);
+    g_board_id_encoded      = encoded;
+    g_ec_cmd_status_9557[0] = 0U;
+    g_board_id_cur          = encoded;
+    ec_log_printf(1U, FMT_PCA_ID, (uint16_t)encoded, 0U, encoded);
     return (uint8_t)(encoded & 0x3fU);
 }
 
@@ -1480,7 +1479,7 @@ void charger_mirror_opt_regs(void)
     uint8_t i;
 
     for (i = 0U; i < 9U; i++) {
-        g_chg_shadow_regs[i] = swap_u16_bytes(g_chg_opt_regs[i]);
+        g_chg_shadow_regs[i] = g_chg_opt_regs[i];
     }
 }
 
@@ -1571,7 +1570,7 @@ void charger_budget_and_rate_update(void) BANKED
     }
 
     if ((ITE_GPIO_GPDRB & 0x04U) == 0U) {
-        uint16_t raw = swap_u16_bytes(g_chg_reg_word_8504);
+        uint16_t raw = g_chg_reg_word_8504;
         if (raw >= 0x0aaaU) {
             g_chg_target_pct = (uint8_t)((uint16_t)(raw - 0x0aaaU) / 10U);
         } else {
@@ -1600,7 +1599,7 @@ void charger_budget_and_rate_update(void) BANKED
             g_chg_max_volt_reg = 0x3390U;
         }
         if (g_chg_mode_override != 0U) {
-            g_charger_mode_reg = swap_u16_bytes(g_chg_mode_override);
+            g_charger_mode_reg = g_chg_mode_override;
         }
     }
 
@@ -1608,11 +1607,11 @@ void charger_budget_and_rate_update(void) BANKED
         g_charger_timeout_reg = 0xe109U;
     } else {
         charger_pre_step_a900();
-        if ((swap_u16_bytes(g_bat_soc_cache) & 0x0020U) != 0U) {
+        if ((g_bat_soc_cache & 0x0020U) != 0U) {
             g_charger_timeout_reg = 0xe109U;
         }
         if ((ITE_GPIO_GPDRB & 0x05U) == 0U &&
-            (swap_u16_bytes(g_bat_soc_cache) & 0x0040U) == 0U) {
+            (g_bat_soc_cache & 0x0040U) == 0U) {
             g_chg_idle_tick_div++;
             if (g_chg_idle_tick_div >= 0x14U) {
                 g_chg_idle_tick_div = 0U;
