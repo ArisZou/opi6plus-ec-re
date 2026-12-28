@@ -69,7 +69,10 @@ SBIT_AT(SBIT_ET1, 0xab); /* IE.3 */
 #define g_i2c_xfer_data_lo        XDATA_REG(uint8_t, 0x96c2)
 #define g_i2c_xfer_pad            XDATA_REG(uint8_t, 0x96c3)
 #define g_i2c_rd_cmd              XDATA_REG(uint8_t, 0x96b8)
-#define g_i2c_rd_word             XDATA_REG(uint16_t, 0x96b9)
+#define g_i2c_rd_buf_hi           XDATA_REG(uint8_t, 0x96b9)
+#define g_i2c_rd_buf_lo           XDATA_REG(uint8_t, 0x96ba)
+#define g_smb_async_d0_96a3       XDATA_REG(uint8_t, 0x96a3)
+#define g_smb_async_d1_96a4       XDATA_REG(uint8_t, 0x96a4)
 #define g_i2c_xfer_val_slot       XDATA_REG(uint8_t, 0x96aa)
 #define g_i2c_rx_scratch          XDATA_REG(uint8_t, 0x9698)
 #define g_smbus_spin_scratch      XDATA_REG(uint8_t, 0x96cc)
@@ -522,6 +525,14 @@ extern void smbc_slave_irq_handler(void) BANKED;
 extern void smbd_slave_irq_handler(void) BANKED;
 extern void smbe_slave_irq_handler(void) BANKED;
 extern void smbf_slave_irq_handler(void) BANKED;
+extern void smbus_async_send_byte_tail(uint8_t ch, uint8_t addr) BANKED;
+extern void smbus_async_send_byte(uint8_t ch, uint8_t addr, uint8_t cmd) BANKED;
+extern void smbus_async_write_byte(uint8_t ch, uint8_t addr, uint8_t cmd) BANKED;
+extern void smbus_async_write_byte_data(uint8_t ch, uint8_t addr, uint8_t cmd) BANKED;
+extern void smbus_async_read_byte(uint8_t ch, uint8_t addr, uint8_t cmd) BANKED;
+extern void smbus_async_read_word_data(uint8_t ch, uint8_t addr, uint8_t cmd) BANKED;
+extern void smbus_async_read_block(uint8_t ch, uint8_t addr, uint8_t cmd) BANKED;
+extern void smbus_async_write_block(uint8_t ch, uint8_t addr, uint8_t cmd) BANKED;
 
 static void smbus_dispatch_ch_cb(uint8_t cb_id)
 {
@@ -1519,15 +1530,19 @@ void charger_sc8886_step_machine(void)
 
     if ((ITE_GPIO_GPDRB & 0x04U) != 0U) {
         charger_reset_init_state();
+        /* Stock ASM (bank0:a698..a711) clears 0x8500..0x8519 and 0x851c..0x8529,
+         * explicitly skipping 0x851a..0x851b (index 13). */
         for (i = 0U; i < 21U; i++) {
-            g_chg_reg_base_w[i] = 0U;
+            if (i != 13U) {
+                g_chg_reg_base_w[i] = 0U;
+            }
         }
         return;
     }
 
     if ((g_chg_init_flags & 0x01U) == 0U) {
         if (g_chg_init_step >= 0x18U) {
-            if (g_chg_reg_word_8520 == 0U && g_chg_reg_word_8514 == 0U) {
+            if (g_chg_reg_word_8520 == 0U || g_chg_reg_word_8514 == 0U) {
                 charger_reset_init_state();
                 return;
             }
@@ -1555,11 +1570,18 @@ void charger_sc8886_step_machine(void)
         i2c_master_cmd_xfer(CHARGER_I2C_CH, g_chg_cmd_byte, CHARGER_I2C_ADDR_W);
     }
     if (g_chg_cmd_byte == 0x14U) {
-        g_i2c_rd_cmd  = g_chg_cmd_sub;
-        g_i2c_rd_word = g_chg_cmd_word;
+        g_i2c_rd_cmd    = g_chg_cmd_sub;
+        g_i2c_rd_buf_hi = (uint8_t)(g_chg_cmd_word >> 8);
+        g_i2c_rd_buf_lo = (uint8_t)(g_chg_cmd_word & 0xffU);
         i2c_master_write_read(CHARGER_I2C_CH, 0x14U, CHARGER_I2C_ADDR_W);
     }
     g_chg_init_step++;
+}
+
+static void charger_inhibit_a89a(void) /* Original: BANK0::a89a..a8ab */
+{
+    g_charger_timeout_reg = 0xe109U;
+    g_charger_mode_reg    = 0x0000U;
 }
 
 /* --------------------------------------------------------------------------
@@ -1586,17 +1608,19 @@ void charger_budget_and_rate_update(void) BANKED
         if (g_pd_pwr_budget_sel != 0U) {
             g_chg_input_limit_reg = g_pd_pwr_budget_sel;
             if (g_pd_pwr_budget_p1 != 0U && g_pd_pwr_budget_p2 == 0U) {
-                g_pd_pwr_budget_sel = g_pd_pwr_budget_p1;
+                g_pd_pwr_budget_sel   = g_pd_pwr_budget_p1;
+                g_chg_input_limit_reg = g_pd_pwr_budget_p1;
             }
             if (g_pd_pwr_budget_p1 == 0U && g_pd_pwr_budget_p2 != 0U) {
-                g_pd_pwr_budget_sel = g_pd_pwr_budget_p2;
+                g_pd_pwr_budget_sel   = g_pd_pwr_budget_p2;
+                g_chg_input_limit_reg = g_pd_pwr_budget_p2;
             }
         }
     }
 
     if ((ITE_GPIO_GPDRB & 0x04U) == 0U) {
         uint16_t raw = g_chg_reg_word_8504;
-        if (raw >= 0x0aaaU) {
+        if (raw > 0x0aaaU) {
             g_chg_target_pct = (uint8_t)((uint16_t)(raw - 0x0aaaU) / 10U);
         } else {
             g_chg_target_pct = 0U;
@@ -1629,11 +1653,11 @@ void charger_budget_and_rate_update(void) BANKED
     }
 
     if ((ITE_GPIO_GPDRB & 0x05U) != 0U) {
-        g_charger_timeout_reg = 0xe109U;
+        charger_inhibit_a89a();
     } else {
         charger_pre_step_a900();
         if ((g_bat_soc_cache & 0x0020U) != 0U) {
-            g_charger_timeout_reg = 0xe109U;
+            charger_inhibit_a89a();
         }
         if ((ITE_GPIO_GPDRB & 0x05U) == 0U &&
             (g_bat_soc_cache & 0x0040U) == 0U) {
@@ -1648,7 +1672,7 @@ void charger_budget_and_rate_update(void) BANKED
             }
         }
         if (g_pwr_seq_hold_copy >= CHG_HOLD_COUNT_MAX) {
-            g_charger_timeout_reg = 0xe109U;
+            charger_inhibit_a89a();
         }
     }
 
@@ -1679,28 +1703,41 @@ static void smbus_short_delay(void) /* Original: COMMON::1d40 (14 bytes) */
  * -------------------------------------------------------------------------- */
 void smbus_channel_reset(uint8_t ch) BANKED
 {
-    /* Non-ISR-reachable (main-only): keep addr in XRAM to shrink SSEG frame. */
+    /* Non-ISR-reachable (main-only): keep locals in XRAM to shrink SSEG frame. */
+    static const __code smbus_chan_reg_desc_t * __xdata rdesc;
+    static const __code smbus_ctl_desc_t * __xdata cdesc;
+    static const __code smbus_state_desc_t * __xdata sdesc;
     static __xdata uint16_t addr;
 
     if (ch >= SMBUS_CH_COUNT) {
         return;
     }
 
-    addr = be_addr_u16(g_smbus_chan_reg_tbl[ch].hosta_hi, g_smbus_chan_reg_tbl[ch].hosta_lo);
+    rdesc = &g_smbus_chan_reg_tbl[ch];
+    cdesc = &g_smbus_ctl_tbl[ch];
+    sdesc = &g_smbus_state_desc_tbl[ch];
+
+    /* Pulse HOCTL.KILL (bit 1 of g_smbus_ctl_tbl[ch].hoctl) */
+    addr = be_addr_u16(cdesc->hoctl_hi, cdesc->hoctl_lo);
     XDATA_REG(uint8_t, addr) = (uint8_t)(XDATA_REG(uint8_t, addr) | 0x02U);
     XDATA_REG(uint8_t, addr) = (uint8_t)(XDATA_REG(uint8_t, addr) & 0xfdU);
 
-    addr = be_addr_u16(g_smbus_chan_reg_tbl[ch].hosta_hi, g_smbus_chan_reg_tbl[ch].hosta_lo);
+    addr = be_addr_u16(rdesc->hosta_hi, rdesc->hosta_lo);
     XDATA_REG(uint8_t, addr) = 0xfeU;
-    addr = be_addr_u16(g_smbus_chan_reg_tbl[ch].hctl2_hi, g_smbus_chan_reg_tbl[ch].hctl2_lo);
+    /* Switch SCL/SDA GPCRs to GPIO output (0x40), drive high via GPDR, then restore ALT (0x00) */
+    addr = be_addr_u16(rdesc->gpcra_hi, rdesc->gpcra_lo);
+    XDATA_REG(uint8_t, addr) = 0x40U;
+    addr = be_addr_u16(rdesc->gpcrb_hi, rdesc->gpcrb_lo);
     XDATA_REG(uint8_t, addr) = 0x40U;
     smbus_short_delay();
 
-    addr = be_addr_u16(g_smbus_chan_reg_tbl[ch].gpdr_hi, g_smbus_chan_reg_tbl[ch].gpdr_lo);
-    XDATA_REG(uint8_t, addr) = (uint8_t)(XDATA_REG(uint8_t, addr) | g_smbus_chan_reg_tbl[ch].pin_mask);
+    addr = be_addr_u16(rdesc->gpdr_hi, rdesc->gpdr_lo);
+    XDATA_REG(uint8_t, addr) = (uint8_t)(XDATA_REG(uint8_t, addr) | rdesc->pin_mask);
     smbus_short_delay();
 
-    addr = be_addr_u16(g_smbus_chan_reg_tbl[ch].hctl2_hi, g_smbus_chan_reg_tbl[ch].hctl2_lo);
+    addr = be_addr_u16(rdesc->gpcra_hi, rdesc->gpcra_lo);
+    XDATA_REG(uint8_t, addr) = 0x00U;
+    addr = be_addr_u16(rdesc->gpcrb_hi, rdesc->gpcrb_lo);
     XDATA_REG(uint8_t, addr) = 0x00U;
 
     if (ch == 3U) {
@@ -1711,24 +1748,24 @@ void smbus_channel_reset(uint8_t ch) BANKED
         ITE_GPIO_GCR14 = (uint8_t)(ITE_GPIO_GCR14 | 0x20U);
     }
 
-    addr = be_addr_u16(g_smbus_chan_reg_tbl[ch].srst_hi, g_smbus_chan_reg_tbl[ch].srst_lo);
+    addr = be_addr_u16(rdesc->hctl2_hi, rdesc->hctl2_lo);
     XDATA_REG(uint8_t, addr) = 0x02U;
-    addr = be_addr_u16(g_smbus_chan_reg_tbl[ch].gpcra_hi, g_smbus_chan_reg_tbl[ch].gpcra_lo);
+    addr = be_addr_u16(rdesc->srst_hi, rdesc->srst_lo);
     XDATA_REG(uint8_t, addr) = 0x03U;
     smbus_short_delay();
     XDATA_REG(uint8_t, addr) = 0x07U;
-    addr = be_addr_u16(g_smbus_chan_reg_tbl[ch].srst_hi, g_smbus_chan_reg_tbl[ch].srst_lo);
+    addr = be_addr_u16(rdesc->hctl2_hi, rdesc->hctl2_lo);
     XDATA_REG(uint8_t, addr) = 0x01U;
 
-    addr = be_addr_u16(g_smbus_state_desc_tbl[ch].active_hi, g_smbus_state_desc_tbl[ch].active_lo);
+    addr = be_addr_u16(sdesc->active_hi, sdesc->active_lo);
     XDATA_REG(uint8_t, addr) = 0x00U;
 
-    addr = be_addr_u16(g_smbus_ctl_tbl[ch].ier_hi, g_smbus_ctl_tbl[ch].ier_lo);
-    XDATA_REG(uint8_t, addr) = (uint8_t)(XDATA_REG(uint8_t, addr) & (uint8_t)(~g_smbus_ctl_tbl[ch].irq_mask));
-    addr = be_addr_u16(g_smbus_ctl_tbl[ch].isr_hi, g_smbus_ctl_tbl[ch].isr_lo);
-    XDATA_REG(uint8_t, addr) = g_smbus_ctl_tbl[ch].irq_mask;
+    addr = be_addr_u16(cdesc->ier_hi, cdesc->ier_lo);
+    XDATA_REG(uint8_t, addr) = (uint8_t)(XDATA_REG(uint8_t, addr) & (uint8_t)(~cdesc->irq_mask));
+    addr = be_addr_u16(cdesc->isr_hi, cdesc->isr_lo);
+    XDATA_REG(uint8_t, addr) = cdesc->irq_mask;
 
-    addr = be_addr_u16(g_smbus_state_desc_tbl[ch].busy_hi, g_smbus_state_desc_tbl[ch].busy_lo);
+    addr = be_addr_u16(sdesc->busy_hi, sdesc->busy_lo);
     XDATA_REG(uint8_t, addr) = 0x00U;
 
     if (g_boot_zero_block_c[0] == 0xffU) {
@@ -1752,7 +1789,6 @@ uint8_t smbus_quick_cmd(uint8_t ch, uint8_t slave_addr, uint8_t cmd)
     uint16_t hosta_addr;
     uint16_t addr;
     uint8_t  err_flag;
-    uint8_t  timed_out;
 
     g_smb_quick_ch   = ch;
     g_smb_quick_addr = slave_addr;
@@ -1779,22 +1815,25 @@ uint8_t smbus_quick_cmd(uint8_t ch, uint8_t slave_addr, uint8_t cmd)
     NOP();
     NOP();
     NOP();
-    SFR_TH1 = 0xa6U;
-    SFR_TL1 = 0x29U;
+    SFR_TH1 = 0xb2U;
+    SFR_TL1 = 0x19U;
     SBIT_TF1 = 0;
     SBIT_TR1 = 1;
 
     while (!SBIT_TF1) {
         g_smb_quick_sts = XDATA_REG(uint8_t, hosta_addr);
         if ((g_smb_quick_sts & 0x7eU) != 0U) {
+            SBIT_TR1 = 0;
+            SBIT_TF1 = 0;
+            SBIT_ET1 = 1;
             break;
         }
     }
 
-    timed_out = SBIT_TF1 ? 1U : 0U;
-    SBIT_TR1 = 0;
-    SBIT_TF1 = 0;
-    if (timed_out != 0U) {
+    if (SBIT_TF1) {
+        SBIT_TR1 = 0;
+        SBIT_TF1 = 0;
+        SBIT_ET1 = 1;
         smbus_channel_reset(ch);
         err_flag = 0xeeU;
     } else if ((g_smb_quick_sts & 0x7cU) != 0U) {
@@ -1811,24 +1850,51 @@ uint8_t smbus_quick_cmd(uint8_t ch, uint8_t slave_addr, uint8_t cmd)
     return g_smb_quick_err;
 }
 
+static const __code uint16_t s_smb_blk_ptr_addr[6] = {
+    0x0050U, 0x0052U, 0x0054U, 0x00a5U, 0x00a7U, 0x00a9U
+};
+
+static void smbus_poll_clear_and_err_cb(uint8_t ch, uint8_t idx)
+{
+    const __code smbus_poll_desc_t *pdesc = &g_smbus_poll_desc_tbl[ch + idx];
+    uint16_t st_addr = be_addr_u16(pdesc->buf_hi, pdesc->buf_lo);
+
+    XDATA_REG(uint8_t, st_addr) = (uint8_t)(XDATA_REG(uint8_t, st_addr) & (uint8_t)(~pdesc->len));
+    if (pdesc->err_cb_id == SMBUS_POLL_CB_OK) {
+        g_boot_zero_block_c[0] = 0x33U;
+        g_boot_zero_block_a    = 0U;
+    } else if (pdesc->err_cb_id == SMBUS_POLL_CB_ERR) {
+        g_boot_zero_block_c[0] = 0x44U;
+        g_boot_zero_block_a    = 0U;
+    }
+}
+
 /* --------------------------------------------------------------------------
  * smbus_poll_channel_advance
- * Original: BANK0::9fdf (1324 bytes, core at a9af..aeba + b003..b017)
+ * Original: BANK0::9fdf (1324 bytes, core at a9af..b002 + b003..b017)
  * Round-robin SMBus periodic polling state machine for channels 0..5.
  * Note: Absorbs 32 outlined descriptor fragments bank0:be70..c1ca.
  * -------------------------------------------------------------------------- */
 void smbus_poll_channel_advance(uint8_t arg) BANKED
 {
-    uint8_t  ch;
-    uint8_t  idx;
-    uint16_t ptr_active;
-    uint16_t ptr_count;
-    uint16_t ptr_idx;
-    uint16_t ptr_state;
-    uint16_t ptr_flag;
-    uint16_t isr_addr;
-    uint16_t ier_addr;
-    uint8_t  mask;
+    /* Non-ISR-reachable (main-only): keep locals in XRAM to shrink SSEG frame. */
+    static __xdata uint8_t  ch;
+    static __xdata uint8_t  idx;
+    static __xdata uint16_t ptr_idx;
+    static __xdata uint16_t ptr_timeout;
+    static __xdata uint16_t ptr_blk_len;
+    static __xdata uint16_t ptr_active;
+    static __xdata uint16_t ptr_count;
+    static __xdata uint16_t addr;
+    static __xdata uint16_t eff_buf;
+    static __xdata uint8_t  proto;
+    static __xdata uint8_t  slave_addr;
+    static __xdata uint8_t  eff_addr;
+    static __xdata uint8_t  eff_cmd;
+    static __xdata uint8_t  eff_len;
+    static const __code smbus_poll_desc_t * __xdata pdesc;
+    static const __code smbus_state_desc_t * __xdata sdesc;
+    static const __code smbus_ctl_desc_t * __xdata cdesc;
 
     (void)arg;
     gpio_update_gpc0_from_slp3();
@@ -1839,17 +1905,20 @@ void smbus_poll_channel_advance(uint8_t arg) BANKED
     }
     ch = g_smb_poll_chan;
 
-    ptr_idx    = be_addr_u16(g_smbus_state_desc_tbl[ch].poll_idx_hi, g_smbus_state_desc_tbl[ch].poll_idx_lo);
-    ptr_state  = be_addr_u16(g_smbus_state_desc_tbl[ch].state_hi,    g_smbus_state_desc_tbl[ch].state_lo);
-    ptr_flag   = be_addr_u16(g_smbus_state_desc_tbl[ch].flag_hi,     g_smbus_state_desc_tbl[ch].flag_lo);
-    ptr_active = be_addr_u16(g_smbus_state_desc_tbl[ch].active_hi,   g_smbus_state_desc_tbl[ch].active_lo);
-    ptr_count  = be_addr_u16(g_smbus_state_desc_tbl[ch].count_hi,    g_smbus_state_desc_tbl[ch].count_lo);
-    idx        = XDATA_REG(uint8_t, ptr_idx);
+    sdesc       = &g_smbus_state_desc_tbl[ch];
+    cdesc       = &g_smbus_ctl_tbl[ch];
+    ptr_idx     = be_addr_u16(sdesc->poll_idx_hi, sdesc->poll_idx_lo);
+    ptr_timeout = be_addr_u16(sdesc->state_hi,    sdesc->state_lo);
+    ptr_blk_len = be_addr_u16(sdesc->flag_hi,     sdesc->flag_lo);
+    ptr_active  = be_addr_u16(sdesc->active_hi,   sdesc->active_lo);
+    ptr_count   = be_addr_u16(sdesc->count_hi,    sdesc->count_lo);
+    idx         = XDATA_REG(uint8_t, ptr_idx);
 
     if (XDATA_REG(uint8_t, ptr_active) != 0U) {
-        XDATA_REG(uint8_t, ptr_flag)++;
-        if (XDATA_REG(uint8_t, ptr_flag) >= SMBUS_POLL_LIMIT) {
+        XDATA_REG(uint8_t, ptr_timeout)++;
+        if (XDATA_REG(uint8_t, ptr_timeout) > SMBUS_POLL_LIMIT) {
             smbus_channel_reset(ch);
+            smbus_poll_clear_and_err_cb(ch, idx);
             XDATA_REG(uint8_t, ptr_active) = 0U;
             idx++;
             if (idx >= XDATA_REG(uint8_t, ptr_count)) {
@@ -1860,8 +1929,10 @@ void smbus_poll_channel_advance(uint8_t arg) BANKED
         return;
     }
 
-    XDATA_REG(uint8_t, ptr_flag) = 0U;
-    if (g_smbus_poll_desc_tbl[idx].flags == 0U) {
+    XDATA_REG(uint8_t, ptr_timeout) = 0U;
+    pdesc = &g_smbus_poll_desc_tbl[ch + idx];
+    addr  = be_addr_u16(pdesc->buf_hi, pdesc->buf_lo);
+    if ((XDATA_REG(uint8_t, addr) & pdesc->len) == 0U) {
         idx++;
         if (idx >= XDATA_REG(uint8_t, ptr_count)) {
             idx = 0U;
@@ -1871,16 +1942,73 @@ void smbus_poll_channel_advance(uint8_t arg) BANKED
     }
 
     XDATA_REG(uint8_t, ptr_active) = 1U;
-    ier_addr = be_addr_u16(g_smbus_ctl_tbl[ch].ier_hi, g_smbus_ctl_tbl[ch].ier_lo);
-    isr_addr = be_addr_u16(g_smbus_ctl_tbl[ch].isr_hi, g_smbus_ctl_tbl[ch].isr_lo);
-    mask     = g_smbus_ctl_tbl[ch].irq_mask;
+    addr = be_addr_u16(cdesc->hoctl_hi, cdesc->hoctl_lo);
+    XDATA_REG(uint8_t, addr) = 0x00U;
+    addr = be_addr_u16(cdesc->hosta_hi, cdesc->hosta_lo);
+    XDATA_REG(uint8_t, addr) = 0xfeU;
 
-    XDATA_REG(uint8_t, ier_addr) = (uint8_t)(XDATA_REG(uint8_t, ier_addr) & (uint8_t)(~mask));
-    XDATA_REG(uint8_t, isr_addr) = mask;
-    XDATA_REG(uint8_t, ptr_state) = 1U;
+    proto      = pdesc->flags;
+    slave_addr = pdesc->mask;
+    if (slave_addr == 0x01U) {
+        eff_addr = g_boot_zero_block_a;
+        eff_cmd  = XDATA_REG(uint8_t, 0x0057);
+        eff_len  = XDATA_REG(uint8_t, 0x0058);
+        eff_buf  = 0x005cU;
+    } else {
+        eff_addr = slave_addr;
+        eff_cmd  = pdesc->cmd;
+        eff_len  = pdesc->status_bit;
+        eff_buf  = be_addr_u16(pdesc->target_hi, pdesc->target_lo);
+    }
 
-    smbus_dispatch_ch_cb(g_smbus_state_desc_tbl[ch].cb_id);
-    XDATA_REG(uint8_t, ptr_idx) = idx;
+    if (proto == 0x08U) {
+        addr = s_smb_blk_ptr_addr[ch];
+        XDATA_REG(uint8_t, addr) = (uint8_t)(eff_buf >> 8);
+        XDATA_REG(uint8_t, (uint16_t)(addr + 1U)) = (uint8_t)(eff_buf & 0xffU);
+        addr = be_addr_u16(cdesc->hobdb_hi, cdesc->hobdb_lo);
+        XDATA_REG(uint8_t, addr) = XDATA_REG(uint8_t, eff_buf);
+    }
+
+    switch (proto) {
+    case 0x00U:
+        break;
+    case 0x01U:
+        smbus_async_send_byte(ch, eff_addr, eff_cmd);
+        break;
+    case 0x02U:
+        smbus_async_send_byte_tail(ch, eff_addr);
+        break;
+    case 0x03U:
+        smbus_async_write_byte(ch, eff_addr, eff_cmd);
+        break;
+    case 0x04U:
+        g_smb_async_d0_96a3 = XDATA_REG(uint8_t, eff_buf);
+        smbus_async_write_byte_data(ch, eff_addr, eff_cmd);
+        break;
+    case 0x05U:
+        smbus_async_read_byte(ch, eff_addr, eff_cmd);
+        break;
+    case 0x06U:
+        g_smb_async_d0_96a3 = XDATA_REG(uint8_t, eff_buf);
+        g_smb_async_d1_96a4 = XDATA_REG(uint8_t, (uint16_t)(eff_buf + 1U));
+        smbus_async_read_word_data(ch, eff_addr, eff_cmd);
+        break;
+    case 0x07U:
+        XDATA_REG(uint8_t, ptr_blk_len) = 0U;
+        if (slave_addr == 0x01U) {
+            XDATA_REG(uint8_t, 0x0058) = 0U;
+        }
+        smbus_async_read_block(ch, eff_addr, eff_cmd);
+        break;
+    case 0x08U:
+        XDATA_REG(uint8_t, ptr_blk_len) = eff_len;
+        g_smb_async_d0_96a3 = eff_len;
+        smbus_async_write_block(ch, eff_addr, eff_cmd);
+        break;
+    default:
+        XDATA_REG(uint8_t, ptr_active) = 0U;
+        break;
+    }
 }
 
 /* --------------------------------------------------------------------------
@@ -1894,7 +2022,7 @@ void smbus_irq_poll_channel(uint8_t ch) BANKED
     static __xdata uint16_t ptr_idx;
     static __xdata uint16_t ptr_active;
     static __xdata uint16_t ptr_count;
-    static __xdata uint16_t ptr_state;
+    static __xdata uint16_t ptr_busy;
     static __xdata uint16_t ier_addr;
     static __xdata uint16_t isr_addr;
     static __xdata uint8_t  mask;
@@ -1916,7 +2044,7 @@ void smbus_irq_poll_channel(uint8_t ch) BANKED
     SBIT_TR1 = 1;
 
     ptr_idx    = be_addr_u16(g_smbus_state_desc_tbl[ch].poll_idx_hi, g_smbus_state_desc_tbl[ch].poll_idx_lo);
-    ptr_state  = be_addr_u16(g_smbus_state_desc_tbl[ch].state_hi,    g_smbus_state_desc_tbl[ch].state_lo);
+    ptr_busy   = be_addr_u16(g_smbus_state_desc_tbl[ch].busy_hi,     g_smbus_state_desc_tbl[ch].busy_lo);
     ptr_active = be_addr_u16(g_smbus_state_desc_tbl[ch].active_hi,   g_smbus_state_desc_tbl[ch].active_lo);
     ptr_count  = be_addr_u16(g_smbus_state_desc_tbl[ch].count_hi,    g_smbus_state_desc_tbl[ch].count_lo);
     ier_addr   = be_addr_u16(g_smbus_ctl_tbl[ch].ier_hi, g_smbus_ctl_tbl[ch].ier_lo);
@@ -1925,17 +2053,18 @@ void smbus_irq_poll_channel(uint8_t ch) BANKED
     idx        = XDATA_REG(uint8_t, ptr_idx);
 
     while (XDATA_REG(uint8_t, ptr_active) != 0U) {
-        if (XDATA_REG(uint8_t, ptr_state) == 1U ||
+        if (XDATA_REG(uint8_t, ptr_busy) == 1U ||
             ((XDATA_REG(uint8_t, ier_addr) & mask) != 0U &&
              (XDATA_REG(uint8_t, isr_addr) & mask) != 0U)) {
             XDATA_REG(uint8_t, ier_addr) = (uint8_t)(XDATA_REG(uint8_t, ier_addr) & (uint8_t)(~mask));
             XDATA_REG(uint8_t, isr_addr) = mask;
-            XDATA_REG(uint8_t, ptr_state) = 0U;
+            XDATA_REG(uint8_t, ptr_busy) = 0U;
             smbus_dispatch_ch_cb(g_smbus_state_desc_tbl[ch].cb_id);
             continue;
         }
         if (SBIT_TF1) {
             smbus_channel_reset(ch);
+            smbus_poll_clear_and_err_cb(ch, idx);
             XDATA_REG(uint8_t, ptr_active) = 0U;
             idx++;
             if (idx >= XDATA_REG(uint8_t, ptr_count)) {

@@ -1108,51 +1108,51 @@ static void smbus_async_start_common(uint8_t ch, uint8_t slave_addr, uint8_t cmd
 }
 
 /* Original: BANK0::b259 (43 bytes) */
-void smbus_async_send_byte_tail(uint8_t ch, uint8_t addr)
+void smbus_async_send_byte_tail(uint8_t ch, uint8_t addr) BANKED
 {
     smbus_async_start_common(ch, (uint8_t)(addr | 0x01U), 0U, 0U, 0U, 0x45U, 0U, 0U, 0U);
 }
 
 /* Original: BANK0::b284 (87 bytes) */
-void smbus_async_send_byte(uint8_t ch, uint8_t addr, uint8_t cmd)
+void smbus_async_send_byte(uint8_t ch, uint8_t addr, uint8_t cmd) BANKED
 {
     smbus_async_start_common(ch, (uint8_t)(addr & 0xfeU), cmd, 0U, 0U, 0x45U, 1U, 0U, 0U);
 }
 
 /* Original: BANK0::b2db (84 bytes) */
-void smbus_async_write_byte(uint8_t ch, uint8_t addr, uint8_t cmd)
+void smbus_async_write_byte(uint8_t ch, uint8_t addr, uint8_t cmd) BANKED
 {
     smbus_async_start_common(ch, (uint8_t)(addr | 0x01U), cmd, 0U, 0U, 0x49U, 1U, 0U, 0U);
 }
 
 /* Original: BANK0::b32f (95 bytes) */
-void smbus_async_write_byte_data(uint8_t ch, uint8_t addr, uint8_t cmd)
+void smbus_async_write_byte_data(uint8_t ch, uint8_t addr, uint8_t cmd) BANKED
 {
     smbus_async_start_common(ch, (uint8_t)(addr & 0xfeU), cmd, g_smb_async_d0_96a3, 0U, 0x49U, 1U, 1U, 0U);
     (void)g_smb_async_cmd_96a2;
 }
 
 /* Original: BANK0::b38e (87 bytes) */
-void smbus_async_read_byte(uint8_t ch, uint8_t addr, uint8_t cmd)
+void smbus_async_read_byte(uint8_t ch, uint8_t addr, uint8_t cmd) BANKED
 {
     smbus_async_start_common(ch, (uint8_t)(addr | 0x01U), cmd, 0U, 0U, 0x4dU, 1U, 0U, 0U);
 }
 
 /* Original: BANK0::b3e5 (112 bytes) */
-void smbus_async_read_word_data(uint8_t ch, uint8_t addr, uint8_t cmd)
+void smbus_async_read_word_data(uint8_t ch, uint8_t addr, uint8_t cmd) BANKED
 {
     smbus_async_start_common(ch, (uint8_t)(addr & 0xfeU), cmd, g_smb_async_d0_96a3, g_smb_async_d1_96a4,
                              0x4dU, 1U, 1U, 1U);
 }
 
 /* Original: BANK0::b455 (87 bytes) */
-void smbus_async_read_block(uint8_t ch, uint8_t addr, uint8_t cmd)
+void smbus_async_read_block(uint8_t ch, uint8_t addr, uint8_t cmd) BANKED
 {
     smbus_async_start_common(ch, (uint8_t)(addr | 0x01U), cmd, 0U, 0U, 0x55U, 1U, 0U, 0U);
 }
 
 /* Original: BANK0::b4ac (96 bytes) */
-void smbus_async_write_block(uint8_t ch, uint8_t addr, uint8_t cmd)
+void smbus_async_write_block(uint8_t ch, uint8_t addr, uint8_t cmd) BANKED
 {
     smbus_async_start_common(ch, (uint8_t)(addr & 0xfeU), cmd, g_smb_async_d0_96a3, 0U, 0x55U, 1U, 1U, 0U);
 }
