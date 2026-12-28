@@ -4254,9 +4254,15 @@ TEST_SMBUS_I2C_C = r"""
 #include "ec_globals.h"
 #include "sim_harness.h"
 
+extern uint8_t smbus_is_bus_busy(uint8_t ch);
+extern uint8_t i2c_bus_wait_ready(uint8_t ch, uint8_t issue_quick_cmd);
 extern uint8_t i2c_master_cmd_xfer(uint8_t ch, uint8_t mode, uint8_t slave_addr);
 extern uint8_t i2c_master_write_read(uint8_t ch, uint8_t proto, uint8_t slave_addr);
 extern uint8_t i2c_master_block_xfer(uint8_t ch, uint8_t mode, uint8_t slave_addr);
+extern uint8_t i2c_master_read(uint8_t ch, uint8_t slave_addr, uint8_t *out_val);
+extern uint8_t ite_smbus_ext_xfer(uint8_t ch, uint8_t slave_addr);
+extern uint8_t ite_smbus_ext_helper(uint8_t ch);
+extern uint8_t ite_smbus_ext_poll(uint8_t ch, uint8_t slave_addr);
 extern void smbus_async_send_byte_tail(uint8_t ch, uint8_t addr);
 extern void smbus_async_send_byte(uint8_t ch, uint8_t addr, uint8_t cmd);
 extern void smbus_async_write_byte(uint8_t ch, uint8_t addr, uint8_t cmd);
@@ -4264,11 +4270,30 @@ extern void smbus_async_write_byte_data(uint8_t ch, uint8_t addr, uint8_t cmd);
 extern void smbus_async_read_word_data(uint8_t ch, uint8_t addr, uint8_t cmd);
 extern void smbus_async_write_block(uint8_t ch, uint8_t addr, uint8_t cmd);
 
-/* Minimal stubs for unrelated externs referenced by other functions in src/smbus_i2c.c */
+extern __xdata uint8_t  g_smb_ext_addr_96b1;
+extern __xdata uint16_t g_smb_ext_len_96b2;
+extern __xdata uint16_t g_smb_ext_buf_96b4;
+extern __xdata uint8_t  g_smb_ext_pec_96b5;
+extern __xdata uint16_t g_smb_ext_len_96ad;
+extern __xdata uint16_t g_smb_ext_buf_96af;
+extern __xdata uint8_t  g_smb_ext_pec_96be;
+extern __xdata uint16_t g_smb_ext_len_96ba;
+extern __xdata uint16_t g_smb_ext_buf_96bc;
+
+/* Minimal stubs/spies for externs referenced by src/smbus_i2c.c */
+static volatile __xdata uint8_t m_reset_cnt;
+static volatile __xdata uint8_t m_reset_ch;
+static volatile __xdata uint8_t m_cmd11_cnt;
+static volatile __xdata uint8_t m_cmd11_ch;
+
 void ec_log_printf(uint8_t enable, const char *fmt, ...) { (void)enable; (void)fmt; }
-void smbus_channel_reset(uint8_t ch) { (void)ch; }
+void smbus_channel_reset(uint8_t ch) { m_reset_cnt++; m_reset_ch = ch; }
 void smbus_irq_poll_channel(uint8_t ch) { (void)ch; }
-uint8_t smbus_write_chan_cmd_11(const uint8_t *chan) { (void)chan; return 0U; }
+uint8_t smbus_write_chan_cmd_11(const uint8_t *chan) {
+    m_cmd11_cnt++;
+    m_cmd11_ch = *chan;
+    return 0U;
+}
 void ec_cmd_rx_byte(uint8_t idx, uint8_t byte_val) { (void)idx; (void)byte_val; }
 uint8_t ec_cmd_read_resp_byte(uint8_t idx) { (void)idx; return 0U; }
 void charger_pre_step_a900(void) {}
@@ -4287,9 +4312,12 @@ uint8_t ec_mode_get_05_c36c(uint8_t slot) { (void)slot; return 0U; }
 #define REG_SMB0_D0       XDATA_REG(uint8_t, 0x1c04)
 #define REG_SMB0_D1       XDATA_REG(uint8_t, 0x1c05)
 #define REG_SMB0_HOBDB    XDATA_REG(uint8_t, 0x1c06)
+#define REG_SMB0_PECERC   XDATA_REG(uint8_t, 0x1c07)
+#define REG_SMB0_SMBPCTL  XDATA_REG(uint8_t, 0x1c0a)
 #define REG_SMB0_HCTL2    XDATA_REG(uint8_t, 0x1c10)
 #define REG_SMB0_GPCRA    XDATA_REG(uint8_t, 0x163a)
 #define REG_SMB0_GPCRB    XDATA_REG(uint8_t, 0x163b)
+#define REG_SMB0_ERRCNT   XDATA_REG(uint8_t, 0x0089)
 
 #define g_i2c_xfer_cmd       XDATA_REG(uint8_t, 0x96c0)
 #define g_i2c_xfer_buf_hi    XDATA_REG(uint8_t, 0x96c1)
@@ -4305,37 +4333,98 @@ SFR_AT(SFR_TMOD, 0x89);
 SFR_AT(SFR_TL0,  0x8a);
 SFR_AT(SFR_TH0,  0x8c);
 SBIT_AT(SBIT_TR0, 0x8c);
+SBIT_AT(SBIT_TF0, 0x8d);
 SBIT_AT(SBIT_ET0, 0xa9);
+SBIT_AT(SBIT_ET1, 0xab);
 SBIT_AT(SBIT_EA,  0xaf);
 
+/*
+ * Timer 0 mock SMBus controller modes:
+ *   0: when HOSTA==0xfe -> set m_hosta_done_val
+ *   1: scripted sequence on HOSTA==0xfe or 0xfc (or HOCTL==0x5c start):
+ *      feeds m_seq_hosta[idx] and optional m_seq_hobdb[idx], capturing
+ *      HOCTL/HCTL2/HOBDB snapshots on each step.
+ */
+static volatile __xdata uint8_t m_isr_mode;
 static volatile __xdata uint8_t m_hosta_done_val;
-static __xdata uint8_t m_xfer_buf[4];
+static volatile __xdata uint8_t m_seq_len;
+static volatile __xdata uint8_t m_seq_idx;
+static volatile __xdata uint8_t m_seq_armed;
+static volatile __xdata uint8_t m_seq_hosta[8];
+static volatile __xdata uint8_t m_seq_hobdb[8];
+static volatile __xdata uint8_t m_seq_use_hobdb;
+static volatile __xdata uint8_t m_cap_hctl2[8];
+static volatile __xdata uint8_t m_cap_hoctl[8];
+static volatile __xdata uint8_t m_cap_hobdb[8];
+static volatile __xdata uint8_t m_cap_cnt;
+static __xdata uint8_t m_xfer_buf[8];
+static __xdata uint8_t m_tx_buf[4];
 
-/* Simulate IT5570E SMBus controller clearing HOSTA=0xfe -> done status */
 void isr_timer0(void) INTERRUPT(1) USING_BANK(2)
 {
-    if (REG_SMB0_HOSTA == 0xfeU) {
-        REG_SMB0_HOSTA = m_hosta_done_val;
+    if (m_isr_mode == 0U) {
+        if (REG_SMB0_HOSTA == 0xfeU) {
+            REG_SMB0_HOSTA = m_hosta_done_val;
+        }
+    } else if (m_isr_mode == 1U) {
+        uint8_t trig = 0U;
+        if (m_seq_armed == 0U) {
+            if ((REG_SMB0_HOCTL & 0x40U) != 0U) {
+                m_seq_armed = 1U;
+                trig = 1U;
+            }
+        } else if (REG_SMB0_HOSTA == 0xfeU || REG_SMB0_HOSTA == 0xfcU ||
+                   (m_seq_idx > 0U && REG_SMB0_HOSTA == 0x80U && m_seq_hosta[m_seq_idx - 1U] == 0x80U &&
+                    m_seq_use_hobdb == 2U)) {
+            trig = 1U;
+        }
+        if (trig != 0U && m_seq_idx < m_seq_len) {
+            if (m_cap_cnt < 8U) {
+                m_cap_hctl2[m_cap_cnt] = REG_SMB0_HCTL2;
+                m_cap_hoctl[m_cap_cnt] = REG_SMB0_HOCTL;
+                m_cap_hobdb[m_cap_cnt] = REG_SMB0_HOBDB;
+                m_cap_cnt++;
+            }
+            if (m_seq_use_hobdb == 1U) {
+                REG_SMB0_HOBDB = m_seq_hobdb[m_seq_idx];
+            }
+            REG_SMB0_HOSTA = m_seq_hosta[m_seq_idx];
+            m_seq_idx++;
+        }
     }
+    SBIT_TF0 = 0;
+    SFR_TL0 = 0xf0U;
 }
 
 static void smb0_bus_idle_setup(void)
 {
+    m_isr_mode = 0U;
+    m_seq_armed = 0U;
+    m_seq_idx = 0U;
+    m_cap_cnt = 0U;
+    m_reset_cnt = 0U;
+    m_cmd11_cnt = 0U;
+    m_cmd11_ch = 0xffU;
     REG_SMB0_GPCRA = 0x00U;
     REG_SMB0_GPCRB = 0x00U;
-    REG_SMB0_HCTL2 = 0x03U;
+    REG_SMB0_SMBPCTL = 0x03U;
+    REG_SMB0_HCTL2 = 0x00U;
+    REG_SMB0_HOCTL = 0x00U;
     REG_SMB0_HOSTA = 0x00U;
+    REG_SMB0_PECERC = 0x00U;
+    REG_SMB0_HOBDB = 0x00U;
 }
 
 void main(void)
 {
     uint8_t ok;
+    uint8_t rd_val;
     uint16_t buf_addr = (uint16_t)m_xfer_buf;
 
-    /* Timer 0 Mode 2 auto-reload every 12 cycles to service HOSTA=0xfe -> done */
+    /* Timer 0 Mode 2 auto-reload (TH0=0xf8, TL0=0xf0 at ISR exit -> ~6-8 cycles after RETI) */
     SFR_TMOD = 0x12U; /* T1=mode1 (16-bit), T0=mode2 (8-bit auto-reload) */
-    SFR_TH0  = 0xf4U;
-    SFR_TL0  = 0xf4U;
+    SFR_TH0  = 0xf8U;
+    SFR_TL0  = 0xf0U;
     SBIT_ET0 = 1;
     SBIT_EA  = 1;
     SBIT_TR0 = 1;
@@ -4353,8 +4442,8 @@ void main(void)
     g_i2c_xfer_pec_en = 0U;
     ok = i2c_master_cmd_xfer(0U, 0x0cU, 0x40U);
     sim_record((ok == 1U) && (REG_SMB0_HOSADDR == 0x41U) &&
-               (m_xfer_buf[0] == 0x34U) && (m_xfer_buf[1] == 0x12U),
-               "i2c_master_cmd_xfer READ word(0x40): HOSADDR=0x41 & reads D0/D1");
+               (m_xfer_buf[0] == 0x34U) && (m_xfer_buf[1] == 0x12U) && (SBIT_ET1 == 1),
+               "i2c_master_cmd_xfer READ word(0x40): HOSADDR=0x41, reads D0/D1, restores ET1=1");
 
     /* 2. i2c_master_cmd_xfer READ byte (0x08) with even addr 0x40: reads D0 only */
     smb0_bus_idle_setup();
@@ -4379,6 +4468,25 @@ void main(void)
                (m_xfer_buf[0] == 0x78U) && (m_xfer_buf[1] == 0x56U),
                "i2c_master_cmd_xfer WRITE word(0x40): HOSADDR=0x40, writes D0/D1, no readback");
 
+    /* 3b. i2c_master_cmd_xfer WRITE byte with PEC writes PECERC (0x1c07), not HOBDB (0x1c06),
+     *     and ignores HOSTA=0x80 until 0x02 (mask 0x7e) */
+    smb0_bus_idle_setup();
+    m_xfer_buf[0] = 0x5aU;
+    REG_SMB0_HOBDB  = 0xa5U;
+    REG_SMB0_PECERC = 0x00U;
+    g_i2c_xfer_cmd    = 0x08U;
+    g_i2c_xfer_pec_en = 1U;
+    m_seq_hosta[0] = 0x80U;
+    m_seq_hosta[1] = 0x02U;
+    m_seq_len = 2U;
+    m_seq_use_hobdb = 2U;
+    m_isr_mode = 1U;
+    ok = i2c_master_cmd_xfer(0U, 0x88U, 0x40U);
+    sim_record((ok == 1U) && (REG_SMB0_PECERC == g_smb_pec_acc) && (g_smb_pec_acc != 0U) &&
+               (REG_SMB0_HOBDB == 0xa5U) && (m_seq_idx == 2U) && (SBIT_ET1 == 1),
+               "i2c_master_cmd_xfer PEC->PECERC(0x1c07), ignores HOSTA=0x80, ET1=1");
+    g_i2c_xfer_pec_en = 0U;
+
     /* 4. i2c_master_write_read (block READ, common:208e): sets |0x01 on even addr 0x16 */
     smb0_bus_idle_setup();
     m_hosta_done_val = 0x80U;
@@ -4389,11 +4497,13 @@ void main(void)
     g_i2c_wr_buf_hi = (uint8_t)(buf_addr >> 8);
     g_i2c_wr_buf_lo = (uint8_t)(buf_addr & 0xffU);
     ok = i2c_master_write_read(0U, 0x14U, 0x16U);
-    sim_record((ok == 1U) && (REG_SMB0_HOSADDR == 0x17U) && (m_xfer_buf[0] == 0x9aU),
-               "i2c_master_write_read(0x16): HOSADDR=0x17 (|0x01) & reads block");
+    sim_record((ok == 1U) && (REG_SMB0_HOSADDR == 0x17U) && (m_xfer_buf[0] == 0x9aU) &&
+               (SBIT_ET1 == 1),
+               "i2c_master_write_read(0x16): HOSADDR=0x17 (|0x01), reads block, ET1=1");
 
     /* 5. i2c_master_block_xfer (block WRITE, common:21bb): keeps even addr 0x16 */
     smb0_bus_idle_setup();
+    m_hosta_done_val = 0x80U;
     m_xfer_buf[0] = 0x11U;
     REG_SMB0_HOBDB = 0x00U;
     g_i2c_wr_len        = 1U;
@@ -4402,12 +4512,216 @@ void main(void)
     sim_record((ok == 1U) && (REG_SMB0_HOSADDR == 0x16U) && (REG_SMB0_HOBDB == 0x11U),
                "i2c_master_block_xfer(0x16): HOSADDR=0x16 (write-only)");
 
-    /* 6. smbus_async_* callers feeding smbus_async_start_common R/W bit polarity */
+    /* 5b. i2c_master_block_xfer 2-byte write with PEC: PEC->PECERC, HOBDB keeps payload[1], no LAST_BYTE */
+    smb0_bus_idle_setup();
+    m_xfer_buf[0] = 0x22U;
+    m_xfer_buf[1] = 0x33U;
+    g_i2c_wr_len        = 2U;
+    g_i2c_wr_pec_or_cnt = 1U;
+    m_seq_hosta[0] = 0x80U;
+    m_seq_hosta[1] = 0x80U;
+    m_seq_len = 2U;
+    m_seq_use_hobdb = 0U;
+    m_isr_mode = 1U;
+    ok = i2c_master_block_xfer(0U, 0x94U, 0x16U);
+    sim_record((ok == 1U) && (REG_SMB0_HOBDB == 0x33U) && (REG_SMB0_PECERC == g_smb_pec_acc) &&
+               ((REG_SMB0_HOCTL & 0x20U) == 0U) && (SBIT_ET1 == 1),
+               "i2c_master_block_xfer PEC->PECERC, HOBDB untouched, no LAST_BYTE");
+
+    /* 5c. i2c_master_read ignores HOSTA=0x80 (mask 0x7e), reads D0 on 0x02, and preserves out_val on error */
+    smb0_bus_idle_setup();
+    REG_SMB0_D0 = 0x7eU;
+    rd_val = 0x00U;
+    m_seq_hosta[0] = 0x80U;
+    m_seq_hosta[1] = 0x02U;
+    m_seq_len = 2U;
+    m_seq_use_hobdb = 2U;
+    m_isr_mode = 1U;
+    ok = i2c_master_read(0U, 0x40U, &rd_val);
+    sim_record((ok == 1U) && (rd_val == 0x7eU) && (m_seq_idx == 2U) && (SBIT_ET1 == 1),
+               "i2c_master_read ignores HOSTA=0x80, reads D0 on 0x02, restores ET1=1");
+
+    smb0_bus_idle_setup();
+    m_hosta_done_val = 0x04U;
+    REG_SMB0_D0 = 0xeeU;
+    rd_val = 0x55U;
+    ok = i2c_master_read(0U, 0x40U, &rd_val);
+    sim_record((ok == 0U) && (rd_val == 0x55U) && (SBIT_ET1 == 1),
+               "i2c_master_read error returns 0 without clobbering out_val");
+
+    /* 6. smbus_is_bus_busy (SMBPCTL 0x1c0a) & i2c_bus_wait_ready (0x0089 retry > limit) */
+    smb0_bus_idle_setup();
+    REG_SMB0_HCTL2 = 0x00U;
+    REG_SMB0_SMBPCTL = 0x03U;
+    sim_record(smbus_is_bus_busy(0U) == 0U,
+               "smbus_is_bus_busy reads SMBPCTL(0x1c0a)=0x03 (idle) even when HCTL2=0");
+    REG_SMB0_HCTL2 = 0x03U;
+    REG_SMB0_SMBPCTL = 0x01U;
+    sim_record(smbus_is_bus_busy(0U) == 1U,
+               "smbus_is_bus_busy reads SMBPCTL(0x1c0a)=0x01 (busy) even when HCTL2=0x03");
+
+    g_smb_bus_err_limit = 2U;
+    REG_SMB0_ERRCNT = 0U;
+    m_reset_cnt = 0U;
+    ok = i2c_bus_wait_ready(0U, 0U); /* retries=0 -> 1, 0>2 false */
+    ok |= i2c_bus_wait_ready(0U, 0U); /* retries=1 -> 2, 1>2 false */
+    ok |= i2c_bus_wait_ready(0U, 0U); /* retries=2 -> 3, 2>2 false (NOT >=!) */
+    sim_record((ok == 0U) && (REG_SMB0_ERRCNT == 3U) && (REG_SMB0_SMBPCTL == 0x01U) &&
+               (m_reset_cnt == 0U),
+               "i2c_bus_wait_ready increments 0x0089 (not SMBPCTL) & no reset at retries==limit");
+    ok = i2c_bus_wait_ready(0U, 0U); /* retries=3 -> 4, 3>2 true -> reset! */
+    sim_record((ok == 0U) && (REG_SMB0_ERRCNT == 4U) && (m_reset_cnt == 1U) && (m_reset_ch == 0U),
+               "i2c_bus_wait_ready resets channel when retries > g_smb_bus_err_limit");
+    REG_SMB0_SMBPCTL = 0x03U;
+    ok = i2c_bus_wait_ready(0U, 0U);
+    sim_record((ok == 1U) && (REG_SMB0_ERRCNT == 0U) && (REG_SMB0_SMBPCTL == 0x03U),
+               "i2c_bus_wait_ready idle clears 0x0089 and preserves SMBPCTL");
+
+    /* 7. ite_smbus_ext_xfer: rem==0 guard, HCTL2=0x13 (not PECERC), dynamic 2B len, &ch to cmd11 */
+    smb0_bus_idle_setup();
+    g_smb_ext_len_96ba = 0U;
+    g_smb_ext_buf_96bc = buf_addr;
+    g_smb_ext_pec_96be = 0U;
+    ok = ite_smbus_ext_xfer(0U, 0x40U);
+    sim_record((ok == 0U) && (REG_SMB0_HCTL2 == 0x00U) && (REG_SMB0_HOCTL == 0x00U),
+               "ite_smbus_ext_xfer rem==0 returns 0 immediately");
+
+    smb0_bus_idle_setup();
+    g_smb_ext_len_96ba = 4U;
+    g_smb_ext_buf_96bc = buf_addr;
+    g_smb_ext_pec_96be = 1U;
+    m_seq_hobdb[0] = 0x03U; /* LE len LSB = 3 -> total 3 bytes */
+    m_seq_hobdb[1] = 0x00U; /* LE len MSB = 0 -> rem becomes 3-2=1 -> sets LAST_BYTE! */
+    m_seq_hobdb[2] = 0xabU; /* 3rd byte */
+    m_seq_hobdb[3] = 0x00U;
+    m_seq_hosta[0] = 0x80U;
+    m_seq_hosta[1] = 0x80U;
+    m_seq_hosta[2] = 0x80U;
+    m_seq_hosta[3] = 0x02U; /* INTR with rem==0 -> ok=1 */
+    m_seq_len = 4U;
+    m_seq_use_hobdb = 1U;
+    m_isr_mode = 1U;
+    ok = ite_smbus_ext_xfer(0U, 0x40U);
+    sim_record((ok == 1U) && (m_cap_hctl2[0] == 0x13U) && (REG_SMB0_PECERC == 0x00U) &&
+               ((m_cap_hoctl[2] & 0x20U) != 0U) &&
+               (m_xfer_buf[0] == 0x03U) && (m_xfer_buf[1] == 0x00U) && (m_xfer_buf[2] == 0xabU) &&
+               (m_cmd11_cnt == 1U) && (m_cmd11_ch == 0U) &&
+               (REG_SMB0_HOSTA == 0xfeU) && (SBIT_ET1 == 1),
+               "ite_smbus_ext_xfer HCTL2=0x13, dyn 2B len->LAST_BYTE, cmd11(&ch), HOSTA=0xfe, ET1=1");
+
+    /* 8. ite_smbus_ext_helper: rem==0 guard, HCTL2=0x13->0x11, cmd11(&ch), HOSTA=0xfe, ET1=1 */
+    smb0_bus_idle_setup();
+    g_smb_ext_addr_96b1 = 0x40U;
+    g_smb_ext_len_96b2  = 0U;
+    g_smb_ext_buf_96b4  = (uint16_t)m_tx_buf;
+    ok = ite_smbus_ext_helper(0U);
+    sim_record((ok == 0U) && (REG_SMB0_HCTL2 == 0x00U) && (REG_SMB0_HOCTL == 0x00U),
+               "ite_smbus_ext_helper rem==0 returns 0 immediately");
+
+    smb0_bus_idle_setup();
+    m_tx_buf[0] = 0x12U;
+    m_tx_buf[1] = 0x34U;
+    g_smb_ext_addr_96b1 = 0x40U;
+    g_smb_ext_len_96b2  = 2U;
+    g_smb_ext_buf_96b4  = (uint16_t)m_tx_buf;
+    m_seq_hosta[0] = 0x80U;
+    m_seq_hosta[1] = 0x80U;
+    m_seq_hosta[2] = 0x02U;
+    m_seq_len = 3U;
+    m_seq_use_hobdb = 0U;
+    m_isr_mode = 1U;
+    ok = ite_smbus_ext_helper(0U);
+    sim_record((ok == 1U) && (m_cap_hctl2[0] == 0x13U) && (m_cap_hctl2[2] == 0x11U) &&
+               (REG_SMB0_PECERC == 0x00U) && (m_cap_hobdb[0] == 0x12U) && (m_cap_hobdb[1] == 0x34U) &&
+               (m_cmd11_cnt == 1U) && (m_cmd11_ch == 0U) &&
+               (REG_SMB0_HOSTA == 0xfeU) && (SBIT_ET1 == 1),
+               "ite_smbus_ext_helper HCTL2=0x13->0x11, HOBDB bytes, cmd11(&ch), HOSTA=0xfe, ET1=1");
+
+    /* 9. ite_smbus_ext_poll: wr_rem==0 guard, 2-step repeated start on HCTL2, Phase-1 error cleanup */
+    smb0_bus_idle_setup();
+    g_smb_ext_len_96ad = 0U;
+    g_smb_ext_buf_96af = (uint16_t)m_tx_buf;
+    g_smb_ext_len_96b2 = 1U;
+    g_smb_ext_buf_96b4 = buf_addr;
+    g_smb_ext_pec_96b5 = 0U;
+    ok = ite_smbus_ext_poll(0U, 0x40U);
+    sim_record((ok == 0U) && (REG_SMB0_HCTL2 == 0x00U) && (REG_SMB0_HOCTL == 0x00U),
+               "ite_smbus_ext_poll wr_rem==0 returns 0 immediately");
+
+    smb0_bus_idle_setup();
+    m_tx_buf[0] = 0xc0U;
+    m_xfer_buf[0] = 0x00U;
+    g_smb_ext_len_96ad = 1U;
+    g_smb_ext_buf_96af = (uint16_t)m_tx_buf;
+    g_smb_ext_len_96b2 = 1U;
+    g_smb_ext_buf_96b4 = buf_addr;
+    g_smb_ext_pec_96b5 = 0U;
+    m_seq_hobdb[0] = 0x00U;
+    m_seq_hobdb[1] = 0xdeU;
+    m_seq_hobdb[2] = 0x00U;
+    m_seq_hosta[0] = 0x80U; /* Phase 1 write byte done -> triggers repeated start */
+    m_seq_hosta[1] = 0x80U; /* Phase 2 read byte done */
+    m_seq_hosta[2] = 0x02U; /* Phase 2 INTR */
+    m_seq_len = 3U;
+    m_seq_use_hobdb = 1U;
+    m_isr_mode = 1U;
+    ok = ite_smbus_ext_poll(0U, 0x40U);
+    sim_record((ok == 1U) && (m_cap_hctl2[0] == 0x13U) && ((m_cap_hctl2[1] & 0x0cU) == 0x0cU) &&
+               (REG_SMB0_PECERC == 0x00U) && (m_xfer_buf[0] == 0xdeU) &&
+               (REG_SMB0_HCTL2 == 0x11U) && (REG_SMB0_HOSTA == 0xfeU) && (SBIT_ET1 == 1),
+               "ite_smbus_ext_poll 2-step rep-start HCTL2|=0x0c before HOSTA=0xfc, cleanup, ET1=1");
+
+    /* 9b. ite_smbus_ext_poll Phase-1 error runs shared epilogue (HOSTA=0xfe, HCTL2=0x11, ET1=1) */
+    smb0_bus_idle_setup();
+    g_smb_ext_len_96ad = 1U;
+    g_smb_ext_buf_96af = (uint16_t)m_tx_buf;
+    g_smb_ext_len_96b2 = 1U;
+    g_smb_ext_buf_96b4 = buf_addr;
+    g_smb_ext_pec_96b5 = 0U;
+    m_seq_hosta[0] = 0x04U; /* DEV_ERR in Phase 1 */
+    m_seq_len = 1U;
+    m_seq_use_hobdb = 0U;
+    m_isr_mode = 1U;
+    ok = ite_smbus_ext_poll(0U, 0x40U);
+    sim_record((ok == 0U) && (REG_SMB0_HCTL2 == 0x11U) && (REG_SMB0_HOSTA == 0xfeU) &&
+               (SBIT_ET1 == 1),
+               "ite_smbus_ext_poll Phase-1 error cleans up HCTL2=0x11, HOSTA=0xfe, ET1=1");
+
+    /* 9c. ite_smbus_ext_poll Phase-2 dynamic 2-byte LE length mode (g_smb_ext_pec_96b5=1) */
+    smb0_bus_idle_setup();
+    m_tx_buf[0] = 0xaaU;
+    g_smb_ext_len_96ad = 1U;
+    g_smb_ext_buf_96af = (uint16_t)m_tx_buf;
+    g_smb_ext_len_96b2 = 4U;
+    g_smb_ext_buf_96b4 = buf_addr;
+    g_smb_ext_pec_96b5 = 1U;
+    m_seq_hobdb[0] = 0x00U; /* Phase 1 write done */
+    m_seq_hobdb[1] = 0x03U; /* Phase 2 len LSB = 3 */
+    m_seq_hobdb[2] = 0x00U; /* Phase 2 len MSB = 0 -> rd_rem = 3-2 = 1 -> LAST_BYTE! */
+    m_seq_hobdb[3] = 0x5cU; /* 3rd byte */
+    m_seq_hobdb[4] = 0x00U;
+    m_seq_hosta[0] = 0x80U;
+    m_seq_hosta[1] = 0x80U;
+    m_seq_hosta[2] = 0x80U;
+    m_seq_hosta[3] = 0x80U;
+    m_seq_hosta[4] = 0x02U;
+    m_seq_len = 5U;
+    m_seq_use_hobdb = 1U;
+    m_isr_mode = 1U;
+    ok = ite_smbus_ext_poll(0U, 0x40U);
+    sim_record((ok == 1U) && ((m_cap_hoctl[3] & 0x20U) != 0U) &&
+               (m_xfer_buf[0] == 0x03U) && (m_xfer_buf[1] == 0x00U) && (m_xfer_buf[2] == 0x5cU) &&
+               (SBIT_ET1 == 1),
+               "ite_smbus_ext_poll Phase-2 dyn 2B len->LAST_BYTE & reads 3 bytes");
+
+    /* 10. smbus_async_* callers feeding smbus_async_start_common R/W bit polarity & no HOSTA write */
     SBIT_TR0 = 0;
     SBIT_EA  = 0;
     smb0_bus_idle_setup();
+    REG_SMB0_HOSTA = 0x5aU;
     smbus_async_send_byte_tail(0U, 0x40U);
-    sim_record(REG_SMB0_HOSADDR == 0x41U, "smbus_async_send_byte_tail(b259): HOSADDR |= 0x01");
+    sim_record((REG_SMB0_HOSADDR == 0x41U) && (REG_SMB0_HOSTA == 0x5aU),
+               "smbus_async_send_byte_tail(b259): HOSADDR |= 0x01 & HOSTA untouched");
 
     smb0_bus_idle_setup();
     smbus_async_write_byte(0U, 0x40U, 0x10U);
