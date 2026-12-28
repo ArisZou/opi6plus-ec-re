@@ -126,7 +126,6 @@ extern void spi_flash_prep_8874(uint8_t flag);
 extern void spi_flash_enter_892e(void);
 extern void spi_flash_exit_8936(void);
 
-SBIT_AT(SBIT_ET1,          0xab); /* IE.3 */
 #define g_delay_ms_scratch        XDATA_REG(uint16_t, 0x96a4)
 #define g_early_boot_flags        XDATA_ARR(uint8_t, 0x91d7)
 #define g_mode_slot_base          XDATA_ARR(uint8_t, 0x9202)
@@ -469,9 +468,9 @@ void spi_rom_call_setup(uint8_t bank_hi, uint16_t fn_ptr)
  * -------------------------------------------------------------------------- */
 void spi_rom_call_tramp(uint8_t op)
 {
-    SBIT_EA = 0;
+    disable_global_irqs();
     smfi_rom_op_dispatch(op);
-    SBIT_EA = 1;
+    enable_global_irqs();
 }
 
 /* --------------------------------------------------------------------------
@@ -528,13 +527,16 @@ void spi_flash_program_page(uint8_t data, uint8_t addr_hi, uint8_t addr_mid)
  * -------------------------------------------------------------------------- */
 void ec_state_flag_tick(void)
 {
+    uint8_t prev;
+
     if ((IRAM_FLAG_REG & 0x20U) != 0U) {
         IRAM_FLAG_REG &= (uint8_t)~0x20U;
         EC_STATE_FLAG_CNT = 0U;
     }
 
-    EC_STATE_FLAG_CNT++;
-    if (EC_STATE_FLAG_CNT >= 3U) {
+    prev = EC_STATE_FLAG_CNT;
+    EC_STATE_FLAG_CNT = (uint8_t)(prev + 1U);
+    if (prev >= 2U) {
         EC_STATE_FLAG_CNT = 0U;
         if ((IRAM_FLAG_REG & 0x10U) != 0U) {
             IRAM_FLAG_REG &= (uint8_t)~0x10U;
@@ -577,13 +579,42 @@ void ec_mode_set_slot(uint8_t slot, uint8_t value)
         return;
     }
 
-    if ((EC_MODE_ID == 0x05U && slot < 3U) ||
-        (EC_MODE_ID == 0x07U && slot < 4U) ||
-        (EC_MODE_ID == 0x08U && slot < 4U) ||
-        (EC_MODE_ID == 0x0bU && slot < 4U) ||
-        (EC_MODE_ID == 0x0dU && slot < 3U)) {
-        dst = ec_mode_slot_ptr_c361(slot);
-        *dst = value;
+    switch (EC_MODE_ID) {
+    case 0x01U:
+    case 0x0aU:
+        if (slot < 3U) {
+            dst = ec_mode_slot_ptr_c361(slot);
+            *dst = value;
+        }
+        if (slot == 2U) {
+            g_main_loop_flag_91ee = 1U;
+        }
+        break;
+    case 0x02U:
+        if (slot < 4U) {
+            dst = ec_mode_slot_ptr_c361(slot);
+            *dst = value;
+        }
+        if (slot == 3U) {
+            g_main_loop_flag_91ee = 1U;
+        }
+        break;
+    case 0x09U:
+        if (slot < 2U) {
+            dst = ec_mode_slot_ptr_c361(slot);
+            *dst = value;
+        }
+        if (slot == 1U) {
+            g_main_loop_flag_91ee = 1U;
+        }
+        break;
+    case 0x0bU:
+        if (slot < 3U) {
+            EC_MODE_TBL_0B[slot - 1U] = value;
+        }
+        break;
+    default:
+        break;
     }
 }
 

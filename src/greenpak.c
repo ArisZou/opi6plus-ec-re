@@ -73,7 +73,7 @@ extern __xdata uint16_t g_smb_ext_buf_96af;
 #define FMT_GP_VER_READ_FAIL      "ISNeedUpdateFW access i2c fail.\n"
 #define FMT_GP_VER_LOG            "Greenpak IC version is %bx\n"
 #define FMT_GP_NO_CHIP            "Not find the related address, terminate GreenPak update...\n"
-static const __code uint8_t g_gp_default_cfg[256] = {
+static const __code uint8_t g_gp_default_cfg[272] = {
     0x00U, 0x9dU, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U,
     0x00U, 0x10U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x20U, 0x38U, 0x3eU, 0xdaU, 0xf9U,
     0x69U, 0xe7U, 0x20U, 0xbbU, 0x9dU, 0xbfU, 0x76U, 0x7eU, 0xd3U, 0xf9U, 0x6aU, 0xe7U, 0x03U, 0x00U, 0x00U, 0x00U,
@@ -89,11 +89,14 @@ static const __code uint8_t g_gp_default_cfg[256] = {
     0xa0U, 0x00U, 0x24U, 0x04U, 0x3fU, 0x2cU, 0x00U, 0x25U, 0x2fU, 0xa0U, 0x00U, 0x24U, 0xc0U, 0x04U, 0x7fU, 0x1aU,
     0x00U, 0x24U, 0x00U, 0x3fU, 0x00U, 0x00U, 0x00U, 0x01U, 0x01U, 0x01U, 0x00U, 0x00U, 0x00U, 0xd0U, 0x00U, 0x00U,
     0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0xe0U, 0x00U,
-    0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0xf0U
+    0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0xf0U,
+    0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0xa5U
 };
 
 /* --- External subsystem declarations --- */
 extern void ec_log_printf(uint8_t enable, const char *fmt, ...);
+extern void disable_global_irqs(void);
+extern void enable_global_irqs(void);
 extern uint8_t rRenByte(uint8_t slave_idx, uint8_t sub_addr, uint8_t reg, uint8_t *out_val) BANKED;
 extern uint8_t wRenByte(uint8_t slave_idx, uint8_t sub_addr, uint8_t reg, uint8_t val) BANKED;
 extern uint16_t i2c_check_slave_addr(void);
@@ -110,11 +113,12 @@ void greenpak_delay_ticks(uint8_t ticks)
     g_gp_delay_cnt = ticks;
     SBIT_TR1 = 0;
     SBIT_ET1 = 0;
+    disable_global_irqs();
 
     while (g_gp_delay_cnt != 0U) {
+        SFR_TH1 = 0xfdU;
+        SFR_TL1 = 0x00U;
         SBIT_TF1 = 0;
-        SFR_TL1 = 0x01U;
-        SFR_TH1 = 0xfaU;
         SBIT_TR1 = 1;
         while (!SBIT_TF1) {
         }
@@ -123,6 +127,7 @@ void greenpak_delay_ticks(uint8_t ticks)
         g_gp_delay_cnt--;
     }
 
+    enable_global_irqs();
     SBIT_ET1 = 1;
 }
 
@@ -139,9 +144,12 @@ uint8_t greenpak_verify_regs(uint8_t slave_idx, uint8_t sub_addr,
     uint8_t actual = 0U;
 
     for (offset = 0U; offset < GREENPAK_VERIFY_LEN; offset++) {
+        uint8_t target;
+
         (void)rRenByte(slave_idx, sub_addr, (uint8_t)offset, &actual);
-        if (actual != expected[offset]) {
-            ec_log_printf(1U, FMT_GP_VERIFY_MISMATCH, (uint8_t)offset, actual, expected[offset]);
+        target = expected[offset + (offset >> 4) + 1U];
+        if (actual != target) {
+            ec_log_printf(1U, FMT_GP_VERIFY_MISMATCH, (uint8_t)offset, actual, target);
             return 0U;
         }
     }
@@ -161,15 +169,15 @@ void rGreenPakChip(uint8_t addr, uint8_t ch)
     uint8_t slave_addr;
     uint8_t status;
 
-    for (i = 0U; i < GREENPAK_PAGE_BYTES; i++) {
+    for (i = 0U; i < 2U; i++) {
         g_gp_dump_buf[i] = 0U;
     }
 
     ec_log_printf(1U, FMT_GP_READ_HEADER);
     for (page = 0U; page < GREENPAK_PAGE_BYTES; page++) {
-        slave_addr = (uint8_t)((ch << 3) | (addr & 0x07U));
+        slave_addr = (uint8_t)(((addr << 4) & GREENPAK_SLAVE_BASE_MASK) | (ch << 1));
         g_gp_i2c_rx_ptr = (uint16_t)g_gp_dump_buf;
-        status = smbus_block_read_ch(GREENPAK_I2C_CH, (uint8_t)(slave_addr << 1),
+        status = smbus_block_read_ch(GREENPAK_I2C_CH, slave_addr,
                                      (uint8_t)(page << 4), GREENPAK_PAGE_BYTES);
         if (status == 1U) {
             for (i = 0U; i < GREENPAK_PAGE_BYTES; i++) {
@@ -225,9 +233,9 @@ void wGreenPakChip(uint8_t addr, uint8_t ch, const __code uint8_t *image)
         for (i = 0U; i < GREENPAK_WRITE_BYTES; i++) {
             g_gp_tx_buf[i] = image[(uint16_t)page * GREENPAK_WRITE_BYTES + i];
         }
-        slave_addr = (uint8_t)((addr << 3) | ch);
+        slave_addr = (uint8_t)(((addr << 4) & GREENPAK_SLAVE_BASE_MASK) | (ch << 1));
         g_gp_i2c_tx_ptr = (uint16_t)g_gp_tx_buf;
-        status = smbus_block_write_ch(GREENPAK_I2C_CH, (uint8_t)(slave_addr << 1),
+        status = smbus_block_write_ch(GREENPAK_I2C_CH, slave_addr,
                                       GREENPAK_WRITE_BYTES);
         greenpak_delay_ticks(0x1eU);
         if (status == 1U) {
