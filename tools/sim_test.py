@@ -8040,6 +8040,401 @@ void main(void)
 }
 """
 
+# ---------------------------------------------------------------------------
+# Suite 17: ec_rom_tables.c + ec_stubs.c + ec_globals.c runtime verification
+# ---------------------------------------------------------------------------
+
+TEST_TABLES_STUBS_INIT_C = r"""
+#include "sdcc_compat.h"
+#include "ec_globals.h"
+#include "sim_harness.h"
+
+/* All 24 empty RET hooks from src/ec_stubs.c */
+extern void intc_isr3_bit0_hook(void);
+extern void intc_isr3_bit3_hook(void);
+extern void intc_post_dispatch_hook(void);
+extern void intc_pre_dispatch_hook(void);
+extern void pmc2_isr3_bit1_hook(void);
+extern void ps2_ch1_irq_handler(void);
+extern void ps2_ch2_irq_handler(void);
+extern void ps2_ch3_irq_handler(void);
+extern void kbc_dispatch_pending_byte(uint8_t val);
+extern void main_loop_hook_a033(void);
+extern void main_loop_hook_a037(void);
+extern void tick_even_preamble_9fec(void);
+extern void tick_hid_hook_9fea(void);
+extern void tick_odd_handler_9f60(void);
+extern void tick_outer_case2_a022(void);
+extern void tick_outer_case4_a024(void);
+extern void tick_outer_handler_a021(void);
+extern void tick_phase4_handler(void);
+extern void tick_phase6_handler(void);
+extern void tick_phase8_even_handler(void);
+extern void boot_pre_ram_init_hook(void);
+extern void boot_post_ram_init_hook(void);
+extern void boot_irq_post_hook_ec70(void);
+extern void tick_pre_hook_9f61(void);
+
+static uint8_t code_streq(const __code char *a, const char *b)
+{
+    while (*a != '\0' && *b != '\0') {
+        if (*a != *b) {
+            return 0U;
+        }
+        a++;
+        b++;
+    }
+    return (*a == *b) ? 1U : 0U;
+}
+
+void main(void)
+{
+    uint8_t i;
+    uint8_t ok;
+
+    /* 1. Struct / typedef sizes & strides */
+    sim_record((sizeof(smbus_ctl_desc_t) == 21U) &&
+               (sizeof(smbus_chan_reg_desc_t) == 15U) &&
+               (sizeof(smbus_poll_desc_t) == 11U) &&
+               (sizeof(smbus_state_desc_t) == 13U),
+               "SMBus descriptor struct sizes match (21, 15, 11, 13)");
+
+    sim_record((sizeof(pwr_state_name_t) == 5U) &&
+               (sizeof(pwr_reason_name_t) == 8U) &&
+               (sizeof(fan_mode_name_t) == 12U) &&
+               (sizeof(tstate_entry_t) == 3U) &&
+               (sizeof(sw_timer_cb_t) == 2U),
+               "Power/fan/timer typedef sizes match (5, 8, 12, 3, 2)");
+
+    /* 2. Power state names (ROM 0x3f25) */
+    sim_record(code_streq(g_pwr_state_names[0], "S0") &&
+               code_streq(g_pwr_state_names[1], "STR") &&
+               code_streq(g_pwr_state_names[2], "SD") &&
+               code_streq(g_pwr_state_names[3], "G3") &&
+               code_streq(g_pwr_state_names[4], "G3P") &&
+               code_streq(g_pwr_state_names[5], "G3PP"),
+               "g_pwr_state_names[0..5] exact strings");
+
+    /* 3. SMBus control table (ROM 0x25aa) & chan reg/desc table (ROM 0x2628 / 0x262a) */
+    sim_record((g_smbus_ctl_tbl[0].hoctl_hi == 0x1cU) &&
+               (g_smbus_ctl_tbl[0].hoctl_lo == 0x01U) &&
+               (g_smbus_ctl_tbl[0].irq_mask == 0x02U) &&
+               (g_smbus_ctl_tbl[3].ier_lo == 0x04U) &&
+               (g_smbus_ctl_tbl[3].irq_mask == 0x10U) &&
+               (g_smbus_ctl_tbl[5].hoctl_lo == 0xb1U) &&
+               (g_smbus_ctl_tbl[5].hoctl2_lo == 0xb8U),
+               "g_smbus_ctl_tbl[0..5] key register offsets & IRQ masks");
+
+    sim_record((g_smbus_chan_reg_tbl[0].hosta_lo == 0x00U) &&
+               (g_smbus_chan_reg_tbl[0].hctl2_lo == 0x10U) &&
+               (g_smbus_chan_reg_tbl[0].chan_id == 0x89U) &&
+               (g_smbus_chan_reg_tbl[4].chan_id == 0xa0U) &&
+               (g_smbus_chan_reg_tbl[5].hctl2_lo == 0xbaU) &&
+               (g_smbus_chan_reg_tbl[5].chan_id == 0xa1U),
+               "g_smbus_chan_reg_tbl[0..5] register offsets & chan IDs");
+
+    sim_record((g_smbus_chan_desc_tbl[0] == 0x1cU) &&
+               (g_smbus_chan_desc_tbl[1] == 0x10U) &&
+               (g_smbus_chan_desc_tbl[5U * 15U + 0U] == 0x1cU) &&
+               (g_smbus_chan_desc_tbl[5U * 15U + 1U] == 0xbaU),
+               "g_smbus_chan_desc_tbl (+2 alias of g_smbus_chan_reg_tbl) stride=15");
+
+    /* 4. SMBus poll & state descriptor tables (ROM 0x3afa / 0x3b48) */
+    ok = 1U;
+    for (i = 0U; i < 6U; i++) {
+        uint8_t exp_buf = (i < 3U) ? (uint8_t)(0x59U + i) : (uint8_t)(0xa2U + (i - 3U));
+        if (g_smbus_poll_desc_tbl[i].flags != 0x03U ||
+            g_smbus_poll_desc_tbl[i].mask != 0x01U ||
+            g_smbus_poll_desc_tbl[i].cmd != 0xffU ||
+            g_smbus_poll_desc_tbl[i].target_lo != 0x5cU ||
+            g_smbus_poll_desc_tbl[i].len != 0x04U ||
+            g_smbus_poll_desc_tbl[i].buf_lo != exp_buf ||
+            g_smbus_poll_desc_tbl[i].ok_cb_id != SMBUS_POLL_CB_OK ||
+            g_smbus_poll_desc_tbl[i].err_cb_id != SMBUS_POLL_CB_ERR) {
+            ok = 0U;
+        }
+        if (g_smbus_state_desc_tbl[i].poll_idx_hi != 0x91U ||
+            g_smbus_state_desc_tbl[i].poll_idx_lo != (uint8_t)(0xcbU + i) ||
+            g_smbus_state_desc_tbl[i].busy_lo != (uint8_t)(0xb9U + i) ||
+            g_smbus_state_desc_tbl[i].cb_id != (uint8_t)(SMBUS_CH_CB_A + i)) {
+            ok = 0U;
+        }
+    }
+    sim_record(ok, "g_smbus_poll_desc_tbl[0..5] & g_smbus_state_desc_tbl[0..5] all 6 channels");
+
+    /* 5. ADC channel descriptor table (ROM 0x62df; trailing +12..+14 slots zeroed) */
+    ok = 1U;
+    for (i = 0U; i < 8U; i++) {
+        uint16_t base = (uint16_t)i * 15U;
+        if (g_adc_chan_desc_tbl[base + 9U] != 0x01U ||
+            g_adc_chan_desc_tbl[base + 10U] != 0x16U ||
+            g_adc_chan_desc_tbl[base + 11U] != (uint8_t)(0x50U + i) ||
+            g_adc_chan_desc_tbl[base + 12U] != 0x00U ||
+            g_adc_chan_desc_tbl[base + 13U] != 0x00U ||
+            g_adc_chan_desc_tbl[base + 14U] != 0x00U) {
+            ok = 0U;
+        }
+    }
+    for (i = 120U; i < 136U; i++) {
+        if (g_adc_chan_desc_tbl[i] != 0x00U) {
+            ok = 0U;
+        }
+    }
+    sim_record(ok && (g_adc_chan_desc_tbl[2] == 0x04U) &&
+               (g_adc_chan_desc_tbl[7U * 15U + 2U] == 0x41U),
+               "g_adc_chan_desc_tbl[136] GPCR/ADC regs + intentional zeroed +12..+14 slots");
+
+    /* 6. KBS standard & extended keymaps (ROM 0x35fb / 0x377b) */
+    ok = 1U;
+    for (i = 0U; i < 24U; i++) {
+        if (g_kbs_ext_keymap[i] != 0x00U) {
+            ok = 0U;
+        }
+    }
+    for (i = 24U; i < 176U; i++) {
+        if (g_kbs_ext_keymap[i] != 0x55U) {
+            ok = 0U;
+        }
+    }
+    sim_record(ok &&
+               (g_kbs_std_keymap[0] == 0x71U) &&
+               (g_kbs_std_keymap[5] == 0xc2U) &&
+               (g_kbs_std_keymap[106] == 0xc3U) &&
+               (g_kbs_std_keymap[383] == 0x84U),
+               "g_kbs_std_keymap[384] & g_kbs_ext_keymap[176] boundary & fill bytes");
+
+    /* 7. Relocated IRAM globals (ec_globals.c): zero-init, contiguity, aliases & isolation */
+    ok = (g_pwr_irq_flags_a == 0U && g_pwr_irq_flags_b == 0U &&
+          g_pwr_flags == 0U && g_pwr_init_mask_19 == 0U &&
+          g_pwr_init_mask_1a == 0U && g_pwr_wake_mask == 0U &&
+          g_sys_event_flags == 0U && g_pwr_init_mask_1d == 0U &&
+          g_pwr_init_mask_1e == 0U && g_btn_event_flags == 0U &&
+          g_tmr_shared_bits == 0U && g_tmr_shared_bits_hi == 0U &&
+          g_intc_override_byte == 0U && g_tmr1_ctrl_flags == 0U &&
+          g_kbs_db_timer == 0U && g_iram_early_slot_08 == 0U &&
+          g_smbb_slave_rx_idx == 0U) ? 1U : 0U;
+    for (i = 0U; i < 19U; i++) {
+        if (g_kbs_matrix_all_rows[i] != 0U) {
+            ok = 0U;
+        }
+    }
+    sim_record(ok, "ec_globals.c __data (15B) & __xdata (77B) zero-initialized by crt0");
+
+    g_kbs_matrix_rows[15] = 0x5aU;
+    g_kbs_ext_matrix_rows[0] = 0xa5U;
+    g_kbs_ext_matrix_rows[2] = 0x3cU;
+    sim_record((g_kbs_matrix_all_rows[15] == 0x5aU) &&
+               (g_kbs_matrix_all_rows[16] == 0xa5U) &&
+               (g_kbs_matrix_all_rows[18] == 0x3cU),
+               "g_kbs_matrix_rows[0..15] & g_kbs_ext_matrix_rows[0..2] contiguous 19B array");
+
+    g_delay_flag_lo = 0x11U;
+    g_delay_flag_hi = 0x22U;
+    g_delay_ms_cnt  = 0x33U;
+    sim_record((g_kbs_db_row == 0x11U) &&
+               (g_kbs_db_col == 0x22U) &&
+               (g_kbs_db_timer == 0x33U),
+               "g_delay_flag_lo/hi/g_delay_ms_cnt alias g_kbs_db_row/col/timer (IRAM 0x62..0x64)");
+
+    g_kbs_ksi_inv = 0x12U;
+    g_kbs_ksi_hit = 0x34U;
+    g_kbs_matrix_byte = 0x56U;
+    g_smb_slave_io_a = 0xaaU;
+    g_smb_slave_io_b = 0xbbU;
+    g_smb_slave_copy_idx = 0xccU;
+    sim_record((g_kbs_ksi_inv == 0x12U) && (g_kbs_ksi_hit == 0x34U) &&
+               (g_kbs_matrix_byte == 0x56U) && (g_smb_slave_io_a == 0xaaU) &&
+               (g_smb_slave_io_b == 0xbbU) && (g_smb_slave_copy_idx == 0xccU),
+               "KBS vs SMBus IRAM 0x65..0x67 globals are isolated in XDATA");
+
+    /* 8. All 24 empty RET stubs in src/ec_stubs.c execute cleanly without side effects */
+    g_pwr_flags = 0xa7U;
+    g_ec_state_reg = 0x5eU;
+    intc_isr3_bit0_hook();
+    intc_isr3_bit3_hook();
+    intc_post_dispatch_hook();
+    intc_pre_dispatch_hook();
+    pmc2_isr3_bit1_hook();
+    ps2_ch1_irq_handler();
+    ps2_ch2_irq_handler();
+    ps2_ch3_irq_handler();
+    kbc_dispatch_pending_byte(0x42U);
+    main_loop_hook_a033();
+    main_loop_hook_a037();
+    tick_even_preamble_9fec();
+    tick_hid_hook_9fea();
+    tick_odd_handler_9f60();
+    tick_outer_case2_a022();
+    tick_outer_case4_a024();
+    tick_outer_handler_a021();
+    tick_phase4_handler();
+    tick_phase6_handler();
+    tick_phase8_even_handler();
+    boot_pre_ram_init_hook();
+    boot_post_ram_init_hook();
+    boot_irq_post_hook_ec70();
+    tick_pre_hook_9f61();
+    sim_record((g_pwr_flags == 0xa7U) && (g_ec_state_reg == 0x5eU),
+               "All 24 ec_stubs.c RET hooks return cleanly with zero side effects");
+
+    sim_done();
+}
+"""
+
+
+def test_tables_stubs_init_oracle() -> Tuple[bool, int, int, List[str]]:
+    """Verify linked ec_fw_sdcc.bin/map & include/c_initseg.h against stock ec_fw.bin."""
+    notes: List[str] = []
+    passed = 0
+    failed = 0
+
+    def rec(cond: bool, msg: str) -> None:
+        nonlocal passed, failed
+        if cond:
+            passed += 1
+            notes.append(f"  [PASS] {msg}")
+        else:
+            failed += 1
+            notes.append(f"  [FAIL] {msg}")
+
+    fw_bin_path = BUILD_DIR / "ec_fw_sdcc.bin"
+    oracle_path = ROOT_DIR / "ec_fw.bin"
+    if not fw_bin_path.is_file() or not FW_MAP.is_file() or not oracle_path.is_file():
+        rec(False, "Missing build/ec_fw_sdcc.bin, build/ec_fw_sdcc.map, or ec_fw.bin")
+        return False, passed, failed, notes
+
+    sdcc_bin = fw_bin_path.read_bytes()
+    oracle = oracle_path.read_bytes()
+    syms = parse_map_file(FW_MAP)
+
+    # 1. Verify all 8 ROM tables live in COMMON (< 0x8000) and match ec_fw.bin
+    exact_tables = [
+        ("_g_pwr_state_names", 0x3f25, 30),
+        ("_g_smbus_ctl_tbl", 0x25aa, 126),
+        ("_g_smbus_chan_reg_tbl", 0x2628, 90),
+        ("_g_kbs_std_keymap", 0x35fb, 384),
+        ("_g_kbs_ext_keymap", 0x377b, 176),
+    ]
+    for sym, stock_off, length in exact_tables:
+        addr = syms.get(sym, 0xFFFF)
+        in_common = (addr < 0x8000) and (addr + length <= 0x8000)
+        exact = in_common and (sdcc_bin[addr:addr + length] == oracle[stock_off:stock_off + length])
+        rec(exact, f"{sym} @ 0x{addr:04x} (COMMON) matches ec_fw.bin @ 0x{stock_off:04x} ({length}B)")
+
+    # ADC table: bytes +0..+11 of 8 channels + 16-byte tail match; +12..+14 intentionally zeroed
+    adc_addr = syms.get("_g_adc_chan_desc_tbl", 0xFFFF)
+    adc_ok = (adc_addr < 0x8000) and (adc_addr + 136 <= 0x8000)
+    if adc_ok:
+        for ch in range(8):
+            c_row = sdcc_bin[adc_addr + ch * 15:adc_addr + (ch + 1) * 15]
+            f_row = oracle[0x62df + ch * 15:0x62df + (ch + 1) * 15]
+            if c_row[:12] != f_row[:12] or c_row[12:] != b"\x00\x00\x00":
+                adc_ok = False
+        if sdcc_bin[adc_addr + 120:adc_addr + 136] != oracle[0x62df + 120:0x62df + 136]:
+            adc_ok = False
+    rec(adc_ok, f"_g_adc_chan_desc_tbl @ 0x{adc_addr:04x} (COMMON) matches 0x62df (+12..+14 zeroed)")
+
+    # SMBus poll & state tables: prefix bytes match ec_fw.bin and compact callback IDs match
+    poll_addr = syms.get("_g_smbus_poll_desc_tbl", 0xFFFF)
+    poll_ok = (poll_addr < 0x8000) and (poll_addr + 66 <= 0x8000)
+    if poll_ok:
+        for ch in range(6):
+            c_row = sdcc_bin[poll_addr + ch * 11:poll_addr + (ch + 1) * 11]
+            f_row = oracle[0x3afa + ch * 13:0x3afa + (ch + 1) * 13]
+            if c_row[:8] != f_row[:8] or c_row[8:10] != b"\x01\x02" or c_row[10] != f_row[12]:
+                poll_ok = False
+    rec(poll_ok, f"_g_smbus_poll_desc_tbl @ 0x{poll_addr:04x} (COMMON) matches 0x3afa (6x11B)")
+
+    state_addr = syms.get("_g_smbus_state_desc_tbl", 0xFFFF)
+    state_ok = (state_addr < 0x8000) and (state_addr + 78 <= 0x8000)
+    if state_ok:
+        for ch in range(6):
+            c_row = sdcc_bin[state_addr + ch * 13:state_addr + (ch + 1) * 13]
+            f_row = oracle[0x3b48 + ch * 14:0x3b48 + (ch + 1) * 14]
+            if c_row[:12] != f_row[:12] or c_row[12] != (ch + 1):
+                state_ok = False
+    rec(state_ok, f"_g_smbus_state_desc_tbl @ 0x{state_addr:04x} (COMMON) matches 0x3b48 (6x13B)")
+
+    # 2. Verify all 24 stubs in src/ec_stubs.c are 0x22 (RET) in both ec_fw_sdcc.bin (COMMON) and ec_fw.bin
+    stubs_src = (ROOT_DIR / "src" / "ec_stubs.c").read_text(encoding="utf-8")
+    stub_pat = re.compile(r"/\*\s*bank0:([0-9a-fA-F]+).*?\*/\s*void\s+(\w+)\s*\(", re.S)
+    stubs = stub_pat.findall(stubs_src)
+    stubs_ok = (len(stubs) == 24)
+    for addr_s, name in stubs:
+        stock_foff = 0x08000 + (int(addr_s, 16) - 0x8000)
+        sdcc_addr = syms.get(f"_{name}", 0xFFFF)
+        if sdcc_addr >= 0x8000 or sdcc_bin[sdcc_addr] != 0x22 or oracle[stock_foff] != 0x22:
+            stubs_ok = False
+    rec(stubs_ok, f"All {len(stubs)} ec_stubs.c hooks are 1-byte RET (0x22) in COMMON & stock ec_fw.bin")
+
+    # 3. Verify ec_globals.c placement (DSEG < __start__stack, XSEG/XISEG in 0x0200..0x0FFF)
+    #    and zero XDATA_REG/ARR overlap with XSEG (0x0200..0x0FFF) or MMIO (0x1000..0x2FFF)
+    gc_src = (ROOT_DIR / "src" / "ec_globals.c").read_text(encoding="utf-8")
+    map_txt = FW_MAP.read_text(encoding="utf-8", errors="replace")
+    xdata_syms_map = {
+        m.group(2): int(m.group(1), 16)
+        for m in re.finditer(r"^\s*D:\s+([0-9A-Fa-f]{8})\s+([A-Za-z_][A-Za-z0-9_$]*)\b", map_txt, re.M)
+    }
+    stack_start = syms.get("__start__stack", 0)
+    data_syms = re.findall(r"^volatile\s+__data\s+uint8_t\s+(\w+)", gc_src, re.M)
+    xdata_syms = re.findall(r"^volatile\s+__xdata\s+uint8_t\s+(\w+)", gc_src, re.M)
+    data_ok = (len(data_syms) == 15) and all(
+        0x08 <= syms.get(f"_{n}", 0xFF) < stack_start for n in data_syms
+    )
+    xdata_ok = (len(xdata_syms) == 59) and all(
+        0x0200 <= xdata_syms_map.get(f"_{n}", 0) <= 0x0FFF for n in xdata_syms
+    )
+    rec(data_ok and xdata_ok,
+        f"ec_globals.c placement: {len(data_syms)} __data < SSEG(0x{stack_start:02x}), {len(xdata_syms)} __xdata in XSEG")
+
+    gh_src = (ROOT_DIR / "include" / "ec_globals.h").read_text(encoding="utf-8")
+    no_xseg_mmio_hit = True
+    for m in re.finditer(r"#define\s+\w+\s+XDATA_(?:REG|ARR)\([^,]+,\s*(0x[0-9a-fA-F]+)\)", gh_src):
+        addr = int(m.group(1), 16)
+        if 0x0200 <= addr <= 0x2FFF:
+            no_xseg_mmio_hit = False
+    rec(no_xseg_mmio_hit, "Zero include/ec_globals.h XDATA macros overlap XSEG (0x0200..0x0FFF) or MMIO (0x1000..0x2FFF)")
+
+    # 4. Verify include/c_initseg.h matches stock ?C_INITSEG (0x0736..0x09e0, 81 entries, 683B)
+    pos = 0x0736
+    stock_recs = []
+    while True:
+        tag = oracle[pos]
+        if tag == 0:
+            end_pos = pos
+            break
+        pos += 1
+        space = (tag >> 6) & 3
+        if tag & 0x20:
+            length = ((tag & 0x1f) << 8) | oracle[pos]
+            pos += 1
+        else:
+            length = tag & 0x1f
+        addr = (oracle[pos] << 8) | oracle[pos + 1]
+        pos += 2
+        stock_recs.append((space, addr, length, oracle[pos:pos + length]))
+        pos += length
+
+    c_init_src = (ROOT_DIR / "include" / "c_initseg.h").read_text(encoding="utf-8")
+    h_recs = []
+    for line in c_init_src.splitlines():
+        m1 = re.match(r"xdata uint8_t init_xdata_([0-9a-fA-F]+)\[(\d+)\]\s*=\s*\{([^}]*)\};", line)
+        m2 = re.match(r"xdata uint8_t init_xdata_([0-9a-fA-F]+)\s*=\s*(0x[0-9a-fA-F]+);", line)
+        if m1:
+            bs = bytes(int(x, 16) for x in re.findall(r"0x[0-9a-fA-F]+", m1.group(3)))
+            h_recs.append((1, int(m1.group(1), 16), int(m1.group(2)), bs))
+        elif m2:
+            h_recs.append((1, int(m2.group(1), 16), 1, bytes([int(m2.group(2), 16)])))
+
+    rec(
+        (len(stock_recs) == 81) and ((end_pos - 0x0736 + 1) == 683) and (stock_recs == h_recs) and
+        all(0x8000 <= a and a + ln <= 0x9800 for _, a, ln, _ in stock_recs),
+        "include/c_initseg.h matches stock ?C_INITSEG (0x0736..0x09e0, 683B, 81 XDATA entries) 100%",
+    )
+
+    return (failed == 0 and passed > 0), passed, failed, notes
+
+
 def compile_rel(src_c: Path, out_rel: Path, extra_inc: Path, use_banked: bool = False) -> None:
     cflags = [f for f in SDCC_UNIT_CFLAGS if not (use_banked and f == "-DBANKED=")]
     cmd = [SDCC_BIN, *cflags, f"-I{extra_inc}", "-c", str(src_c), "-o", str(out_rel)]
@@ -8336,6 +8731,16 @@ def main() -> int:
             None,
             False,
         ),
+        (
+            "tables_stubs_init",
+            "ec_rom_tables.c + ec_stubs.c + ec_globals.c + c_initseg.h parity",
+            TEST_TABLES_STUBS_INIT_C,
+            [ROOT_DIR / "src" / "ec_stubs.c"],
+            [ec_globals_rel, ec_rom_tables_rel],
+            None,
+            None,
+            False,
+        ),
     ]
 
     total_pass = 0
@@ -8357,6 +8762,16 @@ def main() -> int:
             total_fail += n_fail
             if log_text:
                 print(log_text)
+            if sname == "tables_stubs_init":
+                o_ok, o_pass, o_fail, o_notes = test_tables_stubs_init_oracle()
+                total_pass += o_pass
+                total_fail += o_fail
+                n_pass += o_pass
+                n_fail += o_fail
+                for line in o_notes:
+                    print(line)
+                if not o_ok:
+                    ok = False
             print(f"  => {n_pass} passed, {n_fail} failed")
             if not ok:
                 all_ok = False
