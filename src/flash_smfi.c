@@ -73,7 +73,6 @@ extern void flash_boot_jump_entry(void);
 
 /* --- SMFI / SPI ROM trampoline helpers --- */
 #define SMFI_TRAMP_MODE_REG       XDATA_REG(uint8_t, 0x009f)
-#define SMFI_TRAMP_BUF_PTR        XDATA_REG(uint16_t, 0x009b)
 #define SMFI_TRAMP_ADDR_HI        XDATA_REG(uint8_t, 0x0095)
 #define SMFI_TRAMP_ADDR_MID       XDATA_REG(uint8_t, 0x0096)
 #define SMFI_TRAMP_ADDR_LO        XDATA_REG(uint8_t, 0x0097)
@@ -116,7 +115,8 @@ void smfi_tramp_read_jedec_id(void)
  * -------------------------------------------------------------------------- */
 void smfi_tramp_rom_875f(uint16_t buf_addr, uint8_t a_hi, uint8_t a_mid)
 {
-    SMFI_TRAMP_BUF_PTR  = buf_addr;
+    g_smfi_buf_ptr_hi   = (uint8_t)(buf_addr >> 8);
+    g_smfi_buf_ptr_lo   = (uint8_t)buf_addr;
     SMFI_TRAMP_ADDR_HI  = a_hi;
     SMFI_TRAMP_ADDR_MID = a_mid;
     SMFI_TRAMP_ADDR_LO  = g_smfi_addr_lo_9129;
@@ -130,7 +130,8 @@ void smfi_tramp_rom_875f(uint16_t buf_addr, uint8_t a_hi, uint8_t a_mid)
  * -------------------------------------------------------------------------- */
 void smfi_tramp_prog_256(uint16_t buf_addr, uint8_t a_hi, uint8_t a_mid, uint8_t a_lo)
 {
-    SMFI_TRAMP_BUF_PTR  = buf_addr;
+    g_smfi_buf_ptr_hi   = (uint8_t)(buf_addr >> 8);
+    g_smfi_buf_ptr_lo   = (uint8_t)buf_addr;
     SMFI_TRAMP_ADDR_HI  = a_hi;
     SMFI_TRAMP_ADDR_MID = a_mid;
     SMFI_TRAMP_ADDR_LO  = a_lo;
@@ -144,7 +145,8 @@ void smfi_tramp_prog_256(uint16_t buf_addr, uint8_t a_hi, uint8_t a_mid, uint8_t
  * -------------------------------------------------------------------------- */
 void smfi_tramp_read_256(uint16_t buf_addr, uint8_t a_hi, uint8_t a_mid, uint8_t a_lo)
 {
-    SMFI_TRAMP_BUF_PTR  = buf_addr;
+    g_smfi_buf_ptr_hi   = (uint8_t)(buf_addr >> 8);
+    g_smfi_buf_ptr_lo   = (uint8_t)buf_addr;
     SMFI_TRAMP_ADDR_HI  = a_hi;
     SMFI_TRAMP_ADDR_MID = a_mid;
     SMFI_TRAMP_ADDR_LO  = a_lo;
@@ -203,11 +205,6 @@ void smfi_tramp_read_256(uint16_t buf_addr, uint8_t a_hi, uint8_t a_mid, uint8_t
         ITE_SMFI_ECINDDR = g_smfi_flash_addr[1];                              \
         ITE_SMFI_ECINDDR = g_smfi_flash_addr[2];                              \
     } while (0)
-
-static void smfi_jump_boot_entry(void)
-{
-    flash_boot_jump_entry();
-}
 
 /* --------------------------------------------------------------------------
  * smfi_flash_write_status
@@ -350,7 +347,6 @@ void smfi_flash_write_disable_wait(void)
 {
     SMFI_CMD_BEGIN(g_smfi_cmd_mode);
     SMFI_CMD_PREFIX(SPI_CMD_RDSR);
-    g_flash_dbg_stage = 5U;
     while ((ITE_SMFI_ECINDDR & SPI_SR_WIP) != 0U) {
         g_flash_dbg_stage = 5U;
     }
@@ -968,7 +964,7 @@ void smfi_spi_flash_update_wait(void) BANKED
     SBIT_TR1 = 0;
     SBIT_TF1 = 0;
     SBIT_ET1 = 1;
-    smfi_jump_boot_entry();
+    flash_boot_jump_entry();
 }
 
 /* --------------------------------------------------------------------------
@@ -980,7 +976,7 @@ void smfi_set_fbc_mode(uint8_t mode)
 {
     uint8_t val = (uint8_t)(ITE_SMFI_1031 & 0xcfU);
 
-    if (mode == 0U) {
+    if (mode == 1U) {
         val = (uint8_t)(val | 0x10U);
     } else if (mode == 2U) {
         val = (uint8_t)(val | 0x20U);
@@ -998,7 +994,7 @@ void smfi_set_flash_size_cfg(uint8_t mode)
 {
     uint8_t bits = 0x00U;
 
-    if (mode == 0U) {
+    if (mode == 1U) {
         bits = 0x08U;
     } else if (mode == 2U) {
         bits = 0x10U;
@@ -1053,7 +1049,7 @@ void smfi_pmc1_flash_boot_loop(void)
             ITE_SMFI_ECINDAR2 = 0x00U;
         } else if (g_pmc_flash_cmd == 0xfcU) {
             g_flash_boot_sig = 0x33U;
-            smfi_jump_boot_entry();
+            flash_boot_jump_entry();
             return;
         } else if (g_pmc_flash_cmd == 0xfeU) {
             ITE_BRAM_22bf    = 0x55U;
@@ -1158,6 +1154,7 @@ uint8_t ext_flash_parse_fw_header(uint32_t start_addr)
                           g_flash_page_buf[2], g_flash_page_buf[3]);
             return 0U;
         }
+        addr = 0x00200000UL;
     }
 
     entry_count = g_flash_page_buf[8];
