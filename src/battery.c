@@ -94,7 +94,7 @@
 #define FMT_BAT_RD_FAIL           "rBatReg fail(%bx)\n"
 #define FMT_BAT_WR_FAIL           "wBatReg fail(%bx)\n"
 #define FMT_BAT_DESIGN_CAP        "Design capacity: (%bx, %bx)%dmAh.\n"
-#define FMT_BAT_DESIGN_VOLT       "Design voltage: (%bx, %bx)%dmV.\n"
+#define FMT_BAT_DESIGN_VOLT       "Design voltage: (%bx, %bx)%mV.\n"
 #define FMT_BAT_CYCLES            "BAT Cycles: (%bx, %bx)%d.\n"
 #define FMT_BAT_CHG_CURR_FAIL     "rBATChargingCurrent fail, use pre-charger current.\n"
 #define FMT_BAT_SHIP_MODE         "Battery %s shipping mode.\n"
@@ -128,7 +128,6 @@ extern void gpio_poll_port_j_alw_pg(void) BANKED;             /* bank1:cf47 (gpi
 extern void fan_rpm_poll_tick(void);                   /* bank0:ccc1 (fan_thermal.c) */
 extern void fan_control_tick(void);                    /* bank0:cc8b (fan_thermal.c) */
 extern void charger_budget_and_rate_update(void) BANKED;      /* bank0:9fed (gpio.c) */
-extern uint16_t swap_u16_bytes(uint16_t val) BANKED;          /* bank0:a236 (gpio.c) */
 extern void busy_wait_nop_loops(uint16_t loops);       /* bank0:c949 */
 extern void pwm_set_duty_pct(uint8_t channel, uint8_t duty_pct) BANKED; /* bank2:895b */
 
@@ -183,13 +182,12 @@ uint8_t rBatReg(uint8_t reg, uint8_t *buf)
 {
     uint8_t status;
 
-    g_bat_i2c_stage[0] = 0U;
-    g_bat_i2c_stage[1] = 0U;
     stage_i2c_word_xfer(reg, g_bat_i2c_stage);
     status = i2c_master_cmd_xfer(BAT_I2C_CH, I2C_MODE_READ_WORD, BAT_SLAVE_ADDR);
-    buf[0] = g_bat_i2c_stage[0];
-    buf[1] = g_bat_i2c_stage[1];
-    if (status != 1U) {
+    if (status == 1U) {
+        buf[0] = g_bat_i2c_stage[0];
+        buf[1] = g_bat_i2c_stage[1];
+    } else {
         ec_log_printf(1U, FMT_BAT_RD_FAIL, reg);
     }
     return status;
@@ -379,8 +377,7 @@ void bat_refresh_static_info(void) BANKED
 
     g_bat_design_cap_mah = bat_read_design_capacity();
     g_bat_design_volt_mv = bat_read_design_voltage();
-    bat_read_cycles();
-    g_bat_info_reserved_9351 = 0UL;
+    g_bat_info_reserved_9351 = (uint32_t)bat_read_cycles();
 
     for (i = 0U; i < 8U; i++) {
         g_bat_mfr_name[i] = 0;
@@ -446,15 +443,17 @@ uint8_t bat_quit_low_power_mode(void)
     }
 
     ok = rBatReg(BAT_REG_SHIPPING, buf_ship);
-    if ((ok == 1U) && (buf_ship[0] == 0U) && (buf_ship[1] == 1U)) {
-        if (g_bat_quit_ship_tries < BAT_QUIT_MAX_RETRIES) {
-            ec_log_printf(1U, FMT_BAT_QUIT_SHIP, g_bat_quit_ship_tries);
-            g_bat_quit_ship_tries++;
-            bat_set_shipping_mode(0U);
-            return 0U;
+    if (ok == 1U) {
+        if ((buf_ship[0] == 0U) && (buf_ship[1] == 1U)) {
+            if (g_bat_quit_ship_tries < BAT_QUIT_MAX_RETRIES) {
+                ec_log_printf(1U, FMT_BAT_QUIT_SHIP, g_bat_quit_ship_tries);
+                g_bat_quit_ship_tries++;
+                bat_set_shipping_mode(0U);
+                return 0U;
+            }
+        } else {
+            g_bat_quit_ship_tries = 0U;
         }
-    } else {
-        g_bat_quit_ship_tries = 0U;
     }
 
     return 1U;
@@ -466,11 +465,9 @@ void bat_poll_status_and_protect(void) BANKED
     /* Non-ISR-reachable (main-only): keep locals in XRAM to stay well inside SSEG. */
     static __xdata uint16_t chg_status;
     static __xdata int16_t curr_ma;
-    static __xdata uint16_t bat_mode_swapped;
     static __xdata uint16_t bat_stat;
     static __xdata uint16_t temp_c;
     static __xdata uint16_t bat_mode_reg;
-    static __xdata uint8_t ac_present;
     static __xdata uint8_t chg_active;
     static __xdata uint8_t lid_open;
 
@@ -480,7 +477,7 @@ void bat_poll_status_and_protect(void) BANKED
     g_bat_volt_mv = bat_read_voltage_mv();
 
     curr_ma = bat_read_current_ma();
-    g_bat_curr_ma = (curr_ma >= 0) ? (uint16_t)curr_ma : (uint16_t)(-curr_ma);
+    g_bat_curr_ma = (curr_ma >= 0) ? (uint16_t)curr_ma : (uint16_t)(0U - (uint16_t)curr_ma);
 
     g_bat_full_cap_mah = bat_read_full_charge_capacity();
     if (g_bat_rsoc_curr == 100U) {
@@ -503,8 +500,8 @@ void bat_poll_status_and_protect(void) BANKED
         g_pwr_init_flags &= (uint8_t)~0x04U;
     }
 
-    bat_mode_swapped = swap_u16_bytes(g_bat_soc_cache);
-    if ((bat_mode_swapped & 0x0020U) != 0U) {
+    /* SMBus word at 0x8528 is already LE on SDCC (bit 5 = FULLY_CHARGED). */
+    if ((g_bat_soc_cache & 0x0020U) != 0U) {
         if (((ITE_GPIO_GPDRB & 0x01U) == 0U) && ((ITE_GPIO_GPDRB & 0x04U) == 0U)) {
             g_pwr_init_flags &= (uint8_t)~0x0cU;
         }
@@ -547,7 +544,7 @@ void bat_poll_status_and_protect(void) BANKED
             bat_set_chg_enable_stub(1U);
         } else if (((ITE_GPIO_GPDRB & 0x01U) == 0U) &&
                    ((ITE_GPIO_GPDRB & 0x04U) == 0U)) {
-            if ((g_bat_full_chg_latch == 1U) && (g_bat_rsoc_curr <= 94U)) {
+            if ((g_bat_full_chg_latch == 1U) && (g_bat_rsoc_curr <= 95U)) {
                 g_bat_full_chg_latch = 0U;
                 bat_set_chg_enable_stub(0U);
             }
@@ -557,8 +554,9 @@ void bat_poll_status_and_protect(void) BANKED
         g_bat_rsoc_prev = g_bat_rsoc_curr;
     }
 
-    ac_present = (((ITE_GPIO_GPDRB & 0x01U) != 0U) || ((ITE_GPIO_GPDRB & 0x04U) != 0U)) ? 1U : 0U;
-    if ((g_bat_rsoc_curr <= 2U) && (ac_present == 0U)) {
+    if ((g_bat_rsoc_curr <= 2U) &&
+        ((ITE_GPIO_GPDRB & 0x04U) == 0U) &&
+        ((ITE_GPIO_GPDRB & 0x01U) != 0U)) {
         ec_log_printf(1U, FMT_BAT_LOW_SHDN);
         OS_Shutdown();
     }
@@ -631,13 +629,12 @@ uint8_t rSCM3218_word(uint8_t reg, uint8_t *buf)
 {
     uint8_t status;
 
-    g_bat_i2c_stage[0] = 0U;
-    g_bat_i2c_stage[1] = 0U;
     stage_i2c_word_xfer(reg, g_bat_i2c_stage);
     status = i2c_master_cmd_xfer(SCM3218_I2C_CH, I2C_MODE_READ_WORD, SCM3218_SLAVE_ADDR);
-    buf[0] = g_bat_i2c_stage[0];
-    buf[1] = g_bat_i2c_stage[1];
-    if (status != 1U) {
+    if (status == 1U) {
+        buf[0] = g_bat_i2c_stage[0];
+        buf[1] = g_bat_i2c_stage[1];
+    } else {
         ec_log_printf(1U, FMT_SCM3218_RD_FAIL, reg);
     }
     return status;
@@ -688,8 +685,9 @@ void rSCM3218_reg(void) BANKED
     uint8_t reg;
     uint8_t buf[2];
 
+    (void)bat_scm3218_read_id();
     wSCM3218_word(0x00U, 0x0004U);
-    for (reg = 0U; reg < 7U; reg++) {
+    for (reg = 0U; reg <= 7U; reg++) {
         buf[0] = 0U;
         buf[1] = 0U;
         rSCM3218_word(reg, buf);
@@ -701,7 +699,7 @@ void rSCM3218_reg(void) BANKED
 void bat_scm3218_als_poll(void)
 {
     uint16_t raw = rSCM3218_raw();
-    uint8_t pct = (raw >= 0x0080U) ? 100U : 50U;
+    uint8_t pct = (raw > 0x8000U) ? 100U : 50U;
 
     pwm_set_duty_pct(0U, pct);
 }

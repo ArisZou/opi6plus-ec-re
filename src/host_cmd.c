@@ -86,10 +86,36 @@ extern void spi_rom_call_tramp(uint8_t op);
 
 /* --- Shared response buffer & sanity GPIO helpers --- */
 #define g_ec_cmd_resp_hdr_buf     XDATA_ARR(uint8_t, 0x9307)
-#define g_ec_cmd_resp_body_buf    XDATA_ARR(uint8_t, 0x92b4)
 #define g_ec_cmd_resp_len_hi      XDATA_REG(uint8_t, 0x930d)
 #define g_ec_cmd_resp_len_lo      XDATA_REG(uint8_t, 0x930e)
 #define g_kbs_evt_row_col_arg     XDATA_REG(uint8_t, 0x969a)
+#define g_kbs_evt_type_arg        XDATA_REG(uint8_t, 0x969b)
+
+/* --- Local helpers for big-endian uint16 access to g_ec_cmd_resp_len --- */
+static void host_cmd_set_resp_len(uint16_t len)
+{
+    g_ec_cmd_resp_len_hi = (uint8_t)(len >> 8);
+    g_ec_cmd_resp_len_lo = (uint8_t)(len & 0xffU);
+}
+
+static uint16_t host_cmd_get_resp_len(void)
+{
+    return (uint16_t)(((uint16_t)g_ec_cmd_resp_len_hi << 8) | g_ec_cmd_resp_len_lo);
+}
+
+static void host_cmd_put_be16(__xdata volatile uint8_t *dst, uint16_t val)
+{
+    dst[0] = (uint8_t)(val >> 8);
+    dst[1] = (uint8_t)(val & 0xffU);
+}
+
+static void host_cmd_put_be32(__xdata volatile uint8_t *dst, uint32_t val)
+{
+    dst[0] = (uint8_t)(val >> 24);
+    dst[1] = (uint8_t)(val >> 16);
+    dst[2] = (uint8_t)(val >> 8);
+    dst[3] = (uint8_t)(val & 0xffU);
+}
 
 /* --------------------------------------------------------------------------
  * ec_cmd_read_resp_byte
@@ -104,13 +130,13 @@ uint8_t ec_cmd_read_resp_byte(uint8_t idx) BANKED
         return g_ec_cmd_resp_hdr_buf[idx];
     }
 
-    resp_len = g_ec_cmd_resp_len;
+    resp_len = host_cmd_get_resp_len();
     if (resp_len == 0U) {
         return g_ec_cmd_resp_hdr_buf[idx];
     }
 
     if ((uint8_t)(idx - 10U) < 0x40U) {
-        return g_ec_cmd_resp_body_buf[idx - 10U];
+        return g_ec_cmd_resp_payload[(uint8_t)(idx - 10U)];
     }
 
     return 0U;
@@ -124,12 +150,6 @@ static void sanity_dispatch_case(uint8_t opcode, uint8_t arg)
 {
     (void)opcode;
     (void)arg;
-}
-
-/* --- Local helper for big-endian uint16 writes to g_ec_cmd_resp_len --- */
-static void host_cmd_set_resp_len(uint16_t len)
-{
-    g_ec_cmd_resp_len = len;
 }
 
 /* --------------------------------------------------------------------------
@@ -196,8 +216,8 @@ static void ec_cmd_case_000b_get_caps(void)
     g_ec_cmd_caps_9390[3] = 0x08U;
     g_ec_cmd_caps_9390[4] = 0x00U;
     g_ec_cmd_caps_9390[5] = 0x49U;
-    g_ec_cmd_caps_9390[6] = 0x4aU;
-    g_ec_cmd_caps_9390[7] = 0x00U;
+    g_ec_cmd_caps_9390[6] = 0x00U;
+    g_ec_cmd_caps_9390[7] = 0x4aU;
     g_ec_cmd_caps_9390[8] = 0x00U;
     g_ec_cmd_caps_9390[9] = 0x00U;
     g_ec_cmd_caps_9390[10] = 0x00U;
@@ -212,25 +232,18 @@ static void ec_cmd_case_000b_get_caps(void)
 /* Case 0x0020 — Original: BANK0::db5d (53 bytes) */
 static void ec_cmd_case_0020_get_fan_rpm(void)
 {
-    uint8_t i;
-    __xdata volatile uint8_t *rpm_bytes = (__xdata volatile uint8_t *)&g_fan_measured_rpm_u32;
-
-    for (i = 0U; i < 4U; i++) {
-        g_ec_cmd_resp_payload[i] = rpm_bytes[i];
-    }
+    host_cmd_put_be32(g_ec_cmd_resp_payload, g_fan_measured_rpm_u32);
     host_cmd_set_resp_len(4U);
 }
 
 /* Case 0x0021 — Original: BANK0::db92 (59 bytes) */
 static void ec_cmd_case_0021_set_fan_rpm(void)
 {
-    uint8_t i;
-    __xdata volatile uint8_t *rpm_bytes = (__xdata volatile uint8_t *)&g_fan_target_rpm;
-
     host_cmd_set_resp_len(0U);
-    for (i = 0U; i < 4U; i++) {
-        rpm_bytes[i] = g_ec_cmd_req_payload[i];
-    }
+    g_fan_target_rpm = ((uint32_t)g_ec_cmd_req_payload[0] << 24) |
+                       ((uint32_t)g_ec_cmd_req_payload[1] << 16) |
+                       ((uint32_t)g_ec_cmd_req_payload[2] << 8) |
+                       (uint32_t)g_ec_cmd_req_payload[3];
     g_fan_pid_enable = 1U;
     g_pwr_irq_flags_a |= 0x02U;
 }
@@ -258,10 +271,10 @@ static void ec_cmd_case_0023_set_fan0_pct(void)
 /* Case 0x0025 — Original: BANK0::dbcd (44 bytes) */
 static void ec_cmd_case_0025_set_fan1_pct(void)
 {
-    uint16_t pct;
+    int16_t pct;
 
     host_cmd_set_resp_len(0U);
-    pct = (uint16_t)(((uint16_t)g_ec_cmd_req_payload[0] << 8) | g_ec_cmd_req_payload[1]);
+    pct = (int16_t)(((uint16_t)g_ec_cmd_req_payload[0] << 8) | g_ec_cmd_req_payload[1]);
     fan_set_pwm_duty((uint8_t)((float)pct * 2.55f));
     g_fan_pid_enable = 0U;
 }
@@ -305,12 +318,9 @@ static void ec_cmd_case_0031_set_param_931e(void)
 /* Case 0x0032 — Original: BANK0::dcad (53 bytes) */
 static void ec_cmd_case_0032_get_param_9319(void)
 {
-    uint8_t i;
-
     host_cmd_set_resp_len(5U);
-    for (i = 0U; i < 5U; i++) {
-        g_ec_cmd_resp_payload[i] = g_ec_cmd_param_9319[i];
-    }
+    g_ec_cmd_resp_payload[0] = g_ec_cmd_param_9319[0];
+    host_cmd_put_be32(&g_ec_cmd_resp_payload[1], g_scm3218_last_raw);
 }
 
 /* Case 0x0052 — Original: BANK0::dc4b (16 bytes) */
@@ -323,13 +333,9 @@ static void ec_cmd_case_0052_set_fan_mode(void)
 /* Case 0x0055 — Original: BANK0::dce2 (73 bytes) */
 static void ec_cmd_case_0055_get_and_clear_acpi_evt(void)
 {
-    __xdata volatile uint8_t *src = &g_pwr_init_state;
-    uint8_t i;
-
     host_cmd_set_resp_len(5U);
-    for (i = 0U; i < 5U; i++) {
-        g_ec_cmd_resp_payload[i] = src[i];
-    }
+    g_ec_cmd_resp_payload[0] = g_pwr_init_state;
+    host_cmd_put_be32(&g_ec_cmd_resp_payload[1], g_pwr_init_elapsed);
     ITE_GPIO_GPDRD = (uint8_t)(ITE_GPIO_GPDRD & 0xf7U);
     g_pwr_init_state = 0U;
     g_pwr_init_elapsed = 0UL;
@@ -367,20 +373,26 @@ static void ec_cmd_case_0600_get_bat_info(void)
     uint8_t i;
 
     host_cmd_set_resp_len(40U);
-    for (i = 0U; i < 40U; i++) {
+    host_cmd_put_be16(&g_ec_cmd_resp_payload[0], g_bat_design_cap_mah);
+    host_cmd_put_be16(&g_ec_cmd_resp_payload[2], g_bat_design_volt_mv);
+    for (i = 4U; i < 36U; i++) {
         g_ec_cmd_resp_payload[i] = g_bat_info_cache[i];
     }
+    host_cmd_put_be32(&g_ec_cmd_resp_payload[36], g_bat_info_reserved_9351);
 }
 
 /* Case 0x0601 — Original: BANK0::dd60 (53 bytes) */
 static void ec_cmd_case_0601_get_bat_ext(void)
 {
-    uint8_t i;
-
     host_cmd_set_resp_len(14U);
-    for (i = 0U; i < 14U; i++) {
-        g_ec_cmd_resp_payload[i] = g_bat_ext_cache[i];
-    }
+    host_cmd_put_be16(&g_ec_cmd_resp_payload[0], g_bat_volt_mv);
+    host_cmd_put_be16(&g_ec_cmd_resp_payload[2], g_bat_curr_ma);
+    host_cmd_put_be16(&g_ec_cmd_resp_payload[4], g_bat_rem_cap_mah);
+    host_cmd_put_be16(&g_ec_cmd_resp_payload[6], g_bat_full_cap_mah);
+    g_ec_cmd_resp_payload[8] = g_bat_ext_cache[8];
+    g_ec_cmd_resp_payload[9] = g_bat_ext_cache[9];
+    host_cmd_put_be16(&g_ec_cmd_resp_payload[10], g_bat_exp_volt_mv);
+    host_cmd_put_be16(&g_ec_cmd_resp_payload[12], g_bat_exp_curr_ma);
 }
 
 /* Case 0x3e01 — Original: BANK0::dd95 (28 bytes) */
@@ -422,10 +434,8 @@ static void ec_cmd_case_3e06_get_state_9386(void)
 static void ec_cmd_case_3e07_get_pair_9387(void)
 {
     host_cmd_set_resp_len(4U);
-    g_ec_cmd_resp_payload[0] = g_ec_cmd_pair_9387[0];
-    g_ec_cmd_resp_payload[1] = g_ec_cmd_pair_9387[1];
-    g_ec_cmd_resp_payload[2] = g_ec_cmd_pair_9387[2];
-    g_ec_cmd_resp_payload[3] = g_ec_cmd_pair_9387[3];
+    host_cmd_put_be16(&g_ec_cmd_resp_payload[0], g_pd_fw_ver_p1);
+    host_cmd_put_be16(&g_ec_cmd_resp_payload[2], g_pd_fw_ver_p2);
 }
 
 /* Case 0x3e09 — Original: BANK0::df00 (17 bytes) */
@@ -507,11 +517,10 @@ static void ec_cmd_case_3e0f_gpio_ctrl(void)
 /* Case 0x3e10 — Original: BANK0::deb0 (80 bytes) */
 static void ec_cmd_case_3e10_pd_fw_chunk(void)
 {
-    uint8_t total_len = (uint8_t)(g_pd_fw_rx_buf[4] + 5U);
     uint8_t i;
 
     host_cmd_set_resp_len(0U);
-    for (i = 0U; i < total_len; i++) {
+    for (i = 0U; (uint16_t)i < ((uint16_t)g_pd_fw_rx_buf[4] + 5U); i++) {
         g_pd_fw_rx_buf[i] = g_ec_cmd_req_payload[i];
     }
     g_pwr_irq_flags_b |= 0x01U;
@@ -531,7 +540,9 @@ static void ec_cmd_case_3e14_get_info_9364(void)
     uint8_t i;
 
     host_cmd_set_resp_len(8U);
-    for (i = 0U; i < 8U; i++) {
+    host_cmd_put_be16(&g_ec_cmd_resp_payload[0], g_bat_prev_status_word);
+    host_cmd_put_be16(&g_ec_cmd_resp_payload[2], g_prochot_status);
+    for (i = 4U; i < 8U; i++) {
         g_ec_cmd_resp_payload[i] = g_ec_cmd_info_9364[i];
     }
 }
@@ -683,7 +694,7 @@ void ec_cmd_rx_byte(uint8_t idx, uint8_t byte_val) BANKED
 
     g_ec_cmd_resp_hdr[3] = ec_cmd_resp_checksum((const uint8_t *)g_ec_cmd_resp_hdr,
                                                 (const uint8_t *)g_ec_cmd_resp_payload,
-                                                g_ec_cmd_resp_len);
+                                                host_cmd_get_resp_len());
 }
 
 /* --------------------------------------------------------------------------
@@ -726,9 +737,13 @@ void os_host_cmd_handler(void) BANKED
 
     if ((g_pwr_irq_flags_a & 0x60U) != 0U) {
         uint8_t port_mask = (uint8_t)((g_pwr_irq_flags_a >> 5) & 0x03U);
-        g_log_arg_u32_a = g_pd_fw_upd_size;
+        uint32_t upd_size = ((uint32_t)g_pd_fw_upd_buf[4] << 24) |
+                            ((uint32_t)g_pd_fw_upd_buf[5] << 16) |
+                            ((uint32_t)g_pd_fw_upd_buf[6] << 8) |
+                            (uint32_t)g_pd_fw_upd_buf[7];
+        g_log_arg_u32_a = upd_size;
         g_log_printf_arg0 = g_pd_fw_upd_index;
-        ec_log_printf(1U, (const char *)FMT_OS_PD_FW_UPD, g_pd_fw_upd_size, g_pd_fw_upd_index);
+        ec_log_printf(1U, (const char *)FMT_OS_PD_FW_UPD, upd_size, g_pd_fw_upd_index);
         if (g_pd_fw_upd_index == 1U) {
             pd_fw_update(0xd0U, 1U, port_mask);
         } else if (g_pd_fw_upd_index == 0U) {
@@ -746,7 +761,7 @@ void os_host_cmd_handler(void) BANKED
 
     if ((g_pwr_irq_flags_b & 0x80U) != 0U) {
         g_ec_mirror_cnt++;
-        if (g_ec_mirror_cnt >= EC_MIRROR_DELAY_TICKS) {
+        if (g_ec_mirror_cnt > EC_MIRROR_DELAY_TICKS) {
             g_ec_mirror_cnt = 0U;
             g_pwr_irq_flags_b &= (uint8_t)~0x80U;
             ec_log_printf(1U, (const char *)FMT_EC_MIRROR);
@@ -784,7 +799,7 @@ void os_host_cmd_handler(void) BANKED
  * -------------------------------------------------------------------------- */
 void acpi_int_event_set(uint32_t bit_mask) BANKED
 {
-    if ((g_sys_power_state >= 1U) ||
+    if ((g_sys_power_state > 1U) ||
         (g_host_evt_suppress_a == 1U) ||
         (g_host_evt_suppress_b == 1U)) {
         return;
@@ -813,7 +828,8 @@ void sanity_cmd_load_byte0(__xdata const uint8_t *buf)
  * -------------------------------------------------------------------------- */
 static void sanity_cmd_dump_gpio_port(void)
 {
-    uint16_t gpcr_base = (uint16_t)(0x15c0U + (uint16_t)g_sanity_gpio_val);
+    uint16_t gpcr_base = (uint16_t)(((uint16_t)g_sanity_gpio_meta[0] << 8) |
+                                    g_sanity_gpio_meta[1]);
 
     for (g_sanity_gpio_pin = 0U; g_sanity_gpio_pin < 8U; g_sanity_gpio_pin++) {
         uint8_t cfg = XDATA_REG(uint8_t, gpcr_base + g_sanity_gpio_pin);
@@ -822,7 +838,7 @@ static void sanity_cmd_dump_gpio_port(void)
         }
 
         {
-            uint16_t dr_addr = (uint16_t)(0x15c0U + (uint16_t)g_sanity_gpio_val);
+            uint16_t dr_addr = (uint16_t)(0x15c0U + (uint16_t)(int16_t)(int8_t)g_sanity_gpio_val);
             uint8_t bit = (uint8_t)(1U << g_sanity_gpio_pin);
             __xdata volatile uint8_t *dr = XDATA_ARR(uint8_t, dr_addr);
             uint8_t level;
@@ -972,6 +988,7 @@ void kbs_commit_key_event(void)
     }
 
     g_kbs_evt_row_col_arg = g_kbs_row_col_curr;
+    g_kbs_evt_type_arg = g_kbs_key_released;
     kbs_log_key_event();
     g_kbs_row_col_curr = 0U;
     g_kbs_scan_state = 0U;
