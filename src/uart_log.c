@@ -70,6 +70,11 @@ extern void tick_outer_handler_a021(void);
 extern void tick_outer_case2_a022(void);
 extern void tick_outer_case4_a024(void);
 extern void tick_hid_hook_9fea(void);
+extern void fan_control_tick(void) BANKED;
+extern void fan_rpm_poll_tick(void) BANKED;
+extern void led_blink_update(void);
+
+static __xdata uint8_t s_tick_minute_cnt = 0U; /* was IRAM 0x47 */
 
 /* ==========================================================================
  * Lean non-recursive custom formatter (replaces SDCC vsprintf / __print_format)
@@ -442,7 +447,7 @@ void ec_uart2_post_init(uint8_t arg0, uint8_t arg1)
     volatile __xdata uint8_t *reg;
 
     GPIO_DESC_FLAG_9698 = arg1;
-    if (arg0 >= 0x97U) {
+    if (arg0 > 0x97U) {
         return;
     }
 
@@ -463,15 +468,17 @@ void ec_uart2_post_init(uint8_t arg0, uint8_t arg1)
         *reg &= (uint8_t)~bit;
     }
 
-    reg = gpio_desc_63ec_ptr(port, 3U);
-    *reg = (uint8_t)(*gpio_desc_63ec_ptr(port, 0U) | bit);
+    /* bank2:904e..9055: W1C clear pending ISR (off 3), then enable IRQ in IER (off 0) */
+    *gpio_desc_63ec_ptr(port, 3U) = bit;
+    reg = gpio_desc_63ec_ptr(port, 0U);
+    *reg |= bit;
 }
 
 /* --------------------------------------------------------------------------
  * gpio_desc_clr_alt_and_out
  * Original: bank2:9059 (29B; absorbs LX51 tail helper bank2:90cb)
- * Clears `pin`'s bit in descriptor ALT register (off 0) and writes the pin
- * bitmask to descriptor OUT/status register (off 3).
+ * Clears `pin`'s bit in descriptor IER register (off 0) and writes the pin
+ * bitmask to descriptor ISR register (off 3, W1C).
  * -------------------------------------------------------------------------- */
 void gpio_desc_clr_alt_and_out(uint8_t pin)
 {
@@ -479,7 +486,7 @@ void gpio_desc_clr_alt_and_out(uint8_t pin)
     uint8_t bit;
     volatile __xdata uint8_t *alt_reg;
 
-    if (pin >= 0x97U) {
+    if (pin > 0x97U) {
         return;
     }
     port = (uint8_t)(pin >> 3);
@@ -492,7 +499,7 @@ void gpio_desc_clr_alt_and_out(uint8_t pin)
 /* --------------------------------------------------------------------------
  * gpio_desc_clr_alt
  * Original: bank2:908a (26B)
- * Clears `pin`'s bit in descriptor ALT register (off 0).
+ * Clears `pin`'s bit in descriptor IER register (off 0).
  * -------------------------------------------------------------------------- */
 void gpio_desc_clr_alt(uint8_t pin)
 {
@@ -500,7 +507,7 @@ void gpio_desc_clr_alt(uint8_t pin)
     uint8_t bit;
     volatile __xdata uint8_t *alt_reg;
 
-    if (pin >= 0x97U) {
+    if (pin > 0x97U) {
         return;
     }
     port = (uint8_t)(pin >> 3);
@@ -698,9 +705,11 @@ void uart2_rx_cmd_parser(void)
         if (rx == UART2_RX_FRAME_END) {
             g_pwr_init_mask_19 |= 0x40U;
         } else {
+            /* VENDOR_BUGS #33 (bank0:eb8f..eb98): stock loops 7x writing 0 to
+             * fixed 0x953c without indexing by i, leaving bytes [1..6] stale. */
             uint8_t i;
             for (i = 0U; i < SANITY_CMD_BUF_LEN; i++) {
-                g_sanity_cmd_buf[i] = 0U;
+                g_sanity_cmd_buf[0] = 0U;
             }
         }
     }
@@ -725,7 +734,7 @@ static void sspi_uart1_set_pin_alt(__xdata volatile uint8_t *gpcr_pin, uint8_t v
  * Original: BANK0::eef8 (97 bytes)
  * Configures GCR[5:4] and pinmux for the ITE 0x2600..0x2603 (SSPI/UART1) block.
  * -------------------------------------------------------------------------- */
-void sspi_uart1_init(uint8_t alt_en, uint8_t mode)
+void sspi_uart1_init(uint8_t mode, uint8_t alt_en)
 {
     bool valid = true;
 
@@ -795,19 +804,19 @@ static void sspi_uart1_set_cs1_flag(void)
  * sspi_uart1_transfer_byte
  * Original: BANK0::efaf (43 bytes)
  * -------------------------------------------------------------------------- */
-void sspi_uart1_transfer_byte(__xdata volatile uint8_t *ctrl_out,
-                              uint8_t cs_sel, uint8_t data)
+void sspi_uart1_transfer_byte(uint8_t byte0, uint8_t byte1, uint8_t cs_sel)
 {
-    uint8_t ctrl = sspi_uart1_write_and_arm(data);
+    uint8_t ctrl = sspi_uart1_write_and_arm(byte0);
 
-    *ctrl_out = (uint8_t)(ctrl & 0xfbU);
+    /* bank0:efb2..efb4: effb leaves DPTR=0x2602, so clear bit 2 of ITE_UART1_2602 */
+    ITE_UART1_2602 = (uint8_t)(ctrl & 0xfbU);
     if (cs_sel == 0U) {
         sspi_uart1_set_cs0_flag();
-        ITE_UART1_2600 = data;
+        ITE_UART1_2600 = byte1;
         sspi_uart1_set_cs0_flag();
     } else if (cs_sel == 1U) {
         sspi_uart1_set_cs1_flag();
-        ITE_UART1_2600 = data;
+        ITE_UART1_2600 = byte1;
         sspi_uart1_set_cs1_flag();
     }
 }
@@ -851,10 +860,12 @@ uint8_t smbus_write_chan_cmd_11(const uint8_t *chan_ptr)
 /* --------------------------------------------------------------------------
  * gpio_gpf4_clear_after_read  [MISCLASSIFIED: KBC/GPIO, not UART]
  * Original: COMMON::0ed9 (12 bytes)
+ * Calls common:1a15 (sets GPDRF.4 and writes 0 to 0x200b twice, returning
+ * DPTR=0x200b, A=0), executes a 3rd 0-write to 0x200b, then clears GPDRF.4.
  * -------------------------------------------------------------------------- */
-void gpio_gpf4_clear_after_read(__xdata volatile uint8_t *out_status)
+void gpio_gpf4_clear_after_read(void)
 {
-    *out_status = kbc_read_status_byte();
+    ITE_GCTRL_BADDRSEL = kbc_read_status_byte();
     ITE_GPIO_GPDRF = (uint8_t)(ITE_GPIO_GPDRF & 0xefU);
 }
 
@@ -948,21 +959,37 @@ void periodic_1ms_subtask(uint8_t skip_sub)
 
     switch (g_tick_outer) {
     case 2U:
-    case 4U:
-    case 6U:
-    case 8U:
-    case 10U:
     case 12U:
+        tick_outer_case2_a022();
+        break;
+    case 4U:
     case 14U:
+        /* bank0:a023 — empty RET hook */
+        break;
+    case 6U:
     case 16U:
+        tick_outer_case4_a024();
+        break;
+    case 8U:
+        /* bank0:a025 -> fan_control_tick (bank0:cc8b) + led_blink_update (bank0:e972) */
+        fan_control_tick();
+        led_blink_update();
+        break;
+    case 10U:
+        /* bank0:a02b -> fan_rpm_poll_tick (bank0:ccc1) */
+        fan_rpm_poll_tick();
+        break;
     case 18U:
-        if (g_tick_outer == 2U || g_tick_outer == 6U || g_tick_outer == 10U || g_tick_outer == 14U) {
-            tick_outer_case2_a022();
-        } else {
-            tick_outer_case4_a024();
-        }
+        /* bank0:a02e — empty RET hook */
         break;
     default:
+        /* common:1c49..1c59: wrap 1s outer counter and advance 60s minute counter */
+        g_tick_outer = 0U;
+        s_tick_minute_cnt++;
+        if (s_tick_minute_cnt == 60U) {
+            /* bank0:a02f — empty RET hook */
+            s_tick_minute_cnt = 0U;
+        }
         break;
     }
 }
@@ -1043,7 +1070,7 @@ void ec_main_loop_dispatch(void)
 
         if (g_kbc_delay_cnt != 0U) {
             g_kbc_pending_byte = 0xecU;
-            gpio_gpf4_clear_after_read(&g_kbc_delay_cnt);
+            gpio_gpf4_clear_after_read();
         }
         kbc_dispatch_pending_byte(g_kbc_delay_cnt);
 

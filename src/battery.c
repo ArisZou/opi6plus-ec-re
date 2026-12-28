@@ -125,8 +125,8 @@ extern void timer2_hw_stop(void);                      /* bank1:930b (timers.c) 
 extern void sw_timer_start(uint16_t target_ticks, void (*callback)(void));
 extern void pd_init_port(uint8_t port_addr) BANKED;           /* bank1:9d35 (pd module) */
 extern void gpio_poll_port_j_alw_pg(void) BANKED;             /* bank1:cf47 (gpio.c) */
-extern void fan_rpm_poll_tick(void);                   /* bank0:ccc1 (fan_thermal.c) */
-extern void fan_control_tick(void);                    /* bank0:cc8b (fan_thermal.c) */
+extern void fan_rpm_poll_tick(void) BANKED;            /* bank0:ccc1 (fan_thermal.c) */
+extern void fan_control_tick(void) BANKED;             /* bank0:cc8b (fan_thermal.c) */
 extern void charger_budget_and_rate_update(void) BANKED;      /* bank0:9fed (gpio.c) */
 extern void busy_wait_nop_loops(uint16_t loops);       /* bank0:c949 */
 extern void pwm_set_duty_pct(uint8_t channel, uint8_t duty_pct) BANKED; /* bank2:895b */

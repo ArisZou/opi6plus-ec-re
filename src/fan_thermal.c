@@ -514,7 +514,7 @@ uint16_t rPVT_TEMP(void)
  * fan_control_tick
  * Original: BANK0::cc8b (54 bytes, previously fan_b0_cc8b)
  * -------------------------------------------------------------------------- */
-void fan_control_tick(void)
+void fan_control_tick(void) BANKED
 {
     uint8_t prev_tick;
 
@@ -688,7 +688,7 @@ void fan_control_update(void) BANKED
  * fan_rpm_poll_tick
  * Original: BANK0::ccc1 (81 bytes)
  * -------------------------------------------------------------------------- */
-void fan_rpm_poll_tick(void)
+void fan_rpm_poll_tick(void) BANKED
 {
     uint16_t rpm;
 
