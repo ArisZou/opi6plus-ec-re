@@ -25,7 +25,7 @@
  * Cross-file references:
  *   - src/fan_thermal.c: extern float adc_read_temp_channel(uint8_t channel);
  *   - src/power.c:       extern void ite_adc_init(void);
- *   - src/intc_gctrl.c:  extern void adc_post_enable_init(uint8_t arg);
+ *   - src/intc_gctrl.c:  extern void adc_hw_chip_setup(void) BANKED;
  */
 
 #include <math.h>
@@ -44,8 +44,6 @@
 #define ITE_ADC_VCH4DATL          XDATA_REG(uint8_t, 0x193a)
 #define ITE_ADC_VCH5DATM          XDATA_REG(uint8_t, 0x193c)
 #define ITE_ADC_VCH5DATL          XDATA_REG(uint8_t, 0x193d)
-#define ITE_ADC_VCH6DATM          XDATA_REG(uint8_t, 0x1919)
-#define ITE_ADC_VCH6DATL          XDATA_REG(uint8_t, 0x1918)
 #define ITE_ADC_CFG03             XDATA_REG(uint8_t, 0x1903)
 #define ITE_ADC_CFG32             XDATA_REG(uint8_t, 0x1932)
 #define ITE_ADC_SCAN_MASK         XDATA_REG(uint8_t, 0x1944)
@@ -82,6 +80,7 @@
 #define STR_TSL_OK                "right"
 #define STR_TSL_FAIL              "wrong"
 #define FMT_TSL_VIS               "Visdata 0x%bx%bx\n"
+#define FMT_TSL_IR                "IRdata 0x%bx%bx\n"
 #define FMT_TSL_STATUS            "TSL_STATUS 0x%bx\n"
 
 /* --- External subsystem declarations --- */
@@ -94,7 +93,7 @@ extern void pwm_set_duty_pct(uint8_t channel, uint8_t duty_pct) BANKED;
 /* --------------------------------------------------------------------------
  * adc_read_raw_channel
  * Original: bank0:ca58 (105B)
- * Reads the 16-bit raw ADC sample pair for channels 1..6.
+ * Reads the 16-bit raw ADC sample pair for channels 0..5.
  * -------------------------------------------------------------------------- */
 uint16_t adc_read_raw_channel(uint8_t ch)
 {
@@ -102,12 +101,12 @@ uint16_t adc_read_raw_channel(uint8_t ch)
     uint8_t lo;
 
     switch (ch) {
+    case 0U: hi = ITE_ADC_VCH0DATM; lo = ITE_ADC_VCH0DATL; break;
     case 1U: hi = ITE_ADC_VCH1DATM; lo = ITE_ADC_VCH1DATL; break;
     case 2U: hi = ITE_ADC_VCH2DATM; lo = ITE_ADC_VCH2DATL; break;
     case 3U: hi = ITE_ADC_VCH3DATM; lo = ITE_ADC_VCH3DATL; break;
     case 4U: hi = ITE_ADC_VCH4DATM; lo = ITE_ADC_VCH4DATL; break;
     case 5U: hi = ITE_ADC_VCH5DATM; lo = ITE_ADC_VCH5DATL; break;
-    case 6U: hi = ITE_ADC_VCH6DATM; lo = ITE_ADC_VCH6DATL; break;
     default: return 0U;
     }
 
@@ -136,13 +135,13 @@ void adc_hw_reset_pulse(void)
 /* --------------------------------------------------------------------------
  * adc_hw_chip_setup
  * Original: bank2:8015 (51B)
- * Applies silicon-specific ADC tuning for IT5570/IT858x revisions < 6.
+ * Applies silicon-specific ADC tuning for IT858x/IT82xx revisions <= 6.
  * -------------------------------------------------------------------------- */
-void adc_hw_chip_setup(void)
+void adc_hw_chip_setup(void) BANKED
 {
     uint8_t id = ITE_EC_CHIP_ID_HI;
 
-    if ((id == 0x85U || id == 0x82U) && (ITE_EC_CHIP_VER & 0x0fU) < 6U) {
+    if ((id == 0x85U || id == 0x82U) && (ITE_EC_CHIP_VER & 0x0fU) <= 6U) {
         ITE_ADC_CFG03 |= 0x07U;
         ITE_ADC_CFG32 |= 0x0eU;
     }
@@ -187,9 +186,8 @@ uint16_t adc_table_read_word(uint8_t idx)
  * Original: bank2:8129 (189B; absorbs bank2:8225, 8236)
  * Advances round-robin ADC channel initialization for enabled mask bits.
  * -------------------------------------------------------------------------- */
-void adc_post_enable_init(uint8_t arg) BANKED
+void adc_post_enable_init(void)
 {
-    g_adc_init_mask = arg;
     if ((ITE_ADC_ADCCFG & 0x01U) == 0U || g_adc_init_mask == 0U) {
         return;
     }
@@ -200,8 +198,8 @@ void adc_post_enable_init(uint8_t arg) BANKED
             if ((ITE_ADC_SCAN_MASK & bit) != 0U) {
                 const __code uint8_t *entry = g_adc_cfg_table +
                                               (uint16_t)g_adc_init_idx * 15U;
-                uint16_t datl_addr = (uint16_t)(((uint16_t)entry[1] << 8) | entry[2]);
-                uint16_t datm_addr = (uint16_t)(((uint16_t)entry[4] << 8) | entry[5]);
+                uint16_t datm_addr = (uint16_t)(((uint16_t)entry[1] << 8) | entry[2]);
+                uint16_t datl_addr = (uint16_t)(((uint16_t)entry[4] << 8) | entry[5]);
                 uint16_t sample = (uint16_t)(((uint16_t)XDATA_REG(uint8_t, datm_addr) << 8) |
                                              XDATA_REG(uint8_t, datl_addr));
                 s_adc_chan_val[g_adc_init_idx] = sample;
@@ -228,6 +226,7 @@ float adc_read_temp_channel(uint8_t channel)
     /* Non-ISR-reachable (main-only): keep locals in XRAM and split printf to shrink SSEG frame. */
     static __xdata uint16_t raw;
     static __xdata float raw_f;
+    static __xdata float norm;
     static __xdata float r_ntc;
     static __xdata float temp_k_inv;
     static __xdata float temp_k;
@@ -237,8 +236,9 @@ float adc_read_temp_channel(uint8_t channel)
     raw = adc_read_raw_channel(channel);
     g_adc_raw_cache = raw;
     raw_f = (float)raw;
-    /* Faithful to stock ec_fw.bin bank0:e81b..e849 (uses unnormalized raw_f). */
-    r_ntc = (24.0f * raw_f) / (1.0f - raw_f);
+    /* Faithful to stock ec_fw.bin bank0:e8f4 falling through into e900 (/ 1023.0f). */
+    norm = raw_f / 1023.0f;
+    r_ntc = (24.0f * norm) / (1.0f - norm);
     temp_k_inv = logf(r_ntc / 100.0f) / 4250.0f + (1.0f / 298.5f);
     temp_k = 1.0f / temp_k_inv;
     temp_c = temp_k - 273.5f;
@@ -310,6 +310,7 @@ uint16_t tsl_read_irdata(void)
 {
     (void)i2c_ch5_read_byte(0x97U, &g_tsl_ir_hi);
     (void)i2c_ch5_read_byte(0x96U, &g_tsl_ir_lo);
+    ec_log_printf(1U, FMT_TSL_IR, g_tsl_ir_hi, g_tsl_ir_lo);
     return (uint16_t)(((uint16_t)g_tsl_ir_hi << 8) | g_tsl_ir_lo);
 }
 
@@ -347,7 +348,7 @@ uint8_t tsl_init_sensor(void)
  * -------------------------------------------------------------------------- */
 void tsl_dump_regs_84_86(void)
 {
-    for (g_tsl_dump_reg = 0x84U; g_tsl_dump_reg < 0x87U; g_tsl_dump_reg++) {
+    for (g_tsl_dump_reg = 0x84U; g_tsl_dump_reg <= 0x87U; g_tsl_dump_reg++) {
         (void)i2c_ch5_read_byte(g_tsl_dump_reg, &g_tsl_dump_val);
     }
 }
@@ -367,7 +368,7 @@ uint8_t tsl_read_and_update(void)
         (void)i2c_ch5_write_byte(0x85U, 0x00U);
         (void)i2c_ch5_write_byte(0x86U, 0xffU);
         (void)i2c_ch5_write_byte(0x87U, 0xffU);
-    } else if (vis < 0x10U) {
+    } else if (vis <= 0x10U) {
         (void)i2c_ch5_write_byte(0x84U, 0x00U);
         (void)i2c_ch5_write_byte(0x85U, 0x00U);
         (void)i2c_ch5_write_byte(0x86U, 0x10U);
@@ -380,7 +381,7 @@ uint8_t tsl_read_and_update(void)
     }
 
     tsl_dump_regs_84_86();
-    pwm_set_duty_pct(0U, (vis >= 0x20U) ? 0U : 100U);
+    pwm_set_duty_pct(0U, (vis > 0x20U) ? 0U : 100U);
     return tsl_read_status();
 }
 

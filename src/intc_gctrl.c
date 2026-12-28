@@ -52,7 +52,7 @@ extern void ps2_ch1_isr_body(void) BANKED;
 extern void ps2_ch2_isr_body(void) BANKED;
 extern void ps2_ch3_isr_body(void) BANKED;
 extern void pmc2_intc_isr3_bit1_handler(void) BANKED;
-extern void adc_post_enable_init(uint8_t arg) BANKED;
+extern void adc_hw_chip_setup(void) BANKED;
 
 /* --- Forward declarations for local INTC/WUC handlers dispatched by isr_ext1_intc --- */
 void intc_isr0_bit4_handler(void);
@@ -629,8 +629,8 @@ void wuc13_bit6_handler(void)
  * MISCLASSIFIED ADC FUNCTIONS (mapped to intc_gctrl in subsystem_map.json)
  * Descriptor layout at g_adc_chan_desc_tbl (0x62df), stride 15 bytes:
  *   +0:  VCHxCTL  (3B Keil generic ptr: tag=0x01 XDATA, hi, lo)
- *   +3:  VCHxDATL (3B)
- *   +6:  VCHxDATM (3B)
+ *   +3:  VCHxDATM (3B)
+ *   +6:  VCHxDATL (3B)
  *   +9:  GPCRIx   (3B)
  *   +12: VCHx_CFG (3B CODE/XDATA ptr)
  * Outlined fragments BANK2::8200, 8203, 8210, 8235 are absorbed below.
@@ -670,7 +670,7 @@ void adc_channels_enable_mask(uint8_t mask)
         }
     }
 
-    adc_post_enable_init(g_adc_idx_scratch);
+    adc_hw_chip_setup();
 }
 
 /* --------------------------------------------------------------------------

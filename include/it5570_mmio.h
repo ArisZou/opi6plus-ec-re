@@ -149,8 +149,8 @@
 #define ITE_ADC_VCH7CTL          EXTMEM_REG(0x190b)
 #define ITE_ADC_ADCDLY           EXTMEM_REG(0x190d)
 #define ITE_ADC_ADCCLKP          EXTMEM_REG(0x190e)
-#define ITE_ADC_VCH0DATM         EXTMEM_REG(0x1918)
-#define ITE_ADC_VCH0DATL         EXTMEM_REG(0x1919)
+#define ITE_ADC_VCH0DATL         EXTMEM_REG(0x1918)
+#define ITE_ADC_VCH0DATM         EXTMEM_REG(0x1919)
 
 // WUC (Wake-Up Control, 0x1b00)
 #define ITE_WUC_WUEMR1           EXTMEM_REG(0x1b00)

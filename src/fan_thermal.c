@@ -23,6 +23,7 @@ extern void ec_backup_regs_sync(uint32_t code_value);
 extern void ite_etwd_watchdog_init(uint32_t timeout_ms);
 extern void ec_power_state_handler(void);
 extern void bat_poll_status_and_protect(void) BANKED;
+extern void bat_scm3218_als_poll(void);
 extern void wPM_reg(uint8_t reg_addr);
 extern uint8_t kbc_scancode_fifo_pop(void) BANKED;
 
@@ -433,7 +434,7 @@ void fan_pid_set_duty(void)
     int16_t scaled_err;
     int16_t err_mag;
     uint8_t duty = 0U;
-    int8_t prop_term = 0;
+    uint8_t prop_term = 0U;
 
     if (g_fan_pid_enable != 1U) {
         return;
@@ -441,7 +442,7 @@ void fan_pid_set_duty(void)
 
     cur_rpm = fan_read_tach_rpm();
     g_fan_measured_rpm_u32 = (uint32_t)cur_rpm;
-    if (g_fan_target_rpm == 0UL) {
+    if (g_fan_target_rpm == (uint32_t)cur_rpm) {
         return;
     }
 
@@ -452,25 +453,25 @@ void fan_pid_set_duty(void)
     }
 
     if (cur_rpm < FAN_RPM_MIN_CLAMP) {
-        prop_term = 0;
+        prop_term = 0U;
     } else {
         scaled_err = rpm_err / 100;
         err_mag = (scaled_err < 0) ? (int16_t)(-rpm_err) : rpm_err;
-        prop_term = (int8_t)((err_mag / 100) * 2);
+        prop_term = (uint8_t)((err_mag / 100) * 2);
     }
 
     duty = fan_get_pwm_duty();
-    if (g_fan_target_rpm >= (uint32_t)cur_rpm) {
+    if (g_fan_target_rpm > (uint32_t)cur_rpm) {
         duty = (duty >= 0xffU) ? 0xffU : (uint8_t)(duty + 1U);
         if (((int16_t)duty + (int16_t)prop_term) >= 255) {
             duty = 0xffU;
         } else {
-            duty = (uint8_t)(duty + (uint8_t)prop_term);
+            duty = (uint8_t)(duty + prop_term);
         }
     } else {
         duty = (duty == 0U) ? 0U : (uint8_t)(duty - 1U);
-        if (((int16_t)duty - (int16_t)prop_term) >= 0) {
-            duty = (uint8_t)(duty - (uint8_t)prop_term);
+        if (((int16_t)duty - (int16_t)prop_term) > 0) {
+            duty = (uint8_t)(duty - prop_term);
         }
     }
 
@@ -702,7 +703,7 @@ void fan_rpm_poll_tick(void)
     fan_control_update();
 
     if (g_fan_div12 == 4U) {
-        bat_poll_status_and_protect();
+        bat_scm3218_als_poll();
         wPM_reg(6U);
     } else if (g_fan_div12 == 5U) {
         rpm = fan_read_tach_rpm();
