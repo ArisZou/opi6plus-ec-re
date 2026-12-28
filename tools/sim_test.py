@@ -5025,6 +5025,455 @@ void main(void)
 }
 """
 
+
+# ---------------------------------------------------------------------------
+# Unit Test Suite 13: flash_smfi.c (BE buf ptr, FBC/size cfg, hdr fallback,
+#                     SCAR0 dispatch, SPI op sequences & board-ID updates)
+# ---------------------------------------------------------------------------
+
+TEST_FLASH_SMFI_C = r"""
+#include "sdcc_compat.h"
+#include "it5570_mmio.h"
+#include "ec_globals.h"
+#include "sim_harness.h"
+
+/* Production symbols under test from src/flash_smfi.c */
+extern void smfi_set_mode_flag(uint8_t mode);
+extern void smfi_tramp_rom_875f(uint16_t buf_addr, uint8_t a_hi, uint8_t a_mid);
+extern void smfi_tramp_prog_256(uint16_t buf_addr, uint8_t a_hi, uint8_t a_mid, uint8_t a_lo);
+extern void smfi_tramp_read_256(uint16_t buf_addr, uint8_t a_hi, uint8_t a_mid, uint8_t a_lo);
+extern void smfi_flash_write_enable(void);
+extern void smfi_flash_write_disable_wait(void);
+extern void smfi_flash_fast_read_256(void);
+extern void smfi_flash_program_one_byte(void);
+extern void smfi_ecind_read_buf(uint8_t addr_hi, uint8_t addr_mid, uint8_t addr_lo);
+extern void smfi_flash_checksum_range(void);
+extern void smfi_flash_sum_endpoints(void);
+extern void smfi_flash_verify_range(uint32_t start_addr);
+extern void smfi_rom_op_dispatch(uint8_t op);
+extern void smfi_ec_ram_map_init(void);
+extern void smfi_spi_bus_select_ext(void);
+extern void smfi_hram_window_init(void);
+extern void smfi_ec_mirror_arm(void);
+extern void smfi_ec_mirror_disarm(void);
+extern void smfi_spi_flash_update_wait(void);
+extern void smfi_set_fbc_mode(uint8_t mode);
+extern void smfi_set_flash_size_cfg(uint8_t mode);
+extern void smfi_sys_reg_init_tbl(void);
+extern uint8_t ext_flash_parse_fw_header(uint32_t start_addr);
+extern void ext_flash_find_mem_cfg(void);
+extern void ext_flash_update_board_id(uint8_t cur_id, uint8_t flash_id, uint8_t method);
+
+/* Mock spies for externs called by src/flash_smfi.c */
+static volatile __xdata uint8_t  m_setup_cnt;
+static volatile __xdata uint8_t  m_setup_bank_hi;
+static volatile __xdata uint16_t m_setup_fn_ptr;
+static volatile __xdata uint8_t  m_tramp_mode; /* 0=record only, 1=dispatch real op, 2=virtual ext flash */
+static volatile __xdata uint8_t  m_last_op;
+static volatile __xdata uint8_t  m_tramp_cnt;
+static volatile __xdata uint8_t  m_sel_handler_cnt;
+static volatile __xdata uint8_t  m_prep_cnt;
+static volatile __xdata uint8_t  m_enter_cnt;
+static volatile __xdata uint8_t  m_exit_cnt;
+static volatile __xdata uint8_t  m_boot_jump_cnt;
+
+/* Virtual external SPI flash model for ext_flash_* tests */
+static volatile __xdata uint8_t  m_vf_id_valid;
+static volatile __xdata uint8_t  m_vf_hdr_at_1m;
+static volatile __xdata uint8_t  m_vf_hdr_at_2m;
+static volatile __xdata uint8_t  m_vf_entry_cnt;
+static volatile __xdata uint8_t  m_vf_read_cnt;
+static volatile __xdata uint32_t m_vf_read_addrs[4];
+static volatile __xdata uint8_t  m_vf_prog_cnt;
+static volatile __xdata uint32_t m_vf_prog_addrs[4];
+static volatile __xdata uint8_t  m_vf_prog_vals[4];
+static volatile __xdata uint8_t  m_vf_cfg_bytes[4];
+
+void ec_log_printf(uint8_t enable, const char *fmt, ...)
+{
+    (void)enable;
+    (void)fmt;
+}
+
+void spi_rom_call_setup(uint8_t bank_hi, uint16_t fn_ptr)
+{
+    m_setup_cnt++;
+    m_setup_bank_hi = bank_hi;
+    m_setup_fn_ptr  = fn_ptr;
+}
+
+void spi_rom_call_tramp(uint8_t op)
+{
+    m_last_op = op;
+    m_tramp_cnt++;
+    if (m_tramp_mode == 1U) {
+        smfi_rom_op_dispatch(op);
+    } else if (m_tramp_mode == 2U) {
+        if (op == SPI_OP_READ_JEDEC_ID) {
+            if (m_vf_id_valid != 0U) {
+                g_smfi_flash_id[0] = 0xefU;
+                g_smfi_flash_id[1] = 0x40U;
+                g_smfi_flash_id[2] = 0x16U;
+                g_smfi_flash_id[3] = 0x00U;
+            } else {
+                g_smfi_flash_id[0] = 0x00U;
+                g_smfi_flash_id[1] = 0x00U;
+                g_smfi_flash_id[2] = 0x00U;
+                g_smfi_flash_id[3] = 0x00U;
+            }
+            g_smfi_jedec_mfr = g_smfi_flash_id[0];
+        } else if (op == SPI_OP_FAST_READ_256) {
+            uint32_t a = ((uint32_t)g_smfi_flash_addr[0] << 16) |
+                         ((uint32_t)g_smfi_flash_addr[1] << 8) |
+                          (uint32_t)g_smfi_flash_addr[2];
+            uint16_t dst = ((uint16_t)g_smfi_buf_ptr_hi << 8) | g_smfi_buf_ptr_lo;
+            uint8_t i;
+            if (m_vf_read_cnt < 4U) {
+                m_vf_read_addrs[m_vf_read_cnt] = a;
+            }
+            m_vf_read_cnt++;
+            for (i = 0U; i < 64U; i++) {
+                XDATA_REG(uint8_t, (uint16_t)(dst + i)) = 0xffU;
+            }
+            if ((a == 0x00100000UL && m_vf_hdr_at_1m != 0U) ||
+                (a == 0x00200000UL && m_vf_hdr_at_2m != 0U)) {
+                XDATA_REG(uint8_t, (uint16_t)(dst + 0U)) = 0xaaU;
+                XDATA_REG(uint8_t, (uint16_t)(dst + 1U)) = 0x55U;
+                XDATA_REG(uint8_t, (uint16_t)(dst + 2U)) = 0xaaU;
+                XDATA_REG(uint8_t, (uint16_t)(dst + 3U)) = 0x55U;
+                XDATA_REG(uint8_t, (uint16_t)(dst + 8U)) = m_vf_entry_cnt;
+                /* Put type 0x03 entry in the last slot (idx == entry_cnt) to test <= bound */
+                {
+                    uint16_t off = (uint16_t)m_vf_entry_cnt * 16U;
+                    XDATA_REG(uint8_t, (uint16_t)(dst + off + 0U)) = 0x03U;
+                    XDATA_REG(uint8_t, (uint16_t)(dst + off + 4U)) = 0x78U;
+                    XDATA_REG(uint8_t, (uint16_t)(dst + off + 5U)) = 0x56U;
+                    XDATA_REG(uint8_t, (uint16_t)(dst + off + 6U)) = 0x34U;
+                    XDATA_REG(uint8_t, (uint16_t)(dst + off + 7U)) = 0x00U;
+                }
+            } else if (a == 0x00345678UL) {
+                XDATA_REG(uint8_t, (uint16_t)(dst + 0U)) = m_vf_cfg_bytes[0];
+                XDATA_REG(uint8_t, (uint16_t)(dst + 1U)) = m_vf_cfg_bytes[1];
+                XDATA_REG(uint8_t, (uint16_t)(dst + 2U)) = m_vf_cfg_bytes[2];
+            }
+        } else if (op == SPI_OP_PROG_ONE_BYTE) {
+            uint32_t a = ((uint32_t)g_smfi_flash_addr[0] << 16) |
+                         ((uint32_t)g_smfi_flash_addr[1] << 8) |
+                          (uint32_t)g_smfi_flash_addr[2];
+            uint16_t src = ((uint16_t)g_smfi_buf_ptr_hi << 8) | g_smfi_buf_ptr_lo;
+            if (m_vf_prog_cnt < 4U) {
+                m_vf_prog_addrs[m_vf_prog_cnt] = a;
+                m_vf_prog_vals[m_vf_prog_cnt]  = XDATA_REG(uint8_t, src);
+            }
+            m_vf_prog_cnt++;
+        }
+    }
+}
+
+void spi_flash_select_rom_handler(void) { m_sel_handler_cnt++; }
+void spi_flash_prep_8874(uint8_t flag)  { (void)flag; m_prep_cnt++; }
+void spi_flash_enter_892e(void)         { m_enter_cnt++; }
+void spi_flash_exit_8936(void)          { m_exit_cnt++; }
+void flash_boot_jump_entry(void)        { m_boot_jump_cnt++; }
+
+static __xdata uint8_t m_ecind_dst[4];
+
+SFR_AT(SFR_TMOD, 0x89);
+SFR_AT(SFR_TL0,  0x8a);
+SFR_AT(SFR_TH0,  0x8c);
+SBIT_AT(SBIT_TR0, 0x8c);
+SBIT_AT(SBIT_TF0, 0x8d);
+SBIT_AT(SBIT_ET0, 0xa9);
+SBIT_AT(SBIT_EA,  0xaf);
+
+/* Timer 0 mock SPI flash SR responder: when ECINDAR1==0xfd and ECINDDR==0x05 (RDSR),
+ * replace ECINDDR with m_spi_sr_val (e.g. 0x00 WIP=0, or 0x02 WEL=1/WIP=0). */
+static volatile __xdata uint8_t m_spi_sr_val;
+static volatile __xdata uint8_t m_saw_ewsr;
+static volatile __xdata uint8_t m_saw_dbg5;
+
+void isr_timer0(void) INTERRUPT(1) USING_BANK(2)
+{
+    if (ITE_SMFI_ECINDAR1 == 0xfdU) {
+        if (ITE_SMFI_ECINDDR == 0x05U) {
+            ITE_SMFI_ECINDDR = m_spi_sr_val;
+        } else if (ITE_SMFI_ECINDDR == 0x50U) {
+            m_saw_ewsr = 1U;
+        }
+    }
+    if (g_flash_dbg_stage == 5U) {
+        m_saw_dbg5 = 1U;
+    }
+    SBIT_TF0 = 0;
+    SFR_TL0 = 0xf0U;
+}
+
+void main(void)
+{
+    uint8_t ok;
+
+    SFR_TMOD = 0x12U;
+    SFR_TH0  = 0xf8U;
+    SFR_TL0  = 0xf0U;
+    SBIT_ET0 = 1;
+    SBIT_EA  = 1;
+    SBIT_TR0 = 1;
+    m_spi_sr_val = 0x00U;
+
+    /* 1. smfi_set_mode_flag: 0 -> 0x4f (internal), non-zero -> 0x0f (external) */
+    smfi_set_mode_flag(0U);
+    sim_record(g_smfi_cmd_mode == 0x4fU, "smfi_set_mode_flag(0) -> 0x4f (internal)");
+    smfi_set_mode_flag(1U);
+    sim_record(g_smfi_cmd_mode == 0x0fU, "smfi_set_mode_flag(1) -> 0x0f (external)");
+    smfi_set_mode_flag(0x55U);
+    sim_record(g_smfi_cmd_mode == 0x0fU, "smfi_set_mode_flag(0x55) -> 0x0f (external)");
+
+    /* 2. Trampoline buffer pointer BE byte order (0x009b=HI, 0x009c=LO) & 24-bit addr */
+    m_tramp_mode = 0U;
+    m_sel_handler_cnt = 0U;
+    g_smfi_addr_lo_9129 = 0x77U;
+    smfi_tramp_rom_875f(0x8234U, 0x12U, 0x56U);
+    sim_record((g_smfi_buf_ptr_hi == 0x82U) && (g_smfi_buf_ptr_lo == 0x34U) &&
+               (g_smfi_flash_addr[0] == 0x12U) && (g_smfi_flash_addr[1] == 0x56U) &&
+               (g_smfi_flash_addr[2] == 0x77U) && (m_sel_handler_cnt == 1U),
+               "smfi_tramp_rom_875f stages BE buf_ptr {0x82,0x34}, addr {12,56,77}");
+
+    m_last_op = 0xffU;
+    smfi_tramp_prog_256(0x8205U, 0xaaU, 0xbbU, 0xccU);
+    sim_record((g_smfi_buf_ptr_hi == 0x82U) && (g_smfi_buf_ptr_lo == 0x05U) &&
+               (g_smfi_flash_addr[0] == 0xaaU) && (g_smfi_flash_addr[1] == 0xbbU) &&
+               (g_smfi_flash_addr[2] == 0xccU) && (m_last_op == SPI_OP_PROG_ONE_BYTE),
+               "smfi_tramp_prog_256 stages BE buf_ptr {0x82,0x05} & dispatches PROG_ONE_BYTE");
+
+    m_last_op = 0xffU;
+    smfi_tramp_read_256(0x8210U, 0x01U, 0x02U, 0x03U);
+    sim_record((g_smfi_buf_ptr_hi == 0x82U) && (g_smfi_buf_ptr_lo == 0x10U) &&
+               (g_smfi_flash_addr[0] == 0x01U) && (g_smfi_flash_addr[1] == 0x02U) &&
+               (g_smfi_flash_addr[2] == 0x03U) && (m_last_op == SPI_OP_FAST_READ_256),
+               "smfi_tramp_read_256 stages BE buf_ptr {0x82,0x10} & dispatches FAST_READ_256");
+
+    /* 3. End-to-end smfi_tramp_read_256 -> smfi_rom_op_dispatch -> smfi_flash_fast_read_256:
+     *    verifies reads land in 0x8200..0x82ff (NOT LE-swapped 0x0082!) & SCAR0 bank_hi==0x01 */
+    m_tramp_mode = 1U;
+    m_spi_sr_val = 0x00U;
+    m_setup_cnt = 0U; m_setup_bank_hi = 0U; m_setup_fn_ptr = 0U;
+    g_smfi_cmd_mode = 0x0fU;
+    XDATA_REG(uint8_t, 0x0082U) = 0xdeU; /* canary at swapped LE addr 0x0082 */
+    g_flash_page_buf[0]   = 0x77U;
+    g_flash_page_buf[255] = 0x77U;
+    smfi_tramp_read_256(0x8200U, 0x10U, 0x00U, 0x00U);
+    sim_record((m_setup_cnt == 1U) && (m_setup_bank_hi == 0x01U) && (m_setup_fn_ptr != 0U) &&
+               (g_flash_page_buf[0] == 0x00U) && (g_flash_page_buf[255] == 0x00U) &&
+               (XDATA_REG(uint8_t, 0x0082U) == 0xdeU) &&
+               (ITE_SMFI_ECINDAR3 == 0x00U) && (ITE_SMFI_ECINDAR2 == 0x00U),
+               "smfi_tramp_read_256 end-to-end: SCAR0 bank_hi=1, fills 0x8200..0x82ff, canary 0x0082 ok");
+
+    /* 4. End-to-end smfi_tramp_prog_256 -> smfi_flash_program_one_byte (1 byte only) */
+    g_flash_page_buf[0] = 0xc3U;
+    g_flash_page_buf[1] = 0x99U;
+    smfi_tramp_prog_256(0x8200U, 0x10U, 0x20U, 0x30U);
+    sim_record((g_smfi_loop_idx == 1U) && (g_smfi_buf_ptr_hi == 0x82U) &&
+               (g_smfi_buf_ptr_lo == 0x01U) && (ITE_SMFI_ECINDAR3 == 0x00U),
+               "smfi_flash_program_one_byte programs exactly 1 byte (idx=1, ptr_lo=1)");
+
+    /* 5. smfi_flash_write_enable (internal forces mfr=0xbf) & smfi_flash_write_disable_wait */
+    g_smfi_cmd_mode  = 0x4fU;
+    g_smfi_jedec_mfr = 0xefU;
+    m_spi_sr_val     = 0x02U; /* WIP=0, WEL=1 */
+    smfi_flash_write_enable();
+    sim_record((g_smfi_jedec_mfr == 0xbfU) && (ITE_SMFI_ECINDAR3 == 0x00U),
+               "smfi_flash_write_enable(0x4f) forces mfr=0xbf & completes WEL poll");
+
+    m_spi_sr_val = 0x00U; /* WIP=0, WEL=0 */
+    g_flash_dbg_stage = 4U;
+    smfi_flash_write_disable_wait();
+    sim_record((g_flash_dbg_stage == 8U) && (ITE_SMFI_ECINDAR3 == 0x00U) &&
+               (ITE_SMFI_ECINDAR2 == 0x00U),
+               "smfi_flash_write_disable_wait completes WIP/WEL polls -> stage 8, AR3/2=0");
+
+    /* Disable Timer 0 mock ISR for the remaining pure MMIO / virtual-flash tests */
+    SBIT_TR0 = 0;
+    SBIT_EA  = 0;
+
+    /* 6. smfi_set_fbc_mode (bank0:f223): mode 0->00, 1->10, 2->20, 3->30 */
+    ITE_SMFI_1031 = 0xc5U;
+    smfi_set_fbc_mode(0U);
+    ok = (ITE_SMFI_1031 == 0xc5U);
+    smfi_set_fbc_mode(1U);
+    ok &= (ITE_SMFI_1031 == 0xd5U);
+    smfi_set_fbc_mode(2U);
+    ok &= (ITE_SMFI_1031 == 0xe5U);
+    smfi_set_fbc_mode(3U);
+    ok &= (ITE_SMFI_1031 == 0xf5U);
+    smfi_set_fbc_mode(4U);
+    ok &= (ITE_SMFI_1031 == 0xc5U);
+    sim_record(ok, "smfi_set_fbc_mode: mode 0/1/2/3/4 -> bits[5:4] = 00/01/10/11/00");
+
+    /* 7. smfi_set_flash_size_cfg (bank0:f24f): mode 0->04, 1->0c, 2->14, 3->1c */
+    smfi_set_flash_size_cfg(0U);
+    ok = (ITE_SMFI_1039 == 0x04U);
+    smfi_set_flash_size_cfg(1U);
+    ok &= (ITE_SMFI_1039 == 0x0cU);
+    smfi_set_flash_size_cfg(2U);
+    ok &= (ITE_SMFI_1039 == 0x14U);
+    smfi_set_flash_size_cfg(3U);
+    ok &= (ITE_SMFI_1039 == 0x1cU);
+    smfi_set_flash_size_cfg(5U);
+    ok &= (ITE_SMFI_1039 == 0x04U);
+    sim_record(ok, "smfi_set_flash_size_cfg: mode 0/1/2/3/5 -> 0x04/0x0c/0x14/0x1c/0x04");
+
+    /* 8. ext_flash_parse_fw_header: fallback 0x00100000 -> 0x00200000 & <= entry_count */
+    m_tramp_mode = 2U;
+    g_ext_flash_hdr_addr = 0x00100000UL;
+    g_ext_flash_mem_cfg_addr = 0UL;
+    m_vf_hdr_at_1m = 0U;
+    m_vf_hdr_at_2m = 1U;
+    m_vf_entry_cnt = 2U;
+    m_vf_read_cnt  = 0U;
+    ok = ext_flash_parse_fw_header(g_ext_flash_hdr_addr);
+    sim_record((ok == 1U) && (m_vf_read_cnt == 2U) &&
+               (m_vf_read_addrs[0] == 0x00100000UL) && (m_vf_read_addrs[1] == 0x00200000UL) &&
+               (g_ext_flash_mem_cfg_addr == 0x00345678UL),
+               "ext_flash_parse_fw_header falls back 0x100000->0x200000 & parses entry 2");
+
+    /* Both primary & backup invalid: must terminate after 2 reads (no infinite loop!) */
+    m_vf_hdr_at_1m = 0U;
+    m_vf_hdr_at_2m = 0U;
+    m_vf_read_cnt  = 0U;
+    ok = ext_flash_parse_fw_header(g_ext_flash_hdr_addr);
+    sim_record((ok == 0U) && (m_vf_read_cnt == 2U) &&
+               (m_vf_read_addrs[0] == 0x00100000UL) && (m_vf_read_addrs[1] == 0x00200000UL),
+               "ext_flash_parse_fw_header returns 0 after 2 reads when both headers invalid");
+
+    /* Primary valid with entry_count=1: tests idx <= entry_count boundary */
+    m_vf_hdr_at_1m = 1U;
+    m_vf_entry_cnt = 1U;
+    m_vf_read_cnt  = 0U;
+    g_ext_flash_mem_cfg_addr = 0UL;
+    ok = ext_flash_parse_fw_header(g_ext_flash_hdr_addr);
+    sim_record((ok == 1U) && (m_vf_read_cnt == 1U) && (g_ext_flash_mem_cfg_addr == 0x00345678UL),
+               "ext_flash_parse_fw_header primary valid & entry_count=1 boundary");
+
+    /* 9. ext_flash_find_mem_cfg & ext_flash_update_board_id */
+    m_vf_id_valid = 1U;
+    m_vf_hdr_at_1m = 1U;
+    m_vf_entry_cnt = 1U;
+    m_vf_cfg_bytes[0] = 0x02U; /* method */
+    m_vf_cfg_bytes[1] = 0x04U; /* board_id_in_flash */
+    m_vf_cfg_bytes[2] = 0xffU; /* warning area */
+    ITE_GPIO_GPDRJ = 0x20U;
+    g_mem_cfg_found = 0U;
+    g_board_id_in_flash = 0U;
+    g_board_id_method = 0U;
+    ext_flash_find_mem_cfg();
+    sim_record(((ITE_GPIO_GPDRJ & 0x20U) == 0U) && (g_mem_cfg_found == 1U) &&
+               (g_board_id_in_flash == 0x04U) && (g_board_id_method == 0x02U),
+               "ext_flash_find_mem_cfg clears GPDRJ.5 & populates board_id/method/found");
+
+    /* Blank flash (0xff, 0xff) -> writes method=0x02 at +0 and cur_id at +1 */
+    m_vf_prog_cnt = 0U; m_prep_cnt = 0U; m_enter_cnt = 0U; m_exit_cnt = 0U;
+    g_board_id_dbg_stage = 0U; g_flash_dbg_stage = 0U;
+    ext_flash_update_board_id(0x05U, 0xffU, 0xffU);
+    sim_record((m_vf_prog_cnt == 2U) &&
+               (m_vf_prog_addrs[0] == 0x00345678UL) && (m_vf_prog_vals[0] == 0x02U) &&
+               (m_vf_prog_addrs[1] == 0x00345679UL) && (m_vf_prog_vals[1] == 0x05U) &&
+               (g_board_id_dbg_stage == 0xe5U) && (g_flash_dbg_stage == 9U) &&
+               (m_prep_cnt == 2U) && (m_enter_cnt == 2U) && (m_exit_cnt == 2U),
+               "ext_flash_update_board_id(0x05,0xff,0xff) writes 0x02@+0, 0x05@+1, stage=0xe5");
+
+    /* Unexpected flash ID -> writes cur_id at +2 (warning area) */
+    m_vf_prog_cnt = 0U;
+    ext_flash_update_board_id(0x05U, 0x03U, 0x02U);
+    sim_record((m_vf_prog_cnt == 1U) &&
+               (m_vf_prog_addrs[0] == 0x0034567aUL) && (m_vf_prog_vals[0] == 0x05U) &&
+               (g_board_id_dbg_stage == 0xe7U),
+               "ext_flash_update_board_id(0x05,0x03,0x02) writes 0x05@+2, stage=0xe7");
+
+    /* Matching ID -> no program ops */
+    m_vf_prog_cnt = 0U;
+    ext_flash_update_board_id(0x05U, 0x05U, 0x02U);
+    sim_record(m_vf_prog_cnt == 0U, "ext_flash_update_board_id matching ID skips programming");
+
+    /* Missing flash -> sets stage 0xe2 */
+    m_vf_id_valid = 0U;
+    ext_flash_update_board_id(0x05U, 0xffU, 0xffU);
+    sim_record(g_board_id_dbg_stage == 0xe2U,
+               "ext_flash_update_board_id missing flash sets stage=0xe2");
+
+    /* 10. smfi_ecind_read_buf: invalid mode guard + 24-bit carry + register restore */
+    ITE_SMFI_ECINDAR3 = 0x55U;
+    ITE_SMFI_FLHCTRL3 = 0x03U;
+    g_ecind_mode = 2U;
+    g_ecind_len  = 2U;
+    g_ecind_dst_addr = (uint16_t)m_ecind_dst;
+    smfi_ecind_read_buf(0x00U, 0xffU, 0xfeU);
+    sim_record((ITE_SMFI_ECINDAR3 == 0x55U) && (ITE_SMFI_FLHCTRL3 == 0x03U) && (g_ecind_len == 2U),
+               "smfi_ecind_read_buf mode=2 returns early without touching regs");
+
+    g_ecind_mode = 1U;
+    g_ecind_len  = 3U;
+    g_ecind_dst_addr = (uint16_t)m_ecind_dst;
+    ITE_SMFI_ECINDDR = 0x42U;
+    smfi_ecind_read_buf(0x00U, 0xffU, 0xfeU);
+    sim_record((g_ecind_len == 0U) && (m_ecind_dst[0] == 0x42U) && (m_ecind_dst[2] == 0x42U) &&
+               (ITE_SMFI_ECINDAR2 == 0x01U) && (ITE_SMFI_ECINDAR1 == 0x00U) &&
+               (ITE_SMFI_ECINDAR0 == 0x00U) &&
+               (ITE_SMFI_ECINDAR3 == 0x55U) && (ITE_SMFI_FLHCTRL3 == 0x03U),
+               "smfi_ecind_read_buf 24-bit carry 0x00fffe->0x010000 & restores AR3/FLHCTRL3");
+
+    /* 11. smfi_flash_checksum_range & smfi_flash_sum_endpoints (incl. vendor quirks) */
+    g_smfi_cmd_mode = 0x4fU;
+    g_flash_arg_end  = 0x00000002UL;
+    g_flash_arg_mode = 0U;
+    m_tramp_mode = 1U;
+    ITE_SMFI_ECINDDR = 0x05U;
+    smfi_flash_verify_range(0x00000000UL); /* 3 bytes of 0x05 -> sum=15 -> two's comp 0xfff1 */
+    sim_record((g_flash_checksum == 0xfff1U) && (g_flash_range_ar3 == 0x40U) &&
+               (ITE_SMFI_ECINDAR3 == 0x00U),
+               "smfi_flash_verify_range/checksum_range: 3*0x05 -> 0xfff1, quirk AR3->0x9148");
+
+    ITE_SMFI_ECINDDR = 0x12U;
+    smfi_flash_sum_endpoints();
+    sim_record((g_flash_endpoint_sum == 0x1212U) && (ITE_SMFI_ECINDAR3 == 0x00U),
+               "smfi_flash_sum_endpoints packs (end<<8)+start = 0x1212 & clears AR3");
+
+    /* 12. HRAM init, mirror arm/disarm, bus select ext, update wait (non-0x18) & sys init tbl */
+    ITE_SMFI_1051 = 0x00U; ITE_SMFI_1020 = 0x00U;
+    smfi_hram_window_init();
+    sim_record((ITE_SMFI_104f == 0x01U) && (ITE_SMFI_1050 == 0x80U) &&
+               (ITE_SMFI_1051 == 0x47U) && ((ITE_SMFI_1020 & 0x04U) != 0U),
+               "smfi_hram_window_init configures 104f/1050/1051/1020");
+
+    ITE_GCTRL_SPCTRL2 = 0x00U;
+    smfi_ec_mirror_arm();
+    ok = (ITE_GPIO_GPCRH3 == 0x00U) && (ITE_GPIO_GPCRH6 == 0x00U) &&
+         (ITE_SMFI_1058 == 0x00U) && (ITE_SMFI_103a == 0x10U) && (ITE_SMFI_1036 == 0x10U);
+    smfi_ec_mirror_disarm();
+    ok &= (ITE_SMFI_1036 == 0x00U) && (ITE_GPIO_GPCRH3 == 0x80U) &&
+          (ITE_GPIO_GPCRH6 == 0x80U) && ((ITE_GCTRL_SPCTRL2 & 0x01U) != 0U);
+    sim_record(ok, "smfi_ec_mirror_arm/disarm sets GPCRH3..6, 1036/103a/1058 & SPCTRL2.0");
+
+    ITE_SMFI_FLHCTRL3 = 0x00U; ITE_GPIO_GPDRJ = 0x00U; ITE_GPIO_GPDRE = 0x04U;
+    smfi_spi_bus_select_ext();
+    sim_record((ITE_SMFI_FLHCTRL3 == 0x01U) && (ITE_GPIO_GPDRJ == 0x20U) && (ITE_GPIO_GPDRE == 0x00U),
+               "smfi_spi_bus_select_ext sets FLHCTRL3.0, GPDRJ.5, clears GPDRE.2");
+
+    ITE_SMFI_1057 = 0x00U; ITE_INTC_ISR7 = 0x00U; ITE_INTC_IER7 = 0x01U; ITE_SMFI_1058 = 0x00U;
+    smfi_spi_flash_update_wait();
+    sim_record((ITE_INTC_ISR7 == 0x08U) && (ITE_SMFI_1058 == 0x0fU) && (ITE_INTC_IER7 == 0x09U),
+               "smfi_spi_flash_update_wait(1057!=0x18): W1C ISR7=0x08, 1058=0x0f, IER7|=0x08");
+
+    ITE_SMFI_1032 = 0x0fU;
+    smfi_sys_reg_init_tbl();
+    sim_record((XDATA_REG(uint8_t, 0x1007U) == 0x1fU) &&
+               (XDATA_REG(uint8_t, 0x1d05U) == 0x04U) &&
+               (ITE_SMFI_1032 == 0x07U),
+               "smfi_sys_reg_init_tbl applies 18 ROM init records & clears 1032.3");
+
+    sim_done();
+}
+"""
+
 def compile_rel(src_c: Path, out_rel: Path, extra_inc: Path, use_banked: bool = False) -> None:
     cflags = [f for f in SDCC_UNIT_CFLAGS if not (use_banked and f == "-DBANKED=")]
     cmd = [SDCC_BIN, *cflags, f"-I{extra_inc}", "-c", str(src_c), "-o", str(out_rel)]
@@ -5277,6 +5726,16 @@ def main() -> int:
             TEST_SMBUS_I2C_C,
             [ROOT_DIR / "src" / "smbus_i2c.c"],
             [ec_globals_rel, ec_rom_tables_rel],
+            None,
+            None,
+            False,
+        ),
+        (
+            "flash_smfi",
+            "flash_smfi.c BE buf_ptr, FBC/size cfg, hdr fallback & SMFI ops",
+            TEST_FLASH_SMFI_C,
+            [ROOT_DIR / "src" / "flash_smfi.c"],
+            [ec_globals_rel],
             None,
             None,
             False,
