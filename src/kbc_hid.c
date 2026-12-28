@@ -104,7 +104,7 @@ static const __code uint8_t g_kbs_ext_scancode_tbl[32] = {
     0x94U, 0x9fU, 0x96U, 0x9eU, 0x97U, 0x9dU, 0x95U, 0x9cU, 0x76U, 0xdcU, 0xbeU, 0xbeU, 0xc4U, 0xc4U, 0xc5U, 0xc5U
 };
 
-static const __code uint8_t g_kbs_action_idx_tbl[156] = {
+static const __code uint8_t g_kbs_action_idx_tbl[194] = {
     0x83U, 0x00U, 0x5aU, 0x01U, 0x1fU, 0x01U, 0x27U, 0x01U, 0x2fU, 0x01U, 0x37U, 0x01U, 0x3fU, 0x01U, 0x5eU, 0x01U,
     0x02U, 0x05U, 0x04U, 0x05U, 0x08U, 0x05U, 0x08U, 0x06U, 0x10U, 0x05U, 0x10U, 0x06U, 0x40U, 0x05U, 0x20U, 0x05U,
     0x00U, 0x00U, 0x00U, 0x04U, 0x01U, 0x04U, 0x84U, 0x00U, 0x6cU, 0x01U, 0x69U, 0x01U, 0x7dU, 0x01U, 0x7aU, 0x01U,
@@ -114,7 +114,10 @@ static const __code uint8_t g_kbs_action_idx_tbl[156] = {
     0x6cU, 0x00U, 0x75U, 0x00U, 0x7dU, 0x00U, 0x7cU, 0x00U, 0x6bU, 0x00U, 0x73U, 0x00U, 0x74U, 0x00U, 0x7bU, 0x00U,
     0x69U, 0x00U, 0x72U, 0x00U, 0x7aU, 0x00U, 0x79U, 0x00U, 0x70U, 0x00U, 0x71U, 0x00U, 0x4aU, 0x01U, 0x00U, 0x00U,
     0x71U, 0x01U, 0x84U, 0x00U, 0x70U, 0x01U, 0x7cU, 0x01U, 0x41U, 0x01U, 0x49U, 0x01U, 0x00U, 0x00U, 0x00U, 0x00U,
-    0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U
+    0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U,
+    0x11U, 0x07U, 0x10U, 0x07U, 0x00U, 0x07U, 0x01U, 0x07U, 0x02U, 0x07U, 0x03U, 0x07U, 0x04U, 0x07U, 0x05U, 0x07U,
+    0x06U, 0x07U, 0x07U, 0x07U, 0x08U, 0x07U, 0x09U, 0x07U, 0x0aU, 0x07U, 0x0bU, 0x07U, 0x0cU, 0x07U, 0x0dU, 0x07U,
+    0x0eU, 0x07U, 0x0fU, 0x07U, 0x10U, 0x07U
 };
 
 static const __code uint8_t KBS_TYPEMATIC_RATE_LUT[32] = {
@@ -141,6 +144,7 @@ extern void pwm_set_duty_pct(uint8_t channel, uint8_t duty_pct) BANKED; /* bank2
 extern void flash_boot_jump_entry(void);             /* warm-boot entry in ec_main.c */
 
 void kbs_select_ext_row(uint8_t row);
+void kbs_send_ext_shift_key(uint8_t code, uint8_t event);
 static void kbs_commit_ext_key_event(void);
 
 /* --- 8051 Timer1 SFR/SBIT definitions for kbc_timer1_hw_arm --- */
@@ -159,6 +163,8 @@ SBIT_AT(SBIT_TF1, 0x8f);
 #define KBC_STATUS_FLAG_96AA      XDATA_REG(uint8_t, 0x96aa)
 #define KBC_KEY_CODE_24           XDATA_REG(uint8_t, 0x0024)
 #define KBC_KEY_CODE_25           XDATA_REG(uint8_t, 0x0025)
+#define KBC_AUX_BUF_HEAD_4B       XDATA_REG(uint8_t, 0x004b)
+#define KBC_AUX_BUF_TAIL_4C       XDATA_REG(uint8_t, 0x004c)
 #define KBC_GPF4_STATUS_REG       XDATA_REG(uint8_t, 0x1606)
 #define KBC_KSO_SCAN_200B         XDATA_REG(uint8_t, 0x200b)
 #define KBS_EXT_ACTION_ARG_A5     XDATA_REG(uint8_t, 0x96a5)
@@ -201,10 +207,10 @@ void kbs_scan_prep_8ff3(void)
     KBC_KSO_SCAN_200B = 0U;
 }
 
-/* Original: bank0:9e6d (2B) — returns current column index in IRAM 0x4d */
+/* Original: bank0:9e6d (2B, falls into 9e6f) — returns 3-bit column index from IRAM 0x4d */
 uint8_t kbs_get_col_idx_9e6d(void)
 {
-    return g_kbs_row_col_curr;
+    return (uint8_t)(g_kbs_row_col_curr & 0x07U);
 }
 
 /* Original: bank0:9e79 (11B) — drives KSO high (0xffff) at 0x1d00..0x1d01 */
@@ -239,7 +245,7 @@ uint8_t kbc_read_status_byte(void) BANKED
     return 0U;
 }
 
-/* Original: bank0:930f (95B) — updates lock/modifier LED state on ext key */
+/* Original: bank0:930f (95B; absorbs bank0:936e) — emits Right-Alt/Ctrl E0 key and updates modifier state */
 void kbs_ext_action_930f(uint8_t arg, uint8_t evt)
 {
     KBS_EXT_ACTION_ARG_A5 = arg;
@@ -247,6 +253,7 @@ void kbs_ext_action_930f(uint8_t arg, uint8_t evt)
 
     if (evt == 0U || evt == 1U) {
         if ((arg & 0x08U) != 0U) {
+            kbs_send_ext_shift_key(0x11U, evt);
             if (evt == 1U) {
                 KBS_LED_STATUS_92 &= (uint8_t)~0x40U;
             } else {
@@ -254,6 +261,7 @@ void kbs_ext_action_930f(uint8_t arg, uint8_t evt)
             }
         }
         if ((arg & 0x10U) != 0U) {
+            kbs_send_ext_shift_key(0x14U, evt);
             if (evt == 1U) {
                 KBS_LED_STATUS_92 &= (uint8_t)~0x10U;
             } else {
@@ -288,9 +296,9 @@ void kbs_ext_debounce_step(void)
     state = g_kbs_ext_scan_state;
     if (((hit != 0U) && ((state & 0x02U) == 0U)) ||
         ((hit == 0U) && ((state & 0x02U) != 0U))) {
-        state &= (uint8_t)~0x10U;
-    } else {
         state |= 0x10U;
+    } else {
+        state &= (uint8_t)~0x10U;
     }
     g_kbs_ext_scan_state = state;
 
@@ -490,7 +498,7 @@ void kbs_clear_kso_idle(void)
 {
     ITE_KBS_KSOL = 0U;
     ITE_KBS_KSOH1 = 0U;
-    if (g_kbs_key_released != 0U) {
+    if ((g_intc_override_byte & 0x02U) != 0U) {
         ITE_KBS_KSOH2 = 0U;
     }
 }
@@ -504,7 +512,7 @@ void kbs_clear_kso_and_enable_irq(void)
 {
     ITE_KBS_KSOL = 0U;
     ITE_KBS_KSOH1 = 0U;
-    if (g_kbs_key_released != 0U) {
+    if ((g_intc_override_byte & 0x02U) != 0U) {
         ITE_KBS_KSOH2 = 0U;
     }
     ITE_INTC_IER1 |= 0x08U;
@@ -525,7 +533,7 @@ void kbs_select_row(uint8_t row)
         ITE_KBS_KSOL = 0xffU;
         ITE_KBS_KSOH1 = (uint8_t)~(1U << (row - 8U));
     }
-    if (g_kbs_key_released != 0U) {
+    if ((g_intc_override_byte & 0x02U) != 0U) {
         ITE_KBS_KSOH2 = 0xffU;
     }
 }
@@ -759,7 +767,7 @@ void kbs_log_key_event(void)
     uint8_t evt = g_kbs_evt_type_arg;
     uint8_t tbl_idx;
     uint8_t key_code;
-    const char __code *evt_str;
+    const char *evt_str;
 
     if ((g_kbs_cap_mode & 0x40U) != 0U) {
         if (g_kbs_cap_status == 0xffU && evt == KBS_KEY_EVT_MAKE) {
@@ -839,9 +847,12 @@ static void kbs_key_repeat_std(void)
         return;
     }
 
-    if (((g_kbc_fifo_save >> 4) & 0x0fU) != 0U) {
-        g_kbc_fifo_save = (uint8_t)((((g_kbc_fifo_save >> 4) - 1U) << 4) | (g_kbc_fifo_save & 0x0fU));
-        return;
+    {
+        uint8_t prescale = (uint8_t)((((g_kbc_fifo_save >> 4) & 0x0fU) - 1U) & 0x0fU);
+        g_kbc_fifo_save = (uint8_t)((prescale << 4) | (g_kbc_fifo_save & 0x0fU));
+        if (prescale != 0U) {
+            return;
+        }
     }
 
     g_kbc_fifo_save = (uint8_t)((g_kbc_fifo_save & 0x0fU) | 0x20U);
@@ -872,10 +883,12 @@ static void kbs_key_repeat_ext(void)
         return;
     }
 
-    if (((g_kbs_ext_scan_ctrl >> 4) & 0x0fU) != 0U) {
-        g_kbs_ext_scan_ctrl = (uint8_t)((((g_kbs_ext_scan_ctrl >> 4) - 1U) << 4) |
-                                        (g_kbs_ext_scan_ctrl & 0x0fU));
-        return;
+    {
+        uint8_t prescale = (uint8_t)((((g_kbs_ext_scan_ctrl >> 4) & 0x0fU) - 1U) & 0x0fU);
+        g_kbs_ext_scan_ctrl = (uint8_t)((prescale << 4) | (g_kbs_ext_scan_ctrl & 0x0fU));
+        if (prescale != 0U) {
+            return;
+        }
     }
 
     g_kbs_ext_scan_ctrl = (uint8_t)((g_kbs_ext_scan_ctrl & 0x0fU) | 0x20U);
@@ -935,6 +948,8 @@ static uint8_t kbs_scan_std_rows(void)
     if (kbc_scancode_fifo_almost_full() != 0U) {
         return 1U;
     }
+
+    g_kbs_row_active &= (uint8_t)~0x70U;
 
     if (g_kbs_row_col_last != 0U) {
         g_kbs_evt_code_arg = g_kbs_row_col_last;
@@ -1058,14 +1073,15 @@ void kbc_timer_tick_handler(void) BANKED
         g_hid_mode_flags |= 0x10U;
     }
 
-    if (g_kbs_key_released != 0U) {
-        any_active = (uint8_t)(kbs_scan_ext_rows() | kbs_scan_std_rows());
+    if ((g_intc_override_byte & 0x02U) != 0U) {
+        any_active = kbs_scan_ext_rows();
+        any_active |= kbs_scan_std_rows();
     } else {
         any_active = kbs_scan_std_rows();
     }
 
     if (any_active != 0U) {
-        if (g_hid_timeout_cnt == 0U) {
+        if (g_hid_timeout_cnt != 0U) {
             g_hid_timeout_cnt = 0x96U;
         }
     } else {
@@ -1078,11 +1094,6 @@ void kbc_timer_tick_handler(void) BANKED
 
     if ((g_tmr1_ctrl_flags & 0x10U) == 0U && kbc_has_pending_scancode() != 0U) {
         kbc_schedule_timer1_reload();
-    }
-
-    /* Reference kept for static completeness of bank0:9cb4 ext commit path */
-    if (g_kbs_ext_loop_flag == 0xffU) {
-        kbs_commit_ext_key_event();
     }
 }
 
@@ -1117,8 +1128,8 @@ uint8_t kbs_key_state_bitmap_update(uint8_t key_code, uint8_t event)
         if ((g_kbs_mod_state & 0x40U) != 0U && event == KBS_KEY_EVT_MAKE) {
             g_kbs_fn_bitmap[byte_idx] |= bit_mask;
         }
-        if ((g_kbs_mod_state & 0x40U) == 0U &&
-            (g_kbs_fn_bitmap[byte_idx] & bit_mask) != 0U) {
+        if (((g_kbs_mod_state & 0x40U) != 0U) ||
+            ((g_kbs_fn_bitmap[byte_idx] & bit_mask) != 0U)) {
             result = 1U;
         }
     }
@@ -1348,10 +1359,9 @@ void kbs_send_mod_key_b(uint8_t code, uint8_t event)
  * kbs_send_key_0x85
  * Original: BANK0::9215 (17 bytes)
  */
-void kbs_send_key_0x85(uint8_t unused, uint8_t event)
+void kbs_send_key_0x85(uint8_t code, uint8_t event)
 {
-    (void)unused;
-    if (event == KBS_KEY_EVT_MAKE || event == KBS_KEY_EVT_BREAK) {
+    if (code == 0U || code == 1U) {
         kbs_send_std_key(0x85U, event);
     }
 }
@@ -1606,7 +1616,7 @@ void kbc_periodic_poll(void) BANKED
     uint8_t tail = (uint8_t)((g_kbc_fifo_idx >> 4) & 0x0fU);
     uint8_t head = (uint8_t)(g_kbc_fifo_idx & 0x0fU);
 
-    if (((g_kbc_fifo_save & 0x0fU) != (g_kbs_row_active & 0x0fU)) || (tail != head)) {
+    if ((KBC_AUX_BUF_HEAD_4B != KBC_AUX_BUF_TAIL_4C) || (tail != head)) {
         kbc_schedule_timer1_reload();
     }
 
@@ -1887,21 +1897,35 @@ void kbc_host_irq_poll(void)
     }
 
     for (;;) {
+        uint8_t is_cmd;
+
         if (g_kbc_boot_port_sel == 0x64U) {
             if ((ITE_KBC_KBHISR & 0x02U) == 0U) {
                 continue;
             }
+            is_cmd = (uint8_t)(ITE_KBC_KBHISR & 0x08U);
             g_pmc_flash_cmd = ITE_KBC_KBHIDIR;
+            if (is_cmd == 0U) {
+                continue;
+            }
         } else if (g_kbc_boot_port_sel == 0x66U) {
             if ((ITE_PMC_PM1STS & 0x02U) == 0U) {
                 continue;
             }
+            is_cmd = (uint8_t)(ITE_PMC_PM1STS & 0x08U);
             g_pmc_flash_cmd = ITE_PMC_PM1DI;
+            if (is_cmd == 0U) {
+                continue;
+            }
         } else if (g_kbc_boot_port_sel == 0x6cU) {
             if ((ITE_PMC_PM2STS & 0x02U) == 0U) {
                 continue;
             }
+            is_cmd = (uint8_t)(ITE_PMC_PM2STS & 0x08U);
             g_pmc_flash_cmd = ITE_PMC_PM2DI;
+            if (is_cmd == 0U) {
+                continue;
+            }
         }
 
         if (g_pmc_flash_cmd == 0x55U) {
