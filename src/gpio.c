@@ -183,6 +183,36 @@ extern void kbc_clear_buf_e0(void);
 extern uint8_t i2c_master_cmd_xfer(uint8_t ch, uint8_t mode, uint8_t slave_addr) BANKED;
 
 /* --- BANK1 pure-data ROM tables (charger init & WUC descriptors) --- */
+static const __code charger_init_step_t s_chg_sec_init_tbl[15] = {
+    { 0x0cU, 0xfeU, 0x85U, 0x92U },
+    { 0x0cU, 0xffU, 0x85U, 0x94U },
+    { 0x8cU, 0x12U, 0x83U, 0x80U },
+    { 0x8cU, 0x15U, 0x83U, 0x90U },
+    { 0x8cU, 0x3fU, 0x83U, 0x8cU },
+    { 0x8cU, 0x14U, 0x83U, 0x8eU },
+    { 0x0cU, 0xfeU, 0x85U, 0x92U },
+    { 0x0cU, 0xffU, 0x85U, 0x94U },
+    { 0x8cU, 0x3bU, 0x83U, 0x82U },
+    { 0x8cU, 0x38U, 0x83U, 0x84U },
+    { 0x8cU, 0x37U, 0x83U, 0x86U },
+    { 0x8cU, 0x3cU, 0x83U, 0x88U },
+    { 0x8cU, 0x3dU, 0x83U, 0x8aU },
+    { 0x0cU, 0x3aU, 0x85U, 0x96U },
+    { 0x0cU, 0x39U, 0x85U, 0x98U }
+};
+
+static const __code charger_init_step_t s_chg_sec_poll_tbl[9] = {
+    { 0x8cU, 0x12U, 0x83U, 0x80U },
+    { 0x8cU, 0x15U, 0x83U, 0x90U },
+    { 0x8cU, 0x3fU, 0x83U, 0x8cU },
+    { 0x8cU, 0x14U, 0x83U, 0x8eU },
+    { 0x0cU, 0x12U, 0x85U, 0x9aU },
+    { 0x0cU, 0x3fU, 0x85U, 0x9cU },
+    { 0x0cU, 0x14U, 0x85U, 0x9eU },
+    { 0x0cU, 0x15U, 0x85U, 0xa0U },
+    { 0x0cU, 0x3aU, 0x85U, 0x96U }
+};
+
 static const __code charger_init_step_t g_charger_init_a_tbl[24] = {
     { 0x0cU, 0x0dU, 0x85U, 0x0eU },
     { 0x0cU, 0x00U, 0x85U, 0x00U },
@@ -435,6 +465,11 @@ void pwr_seq_step_d744(void)
     ITE_GPIO_GPDRJ &= (uint8_t)~0x10U;
 }
 
+static uint16_t be_addr_u16(uint8_t hi, uint8_t lo)
+{
+    return (uint16_t)(((uint16_t)hi << 8) | lo);
+}
+
 /* --------------------------------------------------------------------------
  * charger_secondary_poll
  * Original: bank0:a3dc (149B)
@@ -443,34 +478,42 @@ void pwr_seq_step_d744(void)
 void charger_secondary_poll(void)
 {
     uint8_t state = XDATA_REG(uint8_t, 0x8480);
-    uint8_t cnt = XDATA_REG(uint8_t, 0x8481);
+    uint8_t cnt;
+    const __code charger_init_step_t *step;
 
     if ((state & 0x01U) == 0U) {
+        g_charger_mode_reg = 0U;
+        cnt = XDATA_REG(uint8_t, 0x8481);
         if (cnt >= 15U) {
+            cnt = 0U;
             XDATA_REG(uint8_t, 0x8481) = 0U;
-            state |= 0x01U;
-            XDATA_REG(uint8_t, 0x8480) = state;
+            XDATA_REG(uint8_t, 0x8480) = (uint8_t)(state | 0x01U);
             if (XDATA_REG(uint16_t, 0x8594) == 0U) {
                 XDATA_REG(uint8_t, 0x8480) = 0U;
                 return;
             }
         }
-        g_i2c_xfer_hdr_byte = 0x12U;
-        g_i2c_xfer_data_hi = 0x3aU;
-        g_i2c_xfer_data_lo = 0x12U;
+        step = &s_chg_sec_init_tbl[cnt];
     } else {
+        cnt = XDATA_REG(uint8_t, 0x8481);
         if (cnt >= 9U) {
+            cnt = 0U;
             XDATA_REG(uint8_t, 0x8481) = 0U;
             XDATA_REG(uint8_t, 0x8480) = (uint8_t)(state | 0x02U);
         }
-        g_i2c_xfer_hdr_byte = 0x4eU;
-        g_i2c_xfer_data_hi = 0x3aU;
-        g_i2c_xfer_data_lo = 0x4eU;
+        step = &s_chg_sec_poll_tbl[cnt];
     }
-    g_i2c_xfer_pad = 0U;
 
-    (void)i2c_master_cmd_xfer(CHARGER_I2C_CH, 0x04U, CHARGER_I2C_ADDR_W);
-    XDATA_REG(uint8_t, 0x8481) = (uint8_t)(XDATA_REG(uint8_t, 0x8481) + 1U);
+    g_chg_cmd_byte      = step->reg_cmd;
+    g_chg_cmd_sub       = step->sub_idx;
+    g_chg_cmd_word      = be_addr_u16(step->dst_hi, step->dst_lo);
+    g_i2c_xfer_hdr_byte = step->sub_idx;
+    g_i2c_xfer_data_hi  = step->dst_hi;
+    g_i2c_xfer_data_lo  = step->dst_lo;
+    g_i2c_xfer_pad      = 0U;
+
+    (void)i2c_master_cmd_xfer(CHARGER_I2C_CH, step->reg_cmd, CHARGER_I2C_ADDR_R);
+    XDATA_REG(uint8_t, 0x8481) = (uint8_t)(cnt + 1U);
 }
 
 extern void smba_slave_irq_handler(void) BANKED;
@@ -493,11 +536,6 @@ static void smbus_dispatch_ch_cb(uint8_t cb_id)
     }
 }
 
-static uint16_t be_addr_u16(uint8_t hi, uint8_t lo)
-{
-    return (uint16_t)(((uint16_t)hi << 8) | lo);
-}
-
 uint16_t swap_u16_bytes(uint16_t val) BANKED
 {
     return (uint16_t)(((val & 0x00ffU) << 8) | ((val >> 8) & 0x00ffU));
@@ -513,7 +551,7 @@ uint16_t swap_u16_bytes(uint16_t val) BANKED
  * Note: Absorbs 16 tiny outlined helpers: bank1:a91b, a920, a921, a926, a927,
  * a92f, a94a, a952, a958, a965, a970, a977, a988, a98f, a99d, a9b9.
  * -------------------------------------------------------------------------- */
-void gpio_dump_gpcr(uint16_t gpdr_addr, char port_letter)
+void gpio_dump_gpcr(uint16_t gpcr_addr, char port_letter)
 {
     /* Non-ISR-reachable (main-only): keep locals in XRAM to shrink SSEG frame. */
     static __xdata uint8_t pin;
@@ -526,11 +564,11 @@ void gpio_dump_gpcr(uint16_t gpdr_addr, char port_letter)
     static const char __code * __xdata od_str;
 
     for (pin = 0U; pin < 8U; pin++) {
-        gpcr = XDATA_REG(uint8_t, gpdr_addr + pin);
+        gpcr = XDATA_REG(uint8_t, gpcr_addr + pin);
         mode = (uint8_t)(gpcr & 0xc0U);
         pull_up   = ((gpcr & 0x04U) != 0U) ? STR_PU : STR_SPACE2;
         pull_down = ((gpcr & 0x02U) != 0U) ? STR_PD : STR_SPACE2;
-        level = ((XDATA_REG(uint8_t, gpdr_addr) & (uint8_t)(1U << pin)) != 0U) ? 1U : 0U;
+        level = ((XDATA_REG(uint8_t, (uint16_t)(0x15c0U + (uint8_t)port_letter)) & (uint8_t)(1U << pin)) != 0U) ? 1U : 0U;
 
         if (mode == 0x40U) {
             if (port_letter == 'C' || port_letter == 'G' ||
@@ -571,6 +609,7 @@ uint8_t pca9535_write_reg(uint8_t reg, uint8_t value)
     g_i2c_xfer_hdr_byte = reg;
     g_i2c_xfer_data_hi  = (uint8_t)((uint16_t)&g_i2c_xfer_val_slot >> 8);
     g_i2c_xfer_data_lo  = (uint8_t)((uint16_t)&g_i2c_xfer_val_slot & 0xffU);
+    g_i2c_xfer_pad      = 0U;
     ok = i2c_master_cmd_xfer(PCA9535_I2C_CH, 0x88U, PCA9535_I2C_ADDR);
     if (ok != 1U) {
         ec_log_printf(1U, FMT_PCA_WRITE_FAIL, reg);
@@ -590,6 +629,7 @@ uint8_t pca9535_read_reg(uint8_t reg, uint8_t __xdata *out_val)
     g_i2c_xfer_hdr_byte = reg;
     g_i2c_xfer_data_hi  = (uint8_t)((uint16_t)out_val >> 8);
     g_i2c_xfer_data_lo  = (uint8_t)((uint16_t)out_val & 0xffU);
+    g_i2c_xfer_pad      = 0U;
     ok = i2c_master_cmd_xfer(PCA9535_I2C_CH, 0x08U, PCA9535_I2C_ADDR);
     if (ok != 1U) {
         ec_log_printf(1U, FMT_PCA_READ_FAIL, reg);
@@ -624,20 +664,6 @@ uint8_t pca9535_write_pin(uint8_t port, uint8_t pin, uint8_t value)
     }
     g_pca9535_op_args[4] = cur;
     return pca9535_write_reg(reg, cur);
-}
-
-/* --------------------------------------------------------------------------
- * pca9535_read_pin
- * Original: BANK1::abe3 (39 bytes)
- * -------------------------------------------------------------------------- */
-static uint8_t pca9535_read_pin(uint8_t port, uint8_t pin)
-{
-    uint8_t reg = (port == 0U) ? 0x00U : 0x01U;
-    static __xdata uint8_t val;
-    val = 0U;
-
-    pca9535_read_reg(reg, &val);
-    return ((val & (uint8_t)(1U << pin)) != 0U) ? 1U : 0U;
 }
 
 /* --------------------------------------------------------------------------
@@ -697,6 +723,7 @@ uint8_t ioexp_check_present(void) BANKED
     g_i2c_xfer_hdr_byte = 0x00U;
     g_i2c_xfer_data_hi  = (uint8_t)((uint16_t)&g_i2c_rx_scratch >> 8);
     g_i2c_xfer_data_lo  = (uint8_t)((uint16_t)&g_i2c_rx_scratch & 0xffU);
+    g_i2c_xfer_pad      = 0U;
     ok = i2c_master_cmd_xfer(PCA9535_I2C_CH, 0x08U, PCA9535_I2C_ADDR);
     if (ok != 1U) {
         ec_log_printf(1U, FMT_IOEXP_MISSING);
@@ -753,26 +780,30 @@ void gpio_poll_port_a_pd_int(void)
         if ((ITE_GPIO_GPDRA & 0x40U) == 0U) {
             uint8_t port_id = pd_trigger_interrupt_slave();
             if (port_id == 1U) {
-                const char __code *st = (pd_get_port1_attached() != 0U) ? STR_ATTACHED : STR_UNATTACHED;
-                ec_log_printf(1U, FMT_PD1_CABLE, st);
-                pd_parse_src_pdo(0xceU);
-            } else {
-                g_pd_p1_extra_94fe = 0U;
-                g_pd_p1_extra_94fc = 0U;
-                g_pd_pwr_budget_p1 = 0U;
-                g_pd_p1_volt_mv    = 0U;
-                g_pd_p1_curr_ma    = 0U;
+                uint8_t attached = pd_get_port1_attached();
+                ec_log_printf(1U, FMT_PD1_CABLE, (attached != 0U) ? STR_ATTACHED : STR_UNATTACHED);
+                if (attached == 1U) {
+                    pd_parse_src_pdo(0xceU);
+                } else {
+                    g_pd_p1_extra_94fe = 0U;
+                    g_pd_p1_extra_94fc = 0U;
+                    g_pd_pwr_budget_p1 = 0U;
+                    g_pd_p1_volt_mv    = 0U;
+                    g_pd_p1_curr_ma    = 0U;
+                }
             }
             if (port_id == 2U) {
-                const char __code *st = (pd_get_port2_attached() != 0U) ? STR_ATTACHED : STR_UNATTACHED;
-                ec_log_printf(1U, FMT_PD2_CABLE, st);
-                pd_parse_src_pdo(0xd0U);
-            } else {
-                g_pd_p1_extra_94fe = 0U;
-                g_pd_p1_extra_94fc = 0U;
-                g_pd_pwr_budget_p2 = 0U;
-                g_pd_p2_volt_mv    = 0U;
-                g_pd_p2_curr_ma    = 0U;
+                uint8_t attached = pd_get_port2_attached();
+                ec_log_printf(1U, FMT_PD2_CABLE, (attached != 0U) ? STR_ATTACHED : STR_UNATTACHED);
+                if (attached == 1U) {
+                    pd_parse_src_pdo(0xd0U);
+                } else {
+                    g_pd_p1_extra_94fe = 0U;
+                    g_pd_p1_extra_94fc = 0U;
+                    g_pd_pwr_budget_p2 = 0U;
+                    g_pd_p2_volt_mv    = 0U;
+                    g_pd_p2_curr_ma    = 0U;
+                }
             }
         }
     }
@@ -784,20 +815,24 @@ void gpio_poll_port_a_pd_int(void)
         if ((ITE_GPIO_GPDRA & 0x80U) == 0U) {
             uint8_t port_id = pd_trigger_interrupt_slave();
             if (port_id == 1U) {
-                const char __code *st = (pd_get_port1_attached() != 0U) ? STR_ATTACHED : STR_UNATTACHED;
-                ec_log_printf(1U, FMT_PD1_CABLE, st);
-                pd_parse_src_pdo(0xceU);
-            } else {
-                g_pd_p1_extra_94fe = 0U;
-                g_pd_p1_extra_94fc = 0U;
+                uint8_t attached = pd_get_port1_attached();
+                ec_log_printf(1U, FMT_PD1_CABLE, (attached != 0U) ? STR_ATTACHED : STR_UNATTACHED);
+                if (attached == 1U) {
+                    pd_parse_src_pdo(0xceU);
+                } else {
+                    g_pd_p1_extra_94fe = 0U;
+                    g_pd_p1_extra_94fc = 0U;
+                }
             }
             if (port_id == 2U) {
-                const char __code *st = (pd_get_port2_attached() != 0U) ? STR_ATTACHED : STR_UNATTACHED;
-                ec_log_printf(1U, FMT_PD2_CABLE, st);
-                pd_parse_src_pdo(0xd0U);
-            } else {
-                g_pd_p1_extra_94fe = 0U;
-                g_pd_p1_extra_94fc = 0U;
+                uint8_t attached = pd_get_port2_attached();
+                ec_log_printf(1U, FMT_PD2_CABLE, (attached != 0U) ? STR_ATTACHED : STR_UNATTACHED);
+                if (attached == 1U) {
+                    pd_parse_src_pdo(0xd0U);
+                } else {
+                    g_pd_p1_extra_94fe = 0U;
+                    g_pd_p1_extra_94fc = 0U;
+                }
             }
         }
     }
@@ -840,7 +875,7 @@ void gpio_poll_port_b_pwr_key(void)
         ec_log_printf(1U, FMT_ADAPTER_PLUG,
                       ((ITE_GPIO_GPDRB & 0x01U) == 0U) ? STR_IN : STR_OUT);
         if ((ITE_GPIO_GPDRB & 0x05U) == 0U) {
-            if (g_bat_rsoc_raw < 0x5fU) {
+            if (g_bat_rsoc_raw <= 0x5fU) {
                 g_pwr_init_flags = (uint8_t)((g_pwr_init_flags | 0x08U) & 0xfbU);
             }
         } else if ((ITE_GPIO_GPDRB & 0x01U) != 0U) {
@@ -940,7 +975,6 @@ void gpio_poll_port_d_prochot_rst(void)
                       ((ITE_GPIO_GPDRD & 0x10U) == 0U) ? 1U : 0U);
         if ((ITE_GPIO_GPDRB & 0x20U) == 0U && (ITE_GPIO_GPDRH & 0x01U) == 0U &&
             (ITE_GPIO_GPDRD & 0x10U) != 0U) {
-            acpi_int_event_set(0x10U);
             ec_backup_regs_sync(0x10UL);
         }
     }
@@ -956,7 +990,7 @@ void gpio_poll_port_h_slp_pg(void)
 {
     if ((g_gpio_evt_1f & 0x01U) != 0U) {
         g_gpio_evt_1f = (uint8_t)(g_gpio_evt_1f & 0xfeU);
-        if ((ITE_GPIO_GPDRH & 0x10U) != 0U || g_sys_power_state < PWR_STATE_SD) {
+        if ((ITE_GPIO_GPDRH & 0x10U) != 0U || g_sys_power_state <= PWR_STATE_SD) {
             if (g_sys_power_state == PWR_STATE_S0 && (ITE_GPIO_GPDRH & 0x01U) == 0U &&
                 (g_gpio_evt_1b & 0x02U) != 0U) {
                 ec_log_printf(1U, FMT_S3_P_OFF);
@@ -1001,7 +1035,6 @@ void gpio_poll_port_h_slp_pg(void)
         g_gpio_evt_1f = (uint8_t)(g_gpio_evt_1f & 0xfbU);
         if ((ITE_GPIO_GPDRH & 0x04U) != 0U) {
             ec_log_printf(1U, FMT_THERMTRIP_SHUTDOWN);
-            acpi_int_event_set(0x01U);
             ec_backup_regs_sync(0x01UL);
         }
         ec_log_printf(1U, FMT_THERMTRIP_INT, ITE_GPIO_GPDRH, STR_TRIGGER);
@@ -1013,7 +1046,6 @@ void gpio_poll_port_h_slp_pg(void)
                       ((ITE_GPIO_GPDRH & 0x10U) != 0U) ? 1U : 0U);
         if ((ITE_GPIO_GPDRB & 0x20U) == 0U && (ITE_GPIO_GPDRH & 0x01U) == 0U &&
             (ITE_GPIO_GPDRH & 0x10U) == 0U) {
-            acpi_int_event_set(0x04U);
             ec_backup_regs_sync(0x04UL);
         }
     }
@@ -1024,7 +1056,6 @@ void gpio_poll_port_h_slp_pg(void)
                       ((ITE_GPIO_GPDRH & 0x40U) != 0U) ? 1U : 0U);
         if ((ITE_GPIO_GPDRB & 0x20U) == 0U && (ITE_GPIO_GPDRH & 0x01U) == 0U &&
             (ITE_GPIO_GPDRH & 0x40U) == 0U) {
-            acpi_int_event_set(0x08U);
             ec_backup_regs_sync(0x08UL);
         }
     }
@@ -1094,14 +1125,11 @@ uint8_t OS_RGPIO(uint8_t pin_id)
         if (pin_id < GPIO_PIN_MAX_BANK) {
             uint8_t val = XDATA_REG(uint8_t, (uint16_t)(ITE_GPIO_GPDR_BASE + port));
             level = ((val & (uint8_t)(1U << bit)) != 0U) ? 1U : 0U;
-        } else if (pin_id < GPIO_PIN_PORT_M_END) {
+        } else if (pin_id <= GPIO_PIN_PORT_M_END) {
             level = ((ITE_GPIO_GPDRM & (uint8_t)(1U << bit)) != 0U) ? 1U : 0U;
         }
-    } else if (pin_id < GPIO_PIN_IOEXP0_END) {
-        level = pca9535_read_pin(0U, (uint8_t)(pin_id - GPIO_PIN_IOEXP_BASE));
-    } else if (pin_id >= GPIO_PIN_IOEXP1_BASE && pin_id < GPIO_PIN_IOEXP1_END) {
-        level = pca9535_read_pin(1U, (uint8_t)(pin_id - GPIO_PIN_IOEXP1_BASE));
     }
+    /* Stock bank1:abe3 (0xc8..0xd7) omits PCA9535 read and always returns 0. */
 
     ec_log_printf(1U, FMT_OS_RGPIO_VAL, pin_id, level);
     return level;
@@ -1142,18 +1170,15 @@ void OS_WGPIO(uint8_t pin_id, uint8_t value) BANKED
             } else if (value == 1U) {
                 XDATA_REG(uint8_t, addr) = (uint8_t)(XDATA_REG(uint8_t, addr) | mask);
             }
-        } else if (pin_id < GPIO_PIN_PORT_M_END) {
+        } else if (pin_id <= GPIO_PIN_PORT_M_END) {
             if (value == 0U) {
                 ITE_GPIO_GPDRM = (uint8_t)(ITE_GPIO_GPDRM & (uint8_t)(~mask));
             } else if (value == 1U) {
                 ITE_GPIO_GPDRM = (uint8_t)(ITE_GPIO_GPDRM | mask);
             }
         }
-    } else if (pin_id < GPIO_PIN_IOEXP0_END) {
-        pca9535_write_pin(0U, (uint8_t)(pin_id - GPIO_PIN_IOEXP_BASE), value);
-    } else if (pin_id >= GPIO_PIN_IOEXP1_BASE && pin_id < GPIO_PIN_IOEXP1_END) {
-        pca9535_write_pin(1U, (uint8_t)(pin_id - GPIO_PIN_IOEXP1_BASE), value);
     }
+    /* Stock bank1:abd7 (0xc8..0xd7) is a no-op stub with no I2C traffic. */
 }
 
 /* --------------------------------------------------------------------------
