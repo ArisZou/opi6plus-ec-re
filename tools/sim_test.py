@@ -7259,6 +7259,787 @@ void main(void)
 }
 """
 
+
+TEST_KBC_HID_C = r"""
+#include <stdint.h>
+#include <stdarg.h>
+#include "sdcc_compat.h"
+#include "it5570_mmio.h"
+#include "ec_globals.h"
+#include "sim_harness.h"
+
+/* Production symbols under test (src/kbc_hid.c lines 1..1959) */
+extern void kbc_clear_buf_e0(void);
+extern void kbc_scan_post_clear(void);
+extern uint8_t kbs_get_col_idx_9e6d(void);
+extern uint8_t kbc_read_status_byte(void);
+extern void kbs_ext_action_930f(uint8_t arg, uint8_t evt);
+extern void kbs_ext_debounce_step(void);
+extern uint8_t kbc_scancode_fifo_almost_full(void);
+extern void kbc_fifo_save_tail(void);
+extern uint8_t kbc_scancode_fifo_pop(void);
+extern uint8_t kbc_scancode_fifo_push(uint8_t byte);
+extern uint8_t kbc_scancode_fifo_push_str(const uint8_t __code *seq);
+extern uint8_t kbc_has_pending_scancode(void);
+extern void kbc_schedule_timer1_reload(void);
+extern void kbs_clear_kso_idle(void);
+extern void kbs_clear_kso_and_enable_irq(void);
+extern void kbs_select_row(uint8_t row);
+extern uint8_t kbs_detect_ghost_key(uint8_t new_mask, uint8_t row);
+extern void kbs_log_key_event(void);
+extern void kbc_timer_tick_handler(void);
+extern uint8_t kbs_key_state_bitmap_update(uint8_t key_code, uint8_t event);
+extern uint8_t kbs_eval_modifier_flags(uint8_t flags, uint8_t key_code, uint8_t event);
+extern void kbs_send_std_key(uint8_t code, uint8_t event);
+extern void kbs_send_ext_shift_key(uint8_t code, uint8_t event);
+extern void kbs_send_mod_key_a(uint8_t code, uint8_t event);
+extern void kbs_send_mod_key_b(uint8_t code, uint8_t event);
+extern void kbs_send_key_0x85(uint8_t code, uint8_t event);
+extern void Hook_Fn_Key_Break(void);
+extern void Hook_Fn_Key_Make(uint8_t mask, uint8_t event);
+extern void kbs_dispatch_hotkey(uint8_t idx, uint8_t event);
+extern void kbs_dispatch_mapped_key(uint8_t mapped, uint8_t event);
+extern void kbs_matrix_dispatch(uint8_t key_code, uint8_t event);
+extern void kbc_periodic_poll(void);
+extern void hid_log_packet(void);
+extern void ps2_ch1_isr_body(void);
+extern void ps2_ch2_isr_body(void);
+extern void ps2_ch3_isr_body(void);
+extern void etwd_trigger_watchdog_reset(void);
+extern void kbc_clear_warm_boot_flag(void);
+extern void kbc_flash_boot_cmd_loop_a(void);
+extern void kbc_host_irq_poll(void);
+extern void kbs_set_typematic_rate(uint16_t raw_param);
+
+SFR_AT(T_TL1, 0x8b);
+SFR_AT(T_TH1, 0x8d);
+SBIT_AT(T_TR1, 0x8e);
+SBIT_AT(T_TF1, 0x8f);
+
+/* Mock telemetry for ec_log_printf & external hooks */
+static volatile __xdata uint8_t m_log_calls;
+static volatile __xdata uint8_t m_log_col;
+static volatile __xdata uint8_t m_log_row;
+static volatile __xdata uint8_t m_log_ps;
+static volatile __xdata char    m_log_evt[8];
+static volatile __xdata uint8_t m_debounce_calls;
+static volatile __xdata uint8_t m_ps2_xlate_ret;
+static volatile __xdata uint8_t m_ps2_irq_calls[3];
+static volatile __xdata uint8_t m_pwm_calls;
+static volatile __xdata uint8_t m_pwm_ch;
+static volatile __xdata uint8_t m_pwm_duty;
+static volatile __xdata uint8_t m_flash_jump_calls;
+static volatile __xdata uint8_t m_hid_log_args[7];
+static volatile __xdata uint8_t m_hid_log_kind;
+
+static uint8_t str_eq_code(const volatile __xdata char *a, const char __code *b)
+{
+    uint8_t i = 0U;
+    while (b[i] != '\0') {
+        if (a[i] != b[i]) {
+            return 0U;
+        }
+        i++;
+    }
+    return (a[i] == '\0') ? 1U : 0U;
+}
+
+void ec_log_printf(uint8_t enable, const char *fmt, ...)
+{
+    va_list ap;
+    (void)enable;
+    m_log_calls++;
+    /* Capture kbs_log_key_event format ("Ln:%bd, Col:%bd, PS:0x%bx %s.\n") */
+    if (fmt != (const char *)0 && fmt[0] == 'L' && fmt[1] == 'n' && fmt[2] == ':') {
+        const char *s;
+        uint8_t i = 0U;
+        va_start(ap, fmt);
+        m_log_col = (uint8_t)va_arg(ap, int);
+        m_log_row = (uint8_t)va_arg(ap, int);
+        m_log_ps  = (uint8_t)va_arg(ap, int);
+        s = va_arg(ap, const char *);
+        va_end(ap);
+        if (s != (const char *)0) {
+            while (i < 7U && s[i] != '\0') {
+                m_log_evt[i] = s[i];
+                i++;
+            }
+        }
+        m_log_evt[i] = '\0';
+    } else if (fmt != (const char *)0 && fmt[0] == 'H' && fmt[1] == 'I' && fmt[2] == 'D') {
+        uint8_t n = 5U;
+        uint8_t i;
+        if (fmt[4] == 'W') {
+            m_hid_log_kind = 1U;
+        } else if (fmt[4] == 'M') {
+            m_hid_log_kind = 2U;
+        } else {
+            m_hid_log_kind = 3U;
+            n = 7U;
+        }
+        va_start(ap, fmt);
+        for (i = 0U; i < n; i++) {
+            m_hid_log_args[i] = (uint8_t)va_arg(ap, int);
+        }
+        va_end(ap);
+    }
+}
+
+void kbs_debounce_step(void) { m_debounce_calls++; }
+uint8_t ps2_translate_scancode(uint8_t code) { (void)code; return m_ps2_xlate_ret; }
+void ps2_ch1_irq_handler(void) { m_ps2_irq_calls[0]++; }
+void ps2_ch2_irq_handler(void) { m_ps2_irq_calls[1]++; }
+void ps2_ch3_irq_handler(void) { m_ps2_irq_calls[2]++; }
+void pwm_set_duty_pct(uint8_t channel, uint8_t duty_pct)
+{
+    m_pwm_calls++;
+    m_pwm_ch = channel;
+    m_pwm_duty = duty_pct;
+}
+void flash_boot_jump_entry(void) { m_flash_jump_calls++; }
+
+static const __code uint8_t SEQ_TEST_3[] = { 0xe0U, 0x75U, 0x00U };
+
+static void reset_kbc_state(void)
+{
+    uint8_t i;
+    for (i = 0U; i < 19U; i++) {
+        g_kbs_matrix_all_rows[i] = 0U;
+    }
+    for (i = 0U; i < 16U; i++) {
+        g_kbc_clear_buf_a[i] = 0U;
+        g_kbs_fn_bitmap[i] = 0U;
+    }
+    g_kbc_fifo_idx = 0U;
+    g_kbc_fifo_save = 0U;
+    g_kbc_state_0026 = 0U;
+    g_kbc_timer_reload_lo = 0x03U;
+    g_kbc_timer_reload_hi = 0x3cU;
+    g_kbs_repeat_cnt = 0U;
+    g_kbs_scan_state = 0U;
+    g_kbs_row_active = 0U;
+    g_kbs_row_col_curr = 0U;
+    g_kbs_row_col_last = 0U;
+    g_kbs_ext_row_col_curr = 0U;
+    g_kbs_ext_scan_ctrl = 0U;
+    g_kbs_ext_row_active = 0U;
+    g_kbs_ext_scan_state = 0U;
+    g_kbs_last_code = 0U;
+    g_kbs_ext_row_count = 0U;
+    g_kbs_db_row = 0U;
+    g_kbs_db_col = 0U;
+    g_kbs_db_timer = 0U;
+    g_kbs_key_released = 0U;
+    g_kbs_ext_loop_flag = 0U;
+    g_kbs_mod_state = 0U;
+    g_hid_mod_bitmap = 0U;
+    g_hid_mode_flags = 0U;
+    g_hid_timeout_cnt = 0U;
+    g_kbc_mod_bits_29 = 0U;
+    g_iram_b0_flags = 0U;
+    g_kbc_status_b2 = 0U;
+    g_tmr_shared_bits = 0U;
+    g_tmr1_ctrl_flags = 0U;
+    g_intc_override_byte = 0U;
+    g_kbs_cap_mode = 0U;
+    g_kbs_cap_status = 0U;
+    g_kbs_fn_held = 0U;
+    g_kbs_fn_lock = 0U;
+    g_pwr_flags = 0U;
+    g_tmr_shared_bits_hi = 0U;
+    g_kbc_misc_bits_20 = 0U;
+    g_kbc_irq_bits_23 = 0U;
+    g_ps2_mode_bits_2c = 0U;
+    g_ps2_active_ch = 0xffU;
+    g_ps2_rx_timeout = 0U;
+    g_ps2_ch1_data = 0U;
+    g_ps2_ch2_data = 0U;
+    g_ps2_ch3_data = 0U;
+    g_hid_pending_evt = 0U;
+    g_hid_prev_mod_byte = 0U;
+    g_hid_ext_key_usage = 0U;
+    g_hid_ext_key_meta = 0U;
+    for (i = 0U; i < 6U; i++) {
+        g_hid_key_buffer[i] = 0U;
+    }
+    for (i = 0U; i < 12U; i++) {
+        g_hid_pkt_buf[i] = 0U;
+    }
+    XDATA_REG(uint8_t, 0x004b) = 0U;
+    XDATA_REG(uint8_t, 0x004c) = 0U;
+    ITE_KBS_KSI = 0xffU;
+    ITE_KBS_KSOL = 0xffU;
+    ITE_KBS_KSOH1 = 0xffU;
+    ITE_KBS_KSOH2 = 0xffU;
+    ITE_INTC_IER1 = 0x00U;
+    ITE_INTC_IER2 = 0x00U;
+    ITE_INTC_ISR2 = 0x00U;
+    ITE_KBC_KBHISR = 0x00U;
+    ITE_PMC_PM1STS = 0x00U;
+    ITE_PMC_PM2STS = 0x00U;
+    ITE_GPIO_GPDRF = 0x00U;
+    m_log_calls = 0U;
+    m_debounce_calls = 0U;
+    m_ps2_xlate_ret = 0U;
+    m_ps2_irq_calls[0] = 0U;
+    m_ps2_irq_calls[1] = 0U;
+    m_ps2_irq_calls[2] = 0U;
+    m_pwm_calls = 0U;
+    m_pwm_ch = 0xffU;
+    m_pwm_duty = 0xffU;
+    m_flash_jump_calls = 0U;
+    m_hid_log_kind = 0U;
+
+    {
+        uint16_t std_addr = (uint16_t)g_kbs_std_keymap;
+        uint16_t ext_addr = (uint16_t)g_kbs_ext_keymap;
+        g_kbs_std_tbl_ptr_hi = (uint8_t)(std_addr >> 8);
+        g_kbs_std_tbl_ptr_lo = (uint8_t)(std_addr & 0xffU);
+        g_kbs_ext_tbl_ptr_hi = (uint8_t)(ext_addr >> 8);
+        g_kbs_ext_tbl_ptr_lo = (uint8_t)(ext_addr & 0xffU);
+    }
+}
+
+void main(void)
+{
+    uint8_t i, b0, b1, b2, r;
+
+    /* 1. kbs_get_col_idx_9e6d: must mask 3-bit column (bank0:9e6d -> 9e6f) */
+    reset_kbc_state();
+    g_kbs_row_col_curr = 0x5bU; /* row=5, bit3=1, col=3 */
+    sim_record(kbs_get_col_idx_9e6d() == 3U,
+               "kbs_get_col_idx_9e6d masks row/bit3 -> col=3");
+    g_kbs_row_col_curr = 0x08U;
+    sim_record(kbs_get_col_idx_9e6d() == 0U,
+               "kbs_get_col_idx_9e6d(0x08) -> col=0");
+
+    /* 2. kbs_ext_action_930f: emits E0 11 / E0 14 via bank0:936e + updates LED/mod */
+    reset_kbc_state();
+    kbs_ext_action_930f(0x08U, 0U); /* Right Alt make */
+    b0 = kbc_scancode_fifo_pop();
+    b1 = kbc_scancode_fifo_pop();
+    sim_record((b0 == 0xe0U) && (b1 == 0x11U) && (kbc_scancode_fifo_pop() == 0xffU) &&
+               ((g_hid_mod_bitmap & 0x40U) == 0x40U) && ((g_kbs_mod_state & 0x08U) == 0x08U),
+               "kbs_ext_action_930f(0x08, make): emits E0 11 and sets mod bits");
+
+    kbs_ext_action_930f(0x08U, 1U); /* Right Alt break */
+    b0 = kbc_scancode_fifo_pop();
+    b1 = kbc_scancode_fifo_pop();
+    b2 = kbc_scancode_fifo_pop();
+    sim_record((b0 == 0xe0U) && (b1 == 0xf0U) && (b2 == 0x11U) &&
+               ((g_hid_mod_bitmap & 0x40U) == 0U) && ((g_kbs_mod_state & 0x08U) == 0U),
+               "kbs_ext_action_930f(0x08, break): emits E0 F0 11 and clears mod bits");
+
+    kbs_ext_action_930f(0x10U, 0U); /* Right Ctrl make */
+    b0 = kbc_scancode_fifo_pop();
+    b1 = kbc_scancode_fifo_pop();
+    sim_record((b0 == 0xe0U) && (b1 == 0x14U) &&
+               ((g_hid_mod_bitmap & 0x10U) == 0x10U) && ((g_kbs_mod_state & 0x10U) == 0x10U),
+               "kbs_ext_action_930f(0x10, make): emits E0 14 and sets mod bits");
+
+    kbs_ext_action_930f(0x10U, 1U); /* Right Ctrl break */
+    b0 = kbc_scancode_fifo_pop();
+    b1 = kbc_scancode_fifo_pop();
+    b2 = kbc_scancode_fifo_pop();
+    sim_record((b0 == 0xe0U) && (b1 == 0xf0U) && (b2 == 0x14U) &&
+               ((g_hid_mod_bitmap & 0x10U) == 0U) && ((g_kbs_mod_state & 0x10U) == 0U),
+               "kbs_ext_action_930f(0x10, break): emits E0 F0 14 and clears mod bits");
+
+    /* 3. kbs_ext_debounce_step polarity (bank0:9c34): confirm vs glitch */
+    reset_kbc_state();
+    g_kbs_ext_row_col_curr = 0x0aU; /* ext row 0, col 2, armed */
+    g_kbs_ext_scan_state = 0x20U;   /* bit1=0 -> MAKE */
+    ITE_KBS_KSI = (uint8_t)~0x04U;  /* active-low col 2 pressed */
+    kbs_ext_debounce_step();
+    sim_record((g_kbs_ext_matrix_rows[0] == 0x04U) && (g_kbs_last_code == 0x0aU) &&
+               (g_kbs_db_timer == 0x32U) && (g_kbs_db_row == 0x10U) && (g_kbs_db_col == 2U) &&
+               (g_kbs_ext_row_col_curr == 0U) && (g_kbs_ext_scan_state == 0U),
+               "kbs_ext_debounce_step: confirmed MAKE commits ext matrix bit");
+
+    /* Glitch on MAKE (pin released before debounce) must NOT commit */
+    reset_kbc_state();
+    g_kbs_ext_row_col_curr = 0x0aU;
+    g_kbs_ext_scan_state = 0x20U;
+    ITE_KBS_KSI = 0xffU; /* no key pressed */
+    kbs_ext_debounce_step();
+    sim_record((g_kbs_ext_matrix_rows[0] == 0U) && (g_kbs_ext_row_col_curr == 0U) &&
+               (g_kbs_ext_scan_state == 0U),
+               "kbs_ext_debounce_step: glitch on MAKE rejected");
+
+    /* Confirmed BREAK (bit1=1, pin released) commits and clears matrix bit */
+    reset_kbc_state();
+    g_kbs_ext_matrix_rows[0] = 0x04U;
+    g_kbs_ext_row_col_curr = 0x0aU;
+    g_kbs_ext_scan_state = 0x22U; /* bit1=1 -> BREAK */
+    ITE_KBS_KSI = 0xffU;
+    kbs_ext_debounce_step();
+    sim_record((g_kbs_ext_matrix_rows[0] == 0U) && (g_kbs_ext_row_col_curr == 0U),
+               "kbs_ext_debounce_step: confirmed BREAK clears ext matrix bit");
+
+    /* 4. 8051 bit 0x69 (g_intc_override_byte & 0x02) gates KSOH2, NOT g_kbs_key_released */
+    reset_kbc_state();
+    g_intc_override_byte = 0x00U;
+    g_kbs_key_released = 1U;
+    ITE_KBS_KSOH2 = 0x55U;
+    kbs_clear_kso_idle();
+    sim_record((ITE_KBS_KSOL == 0U) && (ITE_KBS_KSOH1 == 0U) && (ITE_KBS_KSOH2 == 0x55U),
+               "kbs_clear_kso_idle: bit 0x69=0 leaves KSOH2 untouched despite key_released=1");
+    kbs_select_row(3U);
+    sim_record((ITE_KBS_KSOL == (uint8_t)~0x08U) && (ITE_KBS_KSOH1 == 0xffU) &&
+               (ITE_KBS_KSOH2 == 0x55U),
+               "kbs_select_row(3): drives KSOL, leaves KSOH2 untouched when bit 0x69=0");
+
+    g_intc_override_byte = 0x02U;
+    g_kbs_key_released = 0U;
+    kbs_select_row(10U);
+    sim_record((ITE_KBS_KSOL == 0xffU) && (ITE_KBS_KSOH1 == (uint8_t)~0x04U) &&
+               (ITE_KBS_KSOH2 == 0xffU),
+               "kbs_select_row(10): bit 0x69=1 drives KSOH2=0xff");
+    kbs_clear_kso_and_enable_irq();
+    sim_record((ITE_KBS_KSOL == 0U) && (ITE_KBS_KSOH1 == 0U) && (ITE_KBS_KSOH2 == 0U) &&
+               ((ITE_INTC_IER1 & 0x08U) == 0x08U),
+               "kbs_clear_kso_and_enable_irq: bit 0x69=1 clears KSOH2 and sets IER1.3");
+
+    /* 5. Scancode FIFO: almost_full boundary, pending suppression, wrap & rollback */
+    reset_kbc_state();
+    sim_record((kbc_scancode_fifo_pop() == 0xffU) && (kbc_has_pending_scancode() == 0U) &&
+               (kbc_scancode_fifo_almost_full() == 0U),
+               "FIFO empty state: pop=0xff, pending=0, almost_full=0");
+    for (i = 0U; i < 7U; i++) {
+        (void)kbc_scancode_fifo_push((uint8_t)(0x10U + i));
+    }
+    sim_record((kbc_scancode_fifo_almost_full() == 0U) && (kbc_has_pending_scancode() == 1U),
+               "FIFO 7 bytes: almost_full=0, pending=1");
+    (void)kbc_scancode_fifo_push(0x17U);
+    sim_record(kbc_scancode_fifo_almost_full() == 1U,
+               "FIFO 8 bytes: almost_full=1");
+    g_iram_b0_flags = 0x80U;
+    sim_record(kbc_has_pending_scancode() == 0U,
+               "kbc_has_pending_scancode: suppressed when g_kbc_status_b0.7=1");
+    g_iram_b0_flags = 0x00U;
+    g_kbc_status_b2 = 0x01U;
+    sim_record(kbc_has_pending_scancode() == 0U,
+               "kbc_has_pending_scancode: suppressed when g_kbc_status_b2.0=1");
+    g_kbc_status_b2 = 0x00U;
+
+    /* Overflow rollback to saved tail */
+    kbc_fifo_save_tail(); /* saves tail=8 */
+    r = 1U;
+    for (i = 8U; i < 15U; i++) {
+        if (kbc_scancode_fifo_push((uint8_t)(0x10U + i)) == 0U) {
+            r = 0U;
+        }
+    }
+    sim_record(r == 1U, "FIFO push up to 15 bytes succeeds");
+    r = kbc_scancode_fifo_push(0x99U); /* 16th byte wraps tail->head=0 -> overflow! */
+    sim_record((r == 0U) && (((g_kbc_fifo_idx >> 4) & 0x0fU) == 8U) &&
+               (g_kbc_clear_buf_a[8] == 0U),
+               "FIFO overflow: returns 0, rolls tail back to saved_tail=8 and clears slot");
+
+    /* push_str success */
+    reset_kbc_state();
+    r = kbc_scancode_fifo_push_str(SEQ_TEST_3);
+    sim_record((r == 0U) && (kbc_scancode_fifo_pop() == 0xe0U) &&
+               (kbc_scancode_fifo_pop() == 0x75U) && (kbc_scancode_fifo_pop() == 0xffU),
+               "kbc_scancode_fifo_push_str: pushes NUL-terminated sequence");
+
+    /* 6. kbs_log_key_event: generic 3-byte evt_str vararg & keymap lookup */
+    reset_kbc_state();
+    XDATA_REG(uint8_t, 0x969a) = 0x21U; /* row=2, col=1 -> tbl_idx=0x12 (0x29 space) */
+    XDATA_REG(uint8_t, 0x969b) = 0U;    /* MAKE */
+    kbs_log_key_event();
+    sim_record((m_log_calls == 1U) && (m_log_col == 1U) && (m_log_row == 2U) &&
+               (m_log_ps == 0x29U) && (g_kbs_matrix_byte == 0x29U) &&
+               (str_eq_code(m_log_evt, "make") == 1U),
+               "kbs_log_key_event(MAKE): 3-byte generic evt_str='make' & keymap=0x29");
+
+    XDATA_REG(uint8_t, 0x969b) = 1U; /* BREAK */
+    kbs_log_key_event();
+    sim_record(str_eq_code(m_log_evt, "break") == 1U,
+               "kbs_log_key_event(BREAK): 3-byte generic evt_str='break'");
+
+    XDATA_REG(uint8_t, 0x969b) = 2U; /* REPEAT */
+    kbs_log_key_event();
+    sim_record(str_eq_code(m_log_evt, "repeat") == 1U,
+               "kbs_log_key_event(REPEAT): 3-byte generic evt_str='repeat'");
+
+    /* Factory capture mode */
+    reset_kbc_state();
+    g_kbs_cap_mode = 0x40U;
+    g_kbs_cap_status = 0xffU;
+    XDATA_REG(uint8_t, 0x969a) = 0x43U; /* row=4, col=3 */
+    XDATA_REG(uint8_t, 0x969b) = 0U;
+    kbs_log_key_event();
+    sim_record((g_kbs_cap_col == 3U) && (g_kbs_cap_row == 4U) &&
+               (g_kbs_cap_status == 0x33U) && (m_log_calls == 0U),
+               "kbs_log_key_event: capture mode records col/row/0x33 without logging");
+
+    /* 7. kbs_scan_std_rows active-bit clear, repeat prescaler /2, & tick handler */
+    reset_kbc_state();
+    g_kbs_row_active = 0x70U;     /* stale active bits MUST be cleared by 9efa */
+    g_hid_mode_flags = 0x10U;
+    g_tmr_shared_bits = 0x80U;
+    g_kbs_ext_loop_flag = 0xffU;  /* must NOT trigger spurious ext commit */
+    kbc_timer_tick_handler();
+    sim_record(((g_kbs_row_active & 0x70U) == 0U) &&
+               ((g_hid_mode_flags & 0x10U) == 0U) &&
+               ((g_tmr_shared_bits & 0x80U) == 0U) &&
+               ((ITE_INTC_IER1 & 0x08U) == 0x08U) &&
+               (g_hid_timeout_cnt == 0U) && (g_kbs_ext_matrix_rows[0] == 0U),
+               "kbc_timer_tick_handler(idle): clears row_active, enters idle, no spurious ext commit");
+
+    /* Held std key: timeout refresh only when non-zero + repeat fires on tick 2 (divide-by-2) */
+    reset_kbc_state();
+    g_kbs_matrix_rows[2] = 0x02U; /* row 2, col 1 held */
+    g_kbs_row_col_last = 0x29U;   /* row=2, bit3=1, col=1 */
+    g_kbc_fifo_save = 0x20U;      /* prescale=2 */
+    g_kbs_repeat_cnt = 1U;
+    g_kbc_timer_reload_lo = 0x04U;
+    g_hid_timeout_cnt = 0x05U;    /* non-zero -> should refresh to 0x96 */
+    kbc_timer_tick_handler();     /* Tick 1: prescale 2 -> 1 */
+    sim_record((g_hid_timeout_cnt == 0x96U) && ((g_kbc_fifo_save & 0xf0U) == 0x10U) &&
+               (g_kbs_repeat_cnt == 1U) && (m_log_calls == 0U),
+               "kbs_key_repeat_std tick 1: prescale 2->1, non-zero timeout refreshed to 0x96");
+
+    g_hid_timeout_cnt = 0U;       /* zero -> must stay 0 even while active */
+    kbc_timer_tick_handler();     /* Tick 2: prescale 1 -> 0 -> reload 2 & fire repeat! */
+    sim_record((g_hid_timeout_cnt == 0U) && ((g_kbc_fifo_save & 0xf0U) == 0x20U) &&
+               (g_kbs_repeat_cnt == 0x04U) && (m_log_calls == 1U) &&
+               (str_eq_code(m_log_evt, "repeat") == 1U),
+               "kbs_key_repeat_std tick 2: prescale 1->0 fires repeat (/2), timeout=0 stays 0");
+
+    /* Ext repeat gated by bit 0x69 (g_intc_override_byte & 0x02) */
+    reset_kbc_state();
+    g_intc_override_byte = 0x02U;
+    g_kbs_key_released = 0U;
+    g_kbs_ext_row_count = 1U;
+    g_kbs_ext_matrix_rows[0] = 0x01U;
+    g_kbs_last_code = 0x08U;      /* ext row 0, col 0 */
+    g_kbs_ext_scan_ctrl = 0x10U;  /* prescale=1 -> fires on this tick */
+    g_kbs_repeat_cnt = 1U;
+    g_kbc_timer_reload_lo = 0x05U;
+    kbc_timer_tick_handler();
+    sim_record(((g_kbs_ext_scan_ctrl & 0xf0U) == 0x20U) && (g_kbs_repeat_cnt == 0x05U),
+               "kbs_key_repeat_ext: bit 0x69=1 runs ext scan and prescale 1->0 fires repeat");
+
+    /* 8. kbs_detect_ghost_key */
+    reset_kbc_state();
+    g_kbs_matrix_rows[0] = 0x03U; /* cols 0 & 1 held in row 0 */
+    g_kbs_matrix_rows[1] = 0x01U; /* col 0 held in row 1 */
+    sim_record(kbs_detect_ghost_key(0x02U, 1U) == 1U,
+               "kbs_detect_ghost_key: 3-corner rectangle detected as ghost");
+    sim_record(kbs_detect_ghost_key(0x04U, 2U) == 0U,
+               "kbs_detect_ghost_key: disjoint row/col returns 0");
+    g_kbc_state_0026 = 0x02U;     /* ignore col 1 */
+    sim_record(kbs_detect_ghost_key(0x02U, 1U) == 0U,
+               "kbs_detect_ghost_key: ignored column in 0x0026 suppressed");
+
+    /* 9. kbs_key_state_bitmap_update (Fn-held MAKE/REPEAT fix) & kbs_eval_modifier_flags */
+    reset_kbc_state();
+    sim_record(kbs_key_state_bitmap_update(0x9bU, 0U) == 0U,
+               "kbs_key_state_bitmap_update: key < 0x9c returns 0");
+    g_kbs_mod_state = 0x40U; /* Fn held */
+    sim_record((kbs_key_state_bitmap_update(0xa0U, 0U) == 1U) &&
+               ((g_kbs_fn_bitmap[2] & 0x01U) == 0x01U),
+               "kbs_key_state_bitmap_update: Fn held MAKE sets bitmap and returns 1");
+    sim_record(kbs_key_state_bitmap_update(0xa0U, 2U) == 1U,
+               "kbs_key_state_bitmap_update: Fn held REPEAT returns 1");
+    g_kbs_mod_state = 0x00U; /* Fn released while key still held */
+    sim_record(kbs_key_state_bitmap_update(0xa0U, 2U) == 1U,
+               "kbs_key_state_bitmap_update: Fn released REPEAT stays latched (returns 1)");
+    sim_record((kbs_key_state_bitmap_update(0xa0U, 1U) == 1U) &&
+               ((g_kbs_fn_bitmap[2] & 0x01U) == 0U),
+               "kbs_key_state_bitmap_update: BREAK returns 1 and clears bitmap bit");
+    sim_record(kbs_key_state_bitmap_update(0xa0U, 0U) == 0U,
+               "kbs_key_state_bitmap_update: MAKE without Fn returns 0");
+
+    /* Modifier flag packing: flags=0x3e (shift, alt, ctrl, numlock, fn) */
+    g_kbs_mod_state = 0x55U; /* bit0(numlock)=1, bit2(rshift)=1, bit4(ctrl)=1, bit6(fn)=1 */
+    r = kbs_eval_modifier_flags(0x3eU, 0xa0U, 0U);
+    sim_record(r == 0x1dU,
+               "kbs_eval_modifier_flags(0x3e, mod=0x55): packs shift|ctrl|numlock|fn -> 0x1d");
+
+    /* 10. Timer1 & status helpers */
+    reset_kbc_state();
+    T_TR1 = 0;
+    T_TF1 = 1;
+    T_TH1 = 0x00U;
+    T_TL1 = 0x00U;
+    kbc_schedule_timer1_reload();
+    b0 = T_TR1 ? 1U : 0U;
+    b1 = T_TF1 ? 1U : 0U;
+    T_TR1 = 0; /* freeze Timer1 before reading TL1/TH1 in ucsim */
+    sim_record((T_TH1 == 0xfaU) && (T_TL1 >= 0x01U) && (T_TL1 < 0x20U) &&
+               (b1 == 0U) && (b0 == 1U) && ((g_tmr1_ctrl_flags & 0x10U) == 0x10U),
+               "kbc_schedule_timer1_reload: arms TL1=0x01, TH1=0xfa, TF1=0, TR1=1, flag|=0x10");
+
+    ITE_GPIO_GPDRF = 0x00U;
+    ITE_GCTRL_BADDRSEL = 0xaaU;
+    r = kbc_read_status_byte();
+    sim_record((r == 0U) && ((ITE_GPIO_GPDRF & 0x10U) == 0x10U) && (ITE_GCTRL_BADDRSEL == 0U),
+               "kbc_read_status_byte: sets GPDRF.4, strobes 0x200b=0, returns 0");
+
+    /* 11. Key-send helpers & kbs_send_key_0x85 (bank0:8fd2, 900d, 9162, 91d1, 9215) */
+    reset_kbc_state();
+    kbs_send_std_key(0x1cU, 0U);
+    kbs_send_std_key(0x1cU, 1U);
+    sim_record((kbc_scancode_fifo_pop() == 0x1cU) &&
+               (kbc_scancode_fifo_pop() == 0xf0U) &&
+               (kbc_scancode_fifo_pop() == 0x1cU) &&
+               (kbc_scancode_fifo_pop() == 0xffU),
+               "kbs_send_std_key: MAKE=[1c], BREAK=[f0 1c]");
+
+    reset_kbc_state();
+    kbs_send_ext_shift_key(0x1fU, 0U); /* Left Win MAKE */
+    b0 = kbc_scancode_fifo_pop();
+    b1 = kbc_scancode_fifo_pop();
+    sim_record((b0 == 0xe0U) && (b1 == 0x1fU) && ((g_hid_mod_bitmap & 0x08U) == 0x08U),
+               "kbs_send_ext_shift_key(0x1f, MAKE): E0 1F and sets HID bit3");
+    g_hid_mod_bitmap = 0x88U;
+    kbs_send_ext_shift_key(0x27U, 1U); /* Right Win BREAK */
+    sim_record((kbc_scancode_fifo_pop() == 0xe0U) &&
+               (kbc_scancode_fifo_pop() == 0xf0U) &&
+               (kbc_scancode_fifo_pop() == 0x27U) &&
+               (g_hid_mod_bitmap == 0x08U),
+               "kbs_send_ext_shift_key(0x27, BREAK): E0 F0 27 and clears HID bit7");
+
+    reset_kbc_state();
+    g_kbs_mod_state = 0x06U; /* LShift + RShift held */
+    kbs_send_mod_key_a(0x4aU, 0U); /* MAKE wraps E0 F0 12, E0 F0 59, E0 4A */
+    sim_record((kbc_scancode_fifo_pop() == 0xe0U) && (kbc_scancode_fifo_pop() == 0xf0U) &&
+               (kbc_scancode_fifo_pop() == 0x12U) && (kbc_scancode_fifo_pop() == 0xe0U) &&
+               (kbc_scancode_fifo_pop() == 0xf0U) && (kbc_scancode_fifo_pop() == 0x59U) &&
+               (kbc_scancode_fifo_pop() == 0xe0U) && (kbc_scancode_fifo_pop() == 0x4aU) &&
+               (kbc_scancode_fifo_pop() == 0xffU),
+               "kbs_send_mod_key_a(MAKE, L+R Shift): E0 F0 12 E0 F0 59 E0 4A");
+
+    kbs_send_mod_key_a(0x4aU, 1U); /* BREAK: E0 F0 4A E0 12 E0 59 */
+    sim_record((kbc_scancode_fifo_pop() == 0xe0U) && (kbc_scancode_fifo_pop() == 0xf0U) &&
+               (kbc_scancode_fifo_pop() == 0x4aU) && (kbc_scancode_fifo_pop() == 0xe0U) &&
+               (kbc_scancode_fifo_pop() == 0x12U) && (kbc_scancode_fifo_pop() == 0xe0U) &&
+               (kbc_scancode_fifo_pop() == 0x59U) && (kbc_scancode_fifo_pop() == 0xffU),
+               "kbs_send_mod_key_a(BREAK, L+R Shift): E0 F0 4A E0 12 E0 59");
+
+    reset_kbc_state();
+    kbs_send_mod_key_b(0x7cU, 0U); /* MAKE: E0 12 E0 7C */
+    kbs_send_mod_key_b(0x7cU, 2U); /* REPEAT: E0 7C */
+    kbs_send_mod_key_b(0x7cU, 1U); /* BREAK: E0 F0 7C E0 F0 12 */
+    sim_record((kbc_scancode_fifo_pop() == 0xe0U) && (kbc_scancode_fifo_pop() == 0x12U) &&
+               (kbc_scancode_fifo_pop() == 0xe0U) && (kbc_scancode_fifo_pop() == 0x7cU) &&
+               (kbc_scancode_fifo_pop() == 0xe0U) && (kbc_scancode_fifo_pop() == 0x7cU) &&
+               (kbc_scancode_fifo_pop() == 0xe0U) && (kbc_scancode_fifo_pop() == 0xf0U) &&
+               (kbc_scancode_fifo_pop() == 0x7cU) && (kbc_scancode_fifo_pop() == 0xe0U) &&
+               (kbc_scancode_fifo_pop() == 0xf0U) && (kbc_scancode_fifo_pop() == 0x12U),
+               "kbs_send_mod_key_b: MAKE/REPEAT/BREAK exact E0 wrap sequences");
+
+    /* Regression: kbs_send_key_0x85 tests code==0||code==1 (bank0:9215), NOT event */
+    reset_kbc_state();
+    kbs_send_key_0x85(0U, 2U); /* valid code=0, REPEAT -> must emit 0x85 */
+    kbs_send_key_0x85(1U, 1U); /* valid code=1, BREAK -> must emit F0 85 */
+    kbs_send_key_0x85(2U, 0U); /* invalid code=2, MAKE -> must emit nothing */
+    sim_record((kbc_scancode_fifo_pop() == 0x85U) &&
+               (kbc_scancode_fifo_pop() == 0xf0U) &&
+               (kbc_scancode_fifo_pop() == 0x85U) &&
+               (kbc_scancode_fifo_pop() == 0xffU),
+               "kbs_send_key_0x85: checks code in {0,1} (allows REPEAT, rejects code>=2)");
+
+    /* 12. Fn modifier, full g_kbs_action_idx_tbl[194] (0xce..0xe0), and hotkey dispatch */
+    reset_kbc_state();
+    Hook_Fn_Key_Make(0x40U, 0U);
+    sim_record((g_kbs_fn_held == 1U) && ((g_kbs_mod_state & 0x40U) == 0x40U) &&
+               (m_log_calls == 1U),
+               "Hook_Fn_Key_Make(0x40, MAKE): sets fn_held, mod_state.6, logs");
+    Hook_Fn_Key_Make(0x40U, 1U);
+    sim_record((g_kbs_fn_held == 0U) && ((g_kbs_mod_state & 0x40U) == 0U) &&
+               (m_log_calls == 2U),
+               "Hook_Fn_Key_Make(0x40, BREAK): clears fn_held & mod_state.6 via Hook_Fn_Key_Break");
+
+    /* Regression: mapped 0xd0 (Fn+F1), 0xce (Fn+Space), 0xe0 (Fn+End) via action_idx_tbl[194] */
+    reset_kbc_state();
+    T_TR1 = 0;
+    kbs_dispatch_mapped_key(0xd0U, 0U); /* Fn+F1 MAKE -> logs + pushes 0x05 + arms Timer1 */
+    T_TR1 = 0;
+    sim_record((m_log_calls == 1U) && (kbc_scancode_fifo_pop() == 0x05U) &&
+               (kbc_scancode_fifo_pop() == 0xffU) && ((g_tmr1_ctrl_flags & 0x10U) == 0x10U),
+               "kbs_dispatch_mapped_key(0xd0, MAKE): Fn+F1 via extended action table emits 0x05");
+
+    reset_kbc_state();
+    kbs_dispatch_mapped_key(0xceU, 0U); /* Fn+Space MAKE -> no-op */
+    sim_record((m_pwm_calls == 0U) && ((g_pwr_flags & 0x04U) == 0U),
+               "kbs_dispatch_mapped_key(0xce, MAKE): Fn+Space ignores MAKE");
+    kbs_dispatch_mapped_key(0xceU, 1U); /* Fn+Space BREAK -> toggles bit2=1 -> PWM(0,100) */
+    b0 = m_pwm_duty;
+    kbs_dispatch_mapped_key(0xceU, 1U); /* Fn+Space BREAK -> toggles bit2=0 -> PWM(0,0) */
+    sim_record((m_pwm_calls == 2U) && (m_pwm_ch == 0U) && (b0 == 100U) &&
+               (m_pwm_duty == 0U) && ((g_pwr_flags & 0x04U) == 0U),
+               "kbs_dispatch_mapped_key(0xce, BREAK): Fn+Space toggles backlight PWM 100/0");
+
+    reset_kbc_state();
+    kbs_dispatch_mapped_key(0xe0U, 0U); /* Fn+End MAKE (last entry [192..193]) -> E0 69 */
+    T_TR1 = 0;
+    sim_record((kbc_scancode_fifo_pop() == 0xe0U) &&
+               (kbc_scancode_fifo_pop() == 0x69U) &&
+               (kbc_scancode_fifo_pop() == 0xffU),
+               "kbs_dispatch_mapped_key(0xe0, MAKE): Fn+End (table tail) emits E0 69");
+
+    /* kbs_matrix_dispatch: Fn+Esc (0xb9 -> 0xdc) toggles g_kbs_fn_lock without emitting 0x76 */
+    reset_kbc_state();
+    g_kbs_fn_held = 1U;
+    g_kbc_mod_bits_29 = 0x40U;
+    kbs_matrix_dispatch(0xb9U, 0U);
+    sim_record((g_kbs_fn_lock == 1U) && (kbc_scancode_fifo_pop() == 0xffU),
+               "kbs_matrix_dispatch(0xb9, MAKE, Fn held): Fn+Esc toggles fn_lock without scancode");
+
+    /* 13. Regression: kbc_periodic_poll reads XDATA 0x004b/0x004c, NOT IRAM 0x4b/0x4c */
+    reset_kbc_state();
+    g_kbc_fifo_save = 0x05U;   /* IRAM 0x4b != IRAM 0x4c must NOT trigger Timer1! */
+    g_kbs_row_active = 0x0aU;
+    XDATA_REG(uint8_t, 0x004b) = 0x33U;
+    XDATA_REG(uint8_t, 0x004c) = 0x33U;
+    ITE_KBC_KBHISR = 0x02U;
+    ITE_PMC_PM1STS = 0x02U;
+    ITE_PMC_PM2STS = 0x02U;
+    kbc_periodic_poll();
+    sim_record(((g_tmr1_ctrl_flags & 0x10U) == 0U) &&
+               ((g_tmr_shared_bits & 0x41U) == 0x41U) &&
+               ((g_tmr_shared_bits_hi & 0x02U) == 0x02U),
+               "kbc_periodic_poll: XDATA 4b==4c does not arm Timer1 despite IRAM 4b!=4c; sets host bits");
+
+    XDATA_REG(uint8_t, 0x004b) = 0x34U; /* XDATA 0x004b != 0x004c MUST arm Timer1 */
+    g_kbc_fifo_save = 0U;
+    g_kbs_row_active = 0U;
+    T_TR1 = 0;
+    kbc_periodic_poll();
+    T_TR1 = 0;
+    sim_record((g_tmr1_ctrl_flags & 0x10U) == 0x10U,
+               "kbc_periodic_poll: XDATA 0x004b!=0x004c arms Timer1 reload");
+
+    /* 14. hid_log_packet: Wifi (0x0f), Media (0x0c), and KB (0x07 / mod change) packets */
+    reset_kbc_state();
+    (void)kbc_scancode_fifo_push(0x11U);
+    m_ps2_xlate_ret = 0x0fU;
+    hid_log_packet();
+    sim_record((m_hid_log_kind == 1U) && (g_hid_pending_evt == 0U) &&
+               (g_hid_pkt_buf[0] == 0x05U) && (g_hid_pkt_buf[1] == 0x00U) &&
+               (g_hid_pkt_buf[2] == 0x34U) && (g_hid_pkt_buf[3] == 0x01U) &&
+               (g_hid_pkt_buf[4] == 0x00U) && (m_hid_log_args[2] == 0x34U),
+               "hid_log_packet(0x0f): emits 5B HID_Wifi_Packet [05 00 34 01 00]");
+
+    reset_kbc_state();
+    (void)kbc_scancode_fifo_push(0x22U);
+    m_ps2_xlate_ret = 0x0cU;
+    g_hid_ext_key_usage = 0xe9U;
+    g_hid_ext_key_meta = 0x02U;
+    hid_log_packet();
+    sim_record((m_hid_log_kind == 2U) && (g_hid_pending_evt == 0U) &&
+               (g_hid_pkt_buf[0] == 0x05U) && (g_hid_pkt_buf[2] == 0x33U) &&
+               (g_hid_pkt_buf[3] == 0xe9U) && (g_hid_pkt_buf[4] == 0x02U) &&
+               (m_hid_log_args[3] == 0xe9U) && (m_hid_log_args[4] == 0x02U),
+               "hid_log_packet(0x0c): emits 5B HID_Media_Packet [05 00 33 e9 02]");
+
+    reset_kbc_state();
+    g_hid_mod_bitmap = 0x05U; /* mod changed from 0x00 -> triggers KB report */
+    g_hid_key_buffer[0] = 0x04U;
+    g_hid_key_buffer[5] = 0x28U;
+    hid_log_packet();
+    sim_record((m_hid_log_kind == 3U) && (g_hid_prev_mod_byte == 0x05U) &&
+               (g_hid_pkt_buf[0] == 0x0bU) && (g_hid_pkt_buf[2] == 0x32U) &&
+               (g_hid_pkt_buf[3] == 0x05U) && (g_hid_pkt_buf[4] == 0x00U) &&
+               (g_hid_pkt_buf[5] == 0x04U) && (g_hid_pkt_buf[10] == 0x28U) &&
+               (m_hid_log_args[0] == 0x05U) && (m_hid_log_args[1] == 0x04U) &&
+               (m_hid_log_args[6] == 0x28U),
+               "hid_log_packet(KB mod change): emits 11B HID_KB_Packet with ctrl & 6 keys");
+
+    /* 15. PS/2 ISR bodies (common:015c, 01ab, 0371) */
+    reset_kbc_state();
+    ITE_INTC_IER2 = 0xffU;
+    g_ps2_mode_bits_2c = 0x01U;
+    ITE_GPIO_GPDRF = 0x00U; /* stays low -> retry loop runs 5 times */
+    g_kbc_irq_bits_23 = 0x03U;
+    ITE_PS2_PSSTS3 = 0xaaU;
+    ps2_ch3_isr_body();
+    sim_record((ITE_INTC_IER2 == 0xfbU) && (ITE_INTC_ISR2 == 0x04U) &&
+               (g_ps2_irq_retry_cnt == 5U) && (g_ps2_active_ch == 2U) &&
+               ((g_tmr_shared_bits & 0x10U) == 0x10U) && (g_kbc_irq_bits_23 == 0x02U) &&
+               (g_ps2_rx_timeout == 0xffU) && (g_ps2_ch3_data == 0xaaU) &&
+               (m_ps2_irq_calls[2] == 1U),
+               "ps2_ch3_isr_body: IER2/ISR2, 5 retries, PSCTL=0x11, ch=2, data=0xaa");
+
+    reset_kbc_state();
+    ITE_INTC_IER2 = 0xffU;
+    g_ps2_mode_bits_2c = 0x01U;
+    ITE_GPIO_GPDRF = 0x08U; /* bit3 high -> breaks out at retry 0 */
+    ITE_PS2_PSSTS2 = 0xbbU;
+    ps2_ch2_isr_body();
+    sim_record((ITE_INTC_IER2 == 0xf7U) && (ITE_INTC_ISR2 == 0x08U) &&
+               (g_ps2_irq_retry_cnt == 0U) && (g_ps2_active_ch == 1U) &&
+               (g_ps2_ch2_data == 0xbbU) && (m_ps2_irq_calls[1] == 1U),
+               "ps2_ch2_isr_body: IER2/ISR2, immediate GPDRF.3 break, ch=1, data=0xbb");
+
+    reset_kbc_state();
+    ITE_INTC_IER2 = 0xffU;
+    g_ps2_mode_bits_2c = 0x00U;
+    ITE_PS2_PSSTS1 = 0xccU;
+    ps2_ch1_isr_body();
+    sim_record((ITE_INTC_IER2 == 0xefU) && (ITE_INTC_ISR2 == 0x10U) &&
+               (g_ps2_active_ch == 0U) && (g_ps2_ch1_data == 0xccU) &&
+               (m_ps2_irq_calls[0] == 1U),
+               "ps2_ch1_isr_body: IER2/ISR2, ch=0, data=0xcc");
+
+    /* 16. System helpers (f084, c80b, c385, f14b) & kbs_set_typematic_rate (98de) */
+    reset_kbc_state();
+    ITE_ETWD_ETWCFG = 0U;
+    ITE_ETWD_EWDKEYR = 0U;
+    etwd_trigger_watchdog_reset();
+    sim_record((ITE_ETWD_ETWCFG == 0x20U) && (ITE_ETWD_EWDKEYR == 0xffU),
+               "etwd_trigger_watchdog_reset: writes ETWCFG=0x20, EWDKEYR=0xff");
+
+    reset_kbc_state();
+    ITE_BRAM_22bf = 0x55U;
+    ITE_KBC_KBHISR = 0x07U;
+    g_kbc_misc_bits_20 = 0x0fU;
+    kbc_clear_warm_boot_flag();
+    sim_record((ITE_BRAM_22bf == 0U) && (ITE_KBC_KBHISR == 0x03U) &&
+               (g_kbc_misc_bits_20 == 0x0bU),
+               "kbc_clear_warm_boot_flag(0x55): clears BRAM 22bf, KBHISR.2, misc_20.2");
+
+    reset_kbc_state();
+    g_kbc_boot_port_sel = 0x64U;
+    ITE_SMFI_1020 = 0x01U;
+    ITE_KBC_KBHIKDOR = 0x00U;
+    ITE_KBC_KBHISR = 0x0aU;
+    ITE_KBC_KBHIDIR = 0x55U;
+    ITE_GPIO_GPCRH0 = 0x80U;
+    g_flash_boot_sig = 0x00U;
+    kbc_flash_boot_cmd_loop_a();
+    sim_record((ITE_KBC_KBHIKDOR == 0xfaU) && (g_flash_boot_sig == 0x33U) &&
+               ((ITE_SMFI_1020 & 0x20U) == 0U) && (ITE_GPIO_GPCRH0 == 0U) &&
+               (m_flash_jump_calls == 1U),
+               "kbc_flash_boot_cmd_loop_a(0x64, cmd=0x55): ACKs 0xfa, sets sig=0x33, jumps");
+
+    reset_kbc_state();
+    g_kbc_boot_port_sel = 0x66U;
+    ITE_PMC_PM1DO = 0x00U;
+    ITE_PMC_PM1STS = 0x0aU;
+    ITE_PMC_PM1DI = 0x55U;
+    ITE_GPIO_GPCRH0 = 0x80U;
+    g_flash_boot_sig = 0x00U;
+    kbc_host_irq_poll();
+    sim_record((ITE_PMC_PM1DO == 0xfaU) && (g_flash_boot_sig == 0x33U) &&
+               (ITE_GPIO_GPCRH0 == 0U) && (m_flash_jump_calls == 1U),
+               "kbc_host_irq_poll(0x66, C/D+IBF=0x0a, cmd=0x55): ACKs 0xfa, sets sig=0x33, jumps");
+
+    reset_kbc_state();
+    kbs_set_typematic_rate(0x0065U); /* rate idx=5 -> 0x05; delay idx=3 -> 0x64 */
+    sim_record((g_kbs_typematic_lo == 0x65U) &&
+               (g_kbc_timer_reload_lo == 0x05U) &&
+               (g_kbc_timer_reload_hi == 0x64U),
+               "kbs_set_typematic_rate(0x0065): rate_lo=0x05, delay_hi=0x64, iram_96=0x65");
+
+    sim_done();
+}
+"""
+
 def compile_rel(src_c: Path, out_rel: Path, extra_inc: Path, use_banked: bool = False) -> None:
     cflags = [f for f in SDCC_UNIT_CFLAGS if not (use_banked and f == "-DBANKED=")]
     cmd = [SDCC_BIN, *cflags, f"-I{extra_inc}", "-c", str(src_c), "-o", str(out_rel)]
@@ -7541,6 +8322,16 @@ def main() -> int:
             TEST_GREENPAK_EC_MISC_C,
             [ROOT_DIR / "src" / "greenpak.c", ROOT_DIR / "src" / "ec_misc.c"],
             [ec_globals_rel],
+            None,
+            None,
+            False,
+        ),
+        (
+            "kbc_hid",
+            "kbc_hid.c FIFO, KSO/bit-0x69, ext debounce/action, repeat, ghost & Fn bitmap",
+            TEST_KBC_HID_C,
+            [ROOT_DIR / "src" / "kbc_hid.c"],
+            [ec_globals_rel, ec_rom_tables_rel],
             None,
             None,
             False,
