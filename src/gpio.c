@@ -360,8 +360,6 @@ void ite_wuc_enable_pin(uint8_t wuc_id, uint8_t edge_mode, uint8_t intc_en) BANK
     uint8_t ier_mask = entry[16];
     volatile __xdata uint8_t *wuemr = wuc_desc_ptr(wuc_id, 0U);
     volatile __xdata uint8_t *wuesr = wuc_desc_ptr(wuc_id, 3U);
-    volatile __xdata uint8_t *intc_en_reg = wuc_desc_ptr(wuc_id, 6U);
-    volatile __xdata uint8_t *ier_reg = wuc_desc_ptr(wuc_id, 13U);
 
     WUC_SCRATCH_FLAG = intc_en;
     WUC_SCRATCH_MASK = ier_mask;
@@ -374,15 +372,17 @@ void ite_wuc_enable_pin(uint8_t wuc_id, uint8_t edge_mode, uint8_t intc_en) BANK
 
     *wuesr = pin_mask;
 
-    if (intc_en != 0xffU) {
+    if (!((entry[6] == 0x00U) && (entry[7] == 0xffU) && (entry[8] == 0xffU))) {
+        volatile __xdata uint8_t *wubemr = wuc_desc_ptr(wuc_id, 6U);
         if (intc_en == 0U) {
-            *intc_en_reg |= pin_mask;
+            *wubemr |= pin_mask;
         } else {
-            *intc_en_reg &= (uint8_t)~pin_mask;
+            *wubemr &= (uint8_t)~pin_mask;
         }
     }
 
-    *ier_reg |= ier_mask;
+    *wuc_desc_ptr(wuc_id, 13U) = ier_mask;
+    *wuc_desc_ptr(wuc_id, 10U) |= ier_mask;
 }
 
 /* --------------------------------------------------------------------------

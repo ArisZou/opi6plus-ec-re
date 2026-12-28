@@ -187,8 +187,8 @@ void timer1_delay_ms(uint16_t ms)
     NOP();
 
     while (g_delay_ms_scratch != 0U) {
-        SFR_TL1 = 0x01U;
-        SFR_TH1 = 0xfaU;
+        SFR_TH1 = 0xfdU;
+        SFR_TL1 = 0x00U;
         SBIT_TF1 = 0;
         SBIT_TR1 = 1;
         while (!SBIT_TF1) {

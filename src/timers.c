@@ -363,7 +363,8 @@ void ite_etwd_watchdog_init(uint32_t timeout_ms)
     ITE_ETWD_ETPSR = prescaler;
     ITE_ETWD_ETCNTLHR = 0xffU;
     ITE_ETWD_ETWCFG |= 0x30U;
-    ITE_ETWD_ETWCTRL = (uint8_t)((ITE_ETWD_ETWCTRL | 0x10U) & (uint8_t)~0x20U);
+    ITE_ETWD_ETWCTRL |= 0x10U;
+    ITE_ETWD_ETWCTRL &= (uint8_t)~0x20U;
     ITE_ETWD_EWDCNTHR = (uint8_t)(count >> 8);
     ITE_ETWD_EWDCNTLR = (uint8_t)count;
 }
