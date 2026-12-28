@@ -647,7 +647,8 @@ extern const __code uint8_t               g_kbs_ext_keymap[176];
 #define g_ren_wr_val              XDATA_REG(uint8_t, 0x942b)        // Renesas write value byte
 #define g_ren_wr_status           XDATA_REG(uint8_t, 0x942c)        // Renesas write transfer status
 #define g_ren_wr_err_code         XDATA_REG(uint8_t, 0x942d)        // Renesas write error byte for logging
-#define g_pmic2_rmw_shift         XDATA_REG(uint8_t, 0x947f)        // Bit-field shift for PMIC2/PMIC1 RMW helpers
+#define g_pmic2_rmw_shift         XDATA_REG(uint8_t, 0x947f)        // Bit-field shift for PMIC2 RMW helper
+#define g_pmic1_rmw_shift         XDATA_REG(uint8_t, 0x9487)        // Bit-field shift for PMIC1 RMW helper
 #define g_pmic1_upd_flag          XDATA_REG(uint8_t, 0x94c7)        // PMIC1 update pending/fail flag
 #define g_pmic2_upd_flag          XDATA_REG(uint8_t, 0x94c8)        // PMIC2 update pending/fail flag
 #define g_pmic3_upd_flag          XDATA_REG(uint8_t, 0x94c9)        // PMIC3 update pending/fail flag

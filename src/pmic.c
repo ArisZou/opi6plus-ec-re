@@ -82,6 +82,7 @@
 #define g_i2c_xfer_buf_hi         XDATA_REG(uint8_t, 0x96c1)
 #define g_i2c_xfer_buf_lo         XDATA_REG(uint8_t, 0x96c2)
 #define g_i2c_xfer_pec_en         XDATA_REG(uint8_t, 0x96c3)
+extern __xdata uint8_t  g_smb_ext_addr_96b1;
 extern __xdata uint16_t g_smb_ext_len_96b2;
 extern __xdata uint16_t g_smb_ext_buf_96b4;
 extern __xdata uint16_t g_smb_ext_len_96ba;
@@ -271,7 +272,9 @@ static uint8_t pmic_read_reg_raw(uint8_t ch, uint8_t reg, uint8_t *out_val)
     g_pmic_rd_byte_tmp = 0U;
     stage_i2c_byte_xfer(reg, &g_pmic_rd_byte_tmp);
     status = i2c_master_cmd_xfer(ch, I2C_MODE_READ_BYTE, PMIC_I2C_ADDR_8BIT);
-    *out_val = g_pmic_rd_byte_tmp;
+    if (status != 0U) {
+        *out_val = g_pmic_rd_byte_tmp;
+    }
     return status;
 }
 
@@ -389,8 +392,9 @@ uint8_t rRenByte(uint8_t slave_idx, uint8_t sub_addr, uint8_t reg, uint8_t *out_
     g_pmic_rd_byte_tmp = 0U;
     stage_i2c_byte_xfer(reg, &g_pmic_rd_byte_tmp);
     status = i2c_master_cmd_xfer(REN_I2C_CH, I2C_MODE_READ_BYTE, slave_addr8);
-    *out_val = g_pmic_rd_byte_tmp;
-    if (status == 0U) {
+    if (status != 0U) {
+        *out_val = g_pmic_rd_byte_tmp;
+    } else {
         ec_log_printf(1U, FMT_REN_READ_FAIL, slave_addr8);
     }
     return status;
@@ -403,14 +407,14 @@ uint8_t wRenByte(uint8_t slave_idx, uint8_t sub_addr, uint8_t reg, uint8_t val) 
 
     g_ren_wr_reg = reg;
     g_ren_wr_val = val;
+    g_ren_wr_err_code = slave_addr8;
     stage_i2c_byte_xfer(reg, &g_ren_wr_val);
     g_ren_wr_status = i2c_master_cmd_xfer(REN_I2C_CH, I2C_MODE_WRITE_BYTE, slave_addr8);
     if (g_ren_wr_status == 0U) {
         if (g_ren_wr_reg != 0xe3U) {
-            g_ren_wr_err_code = slave_addr8;
             ec_log_printf(1U, FMT_REN_WRITE_FAIL, g_ren_wr_err_code);
+            return g_ren_wr_status;
         }
-        return g_ren_wr_status;
     }
     return 1U;
 }
@@ -495,7 +499,7 @@ uint8_t pmic2_rmw_bits(uint8_t reg, uint8_t mask, uint8_t val)
 uint8_t pmic1_rmw_bits(uint8_t reg, uint8_t mask, uint8_t val)
 {
     uint8_t cur = 0U;
-    uint8_t shift = g_pmic2_rmw_shift;
+    uint8_t shift = g_pmic1_rmw_shift;
     uint8_t next;
 
     rPMIC15475_byte(reg, &cur);
@@ -515,10 +519,11 @@ void pmic_compare_table_log(pmic_cfg_entry_t *dst_tbl,
     uint8_t i;
 
     for (i = 0U; i < count; i++) {
+        dst_tbl[i].reg = src_tbl[i].reg;
         dst_tbl[i].val = src_tbl[i].val;
         ec_log_printf(1U, FMT_PMIC_TBL_DIFF,
-                      i, dst_tbl[i].reg, src_tbl[i].val,
-                      dst_tbl[i].reg, dst_tbl[i].val);
+                      i, dst_tbl[i].reg, dst_tbl[i].val,
+                      src_tbl[i].reg, src_tbl[i].val);
     }
 }
 
@@ -580,7 +585,7 @@ uint8_t update_i2c2_acpi_pmic2(const __code pmic_cfg_entry_t *cfg_tbl)
 
     rPMIC25475_byte(PMIC_VER_REG_52, &val);
     for (i = 0U; i < PMIC_CFG_ENTRY_COUNT; i++) {
-        uint8_t reg = g_pmic_reg_map_tbl[i].reg;
+        uint8_t reg = cfg_tbl[i].reg;
         uint8_t exp = cfg_tbl[i].val;
 
         if (rPMIC25475_byte(reg, &val) == 0U) {
@@ -610,7 +615,7 @@ uint8_t update_i2c1_hid_pmic1(const __code pmic_cfg_entry_t *cfg_tbl)
 
     rPMIC15475_byte(PMIC_VER_REG_52, &val);
     for (i = 0U; i < PMIC_CFG_ENTRY_COUNT; i++) {
-        uint8_t reg = g_pmic_reg_map_tbl[i].reg;
+        uint8_t reg = cfg_tbl[i].reg;
         uint8_t exp = cfg_tbl[i].val;
 
         if (rPMIC15475_byte(reg, &val) == 0U) {
@@ -640,7 +645,7 @@ uint8_t update_i2c3_csu_pmic3(const __code pmic_cfg_entry_t *cfg_tbl)
 
     rPMIC35475_byte(PMIC_VER_REG_52, &val);
     for (i = 0U; i < PMIC_CFG_ENTRY_COUNT; i++) {
-        uint8_t reg = g_pmic_reg_map_tbl[i].reg;
+        uint8_t reg = cfg_tbl[i].reg;
         uint8_t exp = cfg_tbl[i].val;
 
         if (rPMIC35475_byte(reg, &val) == 0U) {
@@ -920,6 +925,7 @@ uint8_t wCsuPM(uint16_t addr, uint16_t val)
     g_csu_pm_tx_buf[2] = (uint8_t)(val >> 8);
     g_csu_pm_tx_buf[3] = (uint8_t)(val & 0xffU);
 
+    g_smb_ext_addr_96b1 = CSU_PM_SLAVE_ADDR;
     g_smb_ext_len_96b2 = 4U;
     g_smb_ext_buf_96b4 = (uint16_t)&g_csu_pm_tx_buf[0];
 
