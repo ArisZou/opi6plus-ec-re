@@ -42,6 +42,13 @@ Runs with Python 3 stdlib + /usr/bin/ucsim_51 (no external dependencies):
          sw_timer_* expiry/reload/cancel boundaries, ite_etwd_watchdog_init &
          ite_etwd_ext_timer1_init math/boundaries, and busy_wait_nop_loops
          (0, 1, 10, 50) cycle scaling.
+       - pmic (src/pmic.c): rRenByte/wRenByte framing & 0xe3 NACK-as-success
+         polarity, rPMIC*/wPMIC* channels/stack-auto pointer safety/0x52 log
+         suppression/failure preservation, pmic1/2_rmw_bits (0x9487 vs 0x947f),
+         pmic2_set_rail_volt/en scaling & masks, pmic_compare_table_log copy &
+         log order, update_i2c1/2/3 cfg_tbl.reg + reg 0x43 0xbf mask + GPDRM,
+         wPMIC*_byte 4-attempt retry loop, wCsuPM/rCsuPM BE/LE + 0x08 addr,
+         wPM_reg float encoding, and CheckPMICVersion/check_board_id_sku.
 """
 
 from __future__ import annotations
@@ -2865,6 +2872,468 @@ void main(void)
 }
 """
 
+
+# ---------------------------------------------------------------------------
+# Unit Test Suite 9: pmic.c framing, bitmasks/polarities, error handling, BE/LE
+# ---------------------------------------------------------------------------
+
+TEST_PMIC_C = r"""
+#include <stdarg.h>
+#include "sdcc_compat.h"
+#include "it5570_mmio.h"
+#include "ec_globals.h"
+#include "sim_harness.h"
+
+/* Production symbols from src/pmic.c */
+extern uint8_t pmic_set_stage_ab(void);
+extern uint8_t pmic_enable_rails_ok_d13a(void);
+extern uint8_t rRenByte(uint8_t slave_idx, uint8_t sub_addr, uint8_t reg, uint8_t *out_val);
+extern uint8_t wRenByte(uint8_t slave_idx, uint8_t sub_addr, uint8_t reg, uint8_t val);
+extern uint8_t wPMIC15475_byte(uint8_t reg, uint8_t val);
+extern uint8_t rPMIC15475_byte(uint8_t reg, uint8_t *out_val);
+extern uint8_t wPMIC25475_byte(uint8_t reg, uint8_t val);
+extern uint8_t rPMIC25475_byte(uint8_t reg, uint8_t *out_val);
+extern uint8_t wPMIC35475_byte(uint8_t reg, uint8_t val);
+extern uint8_t rPMIC35475_byte(uint8_t reg, uint8_t *out_val);
+extern uint8_t pmic2_rmw_bits(uint8_t reg, uint8_t mask, uint8_t val);
+extern uint8_t pmic1_rmw_bits(uint8_t reg, uint8_t mask, uint8_t val);
+extern void pmic_compare_table_log(pmic_cfg_entry_t *dst_tbl,
+                                   const pmic_cfg_entry_t *src_tbl,
+                                   uint8_t count);
+extern uint8_t CheckPMICVersion(const __code pmic_cfg_entry_t *cfg_tbl, uint8_t pmic_idx);
+extern uint8_t update_i2c2_acpi_pmic2(const __code pmic_cfg_entry_t *cfg_tbl);
+extern uint8_t update_i2c1_hid_pmic1(const __code pmic_cfg_entry_t *cfg_tbl);
+extern uint8_t update_i2c3_csu_pmic3(const __code pmic_cfg_entry_t *cfg_tbl);
+extern void pmic2_set_rail_volt(uint8_t rail_idx, uint16_t voltage_mv);
+extern void pmic2_set_rail_en(uint8_t rail_idx, uint8_t enable);
+extern uint8_t check_board_id_sku(void);
+extern uint8_t wPMIC1_byte(uint8_t reg, uint8_t val);
+extern uint8_t wPMIC2_byte(uint8_t reg, uint8_t val);
+extern uint8_t wPMIC3_byte(uint8_t reg, uint8_t val);
+extern uint8_t wCsuPM(uint16_t addr, uint16_t val);
+extern uint8_t rCsuPM(uint16_t *out_value);
+extern void wPM_reg(uint8_t reg_addr);
+
+/* Shared overlay globals expected by src/pmic.c */
+#define g_i2c_xfer_cmd      XDATA_REG(uint8_t, 0x96c0)
+#define g_i2c_xfer_buf_hi   XDATA_REG(uint8_t, 0x96c1)
+#define g_i2c_xfer_buf_lo   XDATA_REG(uint8_t, 0x96c2)
+#define g_i2c_xfer_pec_en   XDATA_REG(uint8_t, 0x96c3)
+
+__xdata uint8_t  g_smb_ext_addr_96b1;
+__xdata uint16_t g_smb_ext_len_96b2;
+__xdata uint16_t g_smb_ext_buf_96b4;
+__xdata uint16_t g_smb_ext_len_96ba;
+__xdata uint16_t g_smb_ext_buf_96bc;
+__xdata uint8_t  g_smb_ext_pec_96be;
+
+/* Mock state in XDATA */
+static __xdata uint8_t  m_log_cnt;
+static __xdata uint8_t  m_log_args[5];
+static __xdata uint8_t  m_i2c_cnt;
+static __xdata uint8_t  m_last_ch;
+static __xdata uint8_t  m_last_mode;
+static __xdata uint8_t  m_last_addr;
+static __xdata uint8_t  m_last_cmd;
+static __xdata uint8_t  m_last_pec;
+static __xdata uint8_t  m_last_wr_val;
+static __xdata uint8_t  m_i2c_fail_cnt;     /* fail next N i2c_master_cmd_xfer calls */
+static __xdata uint8_t  m_i2c_force_fail;   /* 1 = always fail i2c_master_cmd_xfer */
+static __xdata uint8_t  m_i2c_fail_reg;     /* if != 0xff, fail reads/writes to this reg */
+static __xdata uint8_t  m_reg_file[3][256]; /* simulated register maps for PMIC ch 0..2 */
+static __xdata uint8_t  m_ren_rd_val;
+static __xdata uint8_t  m_reg_seen_33;
+
+static __xdata uint8_t  m_ext_wr_cnt;
+static __xdata uint8_t  m_ext_wr_ch;
+static __xdata uint8_t  m_ext_wr_addr;
+static __xdata uint16_t m_ext_wr_len;
+static __xdata uint8_t  m_ext_wr_bytes[4];
+static __xdata uint8_t  m_ext_wr_ret;
+static __xdata uint8_t  m_ext_rd_ch;
+static __xdata uint8_t  m_ext_rd_addr;
+static __xdata uint8_t  m_ext_rd_bytes[2];
+static __xdata uint8_t  m_ext_rd_ret;
+static __xdata uint8_t  m_nop_cnt;
+static __xdata uint16_t m_nop_last;
+static __xdata uint8_t  m_smb_init_b_cnt;
+
+void ec_log_printf(uint8_t enable, const char *fmt, ...)
+{
+    va_list ap;
+    (void)enable;
+    m_log_cnt++;
+    /* Capture 5 byte-sized varargs when pmic_compare_table_log format is used */
+    if (fmt[0] == '%' && fmt[1] == 'b' && fmt[2] == 'd' && fmt[3] == ':') {
+        va_start(ap, fmt);
+        m_log_args[0] = (uint8_t)va_arg(ap, int);
+        m_log_args[1] = (uint8_t)va_arg(ap, int);
+        m_log_args[2] = (uint8_t)va_arg(ap, int);
+        m_log_args[3] = (uint8_t)va_arg(ap, int);
+        m_log_args[4] = (uint8_t)va_arg(ap, int);
+        va_end(ap);
+    }
+}
+
+uint8_t i2c_master_cmd_xfer(uint8_t ch, uint8_t mode, uint8_t slave_addr)
+{
+    uint16_t ptr = ((uint16_t)g_i2c_xfer_buf_hi << 8) | g_i2c_xfer_buf_lo;
+    __xdata uint8_t *buf = (__xdata uint8_t *)ptr;
+
+    m_i2c_cnt++;
+    m_last_ch   = ch;
+    m_last_mode = mode;
+    m_last_addr = slave_addr;
+    m_last_cmd  = g_i2c_xfer_cmd;
+    m_last_pec  = g_i2c_xfer_pec_en;
+
+    if (m_last_cmd == 0x33U) {
+        m_reg_seen_33++;
+    }
+
+    if (m_i2c_force_fail != 0U) {
+        return 0U;
+    }
+    if (m_i2c_fail_cnt != 0U) {
+        m_i2c_fail_cnt--;
+        return 0U;
+    }
+    if ((m_i2c_fail_reg != 0xffU) && (m_last_cmd == m_i2c_fail_reg)) {
+        return 0U;
+    }
+
+    if ((mode & 0x80U) != 0U) {
+        m_last_wr_val = buf[0];
+        if (ch < 3U) {
+            m_reg_file[ch][m_last_cmd] = buf[0];
+        }
+    } else {
+        if (ch == 5U) {
+            buf[0] = m_ren_rd_val;
+        } else if (ch < 3U) {
+            buf[0] = m_reg_file[ch][m_last_cmd];
+        }
+    }
+    return 1U;
+}
+
+uint8_t ite_smbus_ext_helper(uint8_t ch)
+{
+    __xdata uint8_t *buf = (__xdata uint8_t *)g_smb_ext_buf_96b4;
+    uint8_t i;
+
+    m_ext_wr_cnt++;
+    m_ext_wr_ch   = ch;
+    m_ext_wr_addr = g_smb_ext_addr_96b1;
+    m_ext_wr_len  = g_smb_ext_len_96b2;
+    for (i = 0U; i < 4U; i++) {
+        m_ext_wr_bytes[i] = buf[i];
+    }
+    return m_ext_wr_ret;
+}
+
+uint8_t ite_smbus_ext_xfer(uint8_t ch, uint8_t slave_addr)
+{
+    __xdata uint8_t *buf = (__xdata uint8_t *)g_smb_ext_buf_96bc;
+
+    m_ext_rd_ch   = ch;
+    m_ext_rd_addr = slave_addr;
+    if (m_ext_rd_ret == 1U) {
+        buf[0] = m_ext_rd_bytes[0];
+        buf[1] = m_ext_rd_bytes[1];
+    }
+    return m_ext_rd_ret;
+}
+
+void power_smbus_regs_init_b(void) { m_smb_init_b_cnt++; }
+void greenpak_update(void) {}
+void timer1_delay_ms(uint16_t ms) { (void)ms; }
+void busy_wait_nop_loops(uint16_t loops) { m_nop_cnt++; m_nop_last = loops; }
+
+static void reset_mocks(void)
+{
+    m_log_cnt        = 0U;
+    m_i2c_cnt        = 0U;
+    m_i2c_fail_cnt   = 0U;
+    m_i2c_force_fail = 0U;
+    m_i2c_fail_reg   = 0xffU;
+    m_reg_seen_33    = 0U;
+    m_ext_wr_cnt     = 0U;
+    m_ext_wr_ret     = 1U;
+    m_ext_rd_ret     = 1U;
+    m_nop_cnt        = 0U;
+    m_nop_last       = 0U;
+    m_smb_init_b_cnt = 0U;
+}
+
+/* Custom 37-entry table: entry 0 uses custom reg 0x33 (not 0x10), entry 35 is
+ * reg 0x51 version=0x2a, entry 36 is commit reg 0x43 val=0xd0. */
+static const __code pmic_cfg_entry_t s_test_cfg_tbl[37] = {
+    { 0x33U, 0xaaU }, { 0x11U, 0x01U }, { 0x12U, 0x02U }, { 0x13U, 0x03U },
+    { 0x14U, 0x04U }, { 0x15U, 0x05U }, { 0x16U, 0x06U }, { 0x17U, 0x07U },
+    { 0x18U, 0x08U }, { 0x19U, 0x09U }, { 0x1aU, 0x0aU }, { 0x1bU, 0x0bU },
+    { 0x1cU, 0x0cU }, { 0x1dU, 0x0dU }, { 0x1eU, 0x0eU }, { 0x20U, 0x10U },
+    { 0x21U, 0x11U }, { 0x22U, 0x12U }, { 0x23U, 0x13U }, { 0x24U, 0x14U },
+    { 0x25U, 0x15U }, { 0x26U, 0x16U }, { 0x27U, 0x17U }, { 0x28U, 0x18U },
+    { 0x29U, 0x19U }, { 0x2aU, 0x1aU }, { 0x2bU, 0x1bU }, { 0x2cU, 0x1cU },
+    { 0x2dU, 0x1dU }, { 0x2eU, 0x1eU }, { 0x40U, 0x20U }, { 0x41U, 0x21U },
+    { 0x42U, 0x22U }, { 0x44U, 0x24U }, { 0x45U, 0x25U }, { 0x51U, 0x2aU },
+    { 0x43U, 0xd0U }
+};
+
+static const __code pmic_cfg_entry_t s_cmp_src[3] = {
+    { 0x10U, 0x81U }, { 0x24U, 0x90U }, { 0x51U, 0x3cU }
+};
+static __xdata pmic_cfg_entry_t s_cmp_dst[3];
+
+static void seed_pmic_regs(uint8_t ch)
+{
+    uint8_t i;
+    for (i = 0U; i < 37U; i++) {
+        m_reg_file[ch][s_test_cfg_tbl[i].reg] = s_test_cfg_tbl[i].val;
+    }
+}
+
+void main(void)
+{
+    uint8_t ret;
+    uint8_t stack_byte;
+    uint16_t stack_word;
+
+    /* 1. Boot helpers: pmic_set_stage_ab & pmic_enable_rails_ok_d13a */
+    g_pwr_seq_stage = 0U;
+    ITE_GPIO_GPDRE = 0x01U;
+    ITE_GPIO_GPDRH = 0x02U;
+    ret = pmic_set_stage_ab();
+    sim_record((ret == 1U) && (g_pwr_seq_stage == 0xabU),
+               "pmic_set_stage_ab sets g_pwr_seq_stage=0xab, returns 1");
+    ret = pmic_enable_rails_ok_d13a();
+    sim_record((ret == 1U) && (ITE_GPIO_GPDRE == 0x21U) && (ITE_GPIO_GPDRH == 0x0aU),
+               "pmic_enable_rails_ok_d13a sets GPDRE.5 & GPDRH.3 preserving other bits");
+
+    /* 2. rRenByte: 8-bit addr framing, --stack-auto ptr, and failure preservation */
+    reset_mocks();
+    m_ren_rd_val = 0xa5U;
+    stack_byte = 0x77U;
+    ret = rRenByte(0x05U, 0x03U, 0xcaU, &stack_byte);
+    sim_record((ret == 1U) && (stack_byte == 0xa5U) &&
+               (m_last_ch == 5U) && (m_last_mode == 0x08U) &&
+               (m_last_addr == 0x56U) && (m_last_cmd == 0xcaU) &&
+               (m_last_pec == 0U) && (m_log_cnt == 0U),
+               "rRenByte ok: ch=5, mode=0x08, addr8=0x56, stack ptr updated");
+
+    reset_mocks();
+    m_i2c_force_fail = 1U;
+    stack_byte = 0x5cU;
+    ret = rRenByte(0x05U, 0x03U, 0xcaU, &stack_byte);
+    sim_record((ret == 0U) && (stack_byte == 0x5cU) && (m_log_cnt == 1U),
+               "rRenByte fail: returns 0, preserves *out_val, logs fail");
+
+    /* 3. wRenByte: success, reg 0xe3 NACK-as-success fix, and normal reg NACK */
+    reset_mocks();
+    g_ren_wr_err_code = 0U;
+    ret = wRenByte(0x05U, 0x03U, 0x12U, 0x3cU);
+    sim_record((ret == 1U) && (m_last_ch == 5U) && (m_last_mode == 0x88U) &&
+               (m_last_addr == 0x56U) && (m_last_cmd == 0x12U) &&
+               (m_last_wr_val == 0x3cU) && (g_ren_wr_err_code == 0x56U) &&
+               (m_log_cnt == 0U),
+               "wRenByte ok: ch=5, mode=0x88, addr8=0x56, val=0x3c");
+
+    reset_mocks();
+    m_i2c_force_fail = 1U;
+    ret = wRenByte(0x02U, 0x00U, 0xe3U, 0x80U);
+    sim_record((ret == 1U) && (m_log_cnt == 0U) && (g_ren_wr_err_code == 0x20U),
+               "wRenByte reg=0xe3 NACK: returns 1 (success) and suppresses log");
+
+    reset_mocks();
+    m_i2c_force_fail = 1U;
+    ret = wRenByte(0x02U, 0x00U, 0x10U, 0x80U);
+    sim_record((ret == 0U) && (m_log_cnt == 1U) && (g_ren_wr_err_code == 0x20U),
+               "wRenByte reg!=0xe3 NACK: returns 0 and logs fail");
+
+    /* 4. rPMIC1/2/35475_byte: channels 0/1/2, addr 0xc0, 0x52 log suppress, fail preserve */
+    reset_mocks();
+    m_reg_file[0][0x51U] = 0x11U;
+    m_reg_file[1][0x51U] = 0x22U;
+    m_reg_file[2][0x51U] = 0x33U;
+    stack_byte = 0U;
+    ret = rPMIC15475_byte(0x51U, &stack_byte);
+    sim_record((ret == 1U) && (stack_byte == 0x11U) && (m_last_ch == 0U) && (m_last_addr == 0xc0U),
+               "rPMIC15475_byte ok: ch=0, addr=0xc0, stack ptr=0x11");
+    ret = rPMIC25475_byte(0x51U, &stack_byte);
+    sim_record((ret == 1U) && (stack_byte == 0x22U) && (m_last_ch == 1U) && (m_last_addr == 0xc0U),
+               "rPMIC25475_byte ok: ch=1, addr=0xc0, stack ptr=0x22");
+    ret = rPMIC35475_byte(0x51U, &stack_byte);
+    sim_record((ret == 1U) && (stack_byte == 0x33U) && (m_last_ch == 2U) && (m_last_addr == 0xc0U),
+               "rPMIC35475_byte ok: ch=2, addr=0xc0, stack ptr=0x33");
+
+    reset_mocks();
+    m_i2c_force_fail = 1U;
+    stack_byte = 0x99U;
+    ret = rPMIC15475_byte(0x52U, &stack_byte);
+    sim_record((ret == 0U) && (stack_byte == 0x99U) && (m_log_cnt == 0U),
+               "rPMIC15475_byte(0x52) fail: preserves *out_val & suppresses log");
+    ret = rPMIC25475_byte(0x51U, &stack_byte);
+    sim_record((ret == 0U) && (stack_byte == 0x99U) && (m_log_cnt == 1U),
+               "rPMIC25475_byte(0x51) fail: preserves *out_val & logs fail");
+
+    /* 5. pmic2_rmw_bits (0x947f) & pmic1_rmw_bits (0x9487) distinct shift slots */
+    reset_mocks();
+    m_reg_file[1][0x12U] = 0xe3U;
+    m_reg_file[0][0x14U] = 0x9fU;
+    g_pmic2_rmw_shift = 2U;
+    g_pmic1_rmw_shift = 5U;
+    ret = pmic2_rmw_bits(0x12U, 0x07U, 0x05U);
+    sim_record((ret == 1U) && (m_reg_file[1][0x12U] == 0xf7U),
+               "pmic2_rmw_bits uses g_pmic2_rmw_shift(0x947f)=2: 0xe3 -> 0xf7");
+    ret = pmic1_rmw_bits(0x14U, 0x03U, 0x02U);
+    sim_record((ret == 1U) && (m_reg_file[0][0x14U] == 0xdfU),
+               "pmic1_rmw_bits uses g_pmic1_rmw_shift(0x9487)=5: 0x9f -> 0xdf");
+
+    /* 6. pmic2_set_rail_volt & pmic2_set_rail_en */
+    reset_mocks();
+    m_reg_file[1][0x23U] = 0xfcU; /* upper bits [7:2] must be preserved */
+    m_reg_file[1][0x24U] = 0x00U;
+    pmic2_set_rail_volt(2U, 800U); /* base=0x10 -> regs 0x23/0x24, code=400=0x0190 */
+    sim_record((m_reg_file[1][0x23U] == 0xfdU) && (m_reg_file[1][0x24U] == 0x90U),
+               "pmic2_set_rail_volt(rail=2, 800mV): reg 0x23=0xfd, 0x24=0x90");
+
+    m_reg_file[1][0x2aU] = 0xbfU; /* bit 6 = 0, others 1 */
+    pmic2_set_rail_en(3U, 1U);    /* reg 3*8+0x12 = 0x2a, bit 6 -> 1 */
+    ret = m_reg_file[1][0x2aU];
+    pmic2_set_rail_en(3U, 0U);    /* bit 6 -> 0 */
+    sim_record((ret == 0xffU) && (m_reg_file[1][0x2aU] == 0xbfU),
+               "pmic2_set_rail_en(rail=3): toggles reg 0x2a bit 6 only");
+
+    /* 7. pmic_compare_table_log: copies both .reg & .val and logs (i, dst.reg, dst.val, src.reg, src.val) */
+    reset_mocks();
+    s_cmp_dst[0].reg = 0xffU; s_cmp_dst[0].val = 0xffU;
+    s_cmp_dst[1].reg = 0xffU; s_cmp_dst[1].val = 0xffU;
+    s_cmp_dst[2].reg = 0xffU; s_cmp_dst[2].val = 0xffU;
+    pmic_compare_table_log(s_cmp_dst, s_cmp_src, 3U);
+    sim_record((s_cmp_dst[0].reg == 0x10U) && (s_cmp_dst[0].val == 0x81U) &&
+               (s_cmp_dst[1].reg == 0x24U) && (s_cmp_dst[1].val == 0x90U) &&
+               (s_cmp_dst[2].reg == 0x51U) && (s_cmp_dst[2].val == 0x3cU) &&
+               (m_log_cnt == 3U) && (m_log_args[0] == 2U) &&
+               (m_log_args[1] == 0x51U) && (m_log_args[2] == 0x3cU) &&
+               (m_log_args[3] == 0x51U) && (m_log_args[4] == 0x3cU),
+               "pmic_compare_table_log copies .reg+.val and logs exact arg order");
+
+    /* 8. update_i2c1/2/3: uses cfg_tbl[i].reg, masks reg 0x43 with 0xbf, sets GPDRM */
+    reset_mocks();
+    seed_pmic_regs(0U);
+    seed_pmic_regs(1U);
+    seed_pmic_regs(2U);
+    /* Differ only in bit 6 on commit reg 0x43 (0x90 vs 0xd0 -> masked equal under 0xbf) */
+    m_reg_file[0][0x43U] = 0x90U;
+    m_reg_file[1][0x43U] = 0x90U;
+    m_reg_file[2][0x43U] = 0x90U;
+    ITE_GPIO_GPDRM = 0x00U;
+    sim_record((update_i2c1_hid_pmic1(s_test_cfg_tbl) == 0U) &&
+               (update_i2c2_acpi_pmic2(s_test_cfg_tbl) == 0U) &&
+               (update_i2c3_csu_pmic3(s_test_cfg_tbl) == 0U) &&
+               (m_reg_seen_33 == 3U) && (ITE_GPIO_GPDRM == 0x13U),
+               "update_i2c1/2/3 use cfg_tbl[i].reg (0x33), mask 0x43&0xbf, set GPDRM 0x13");
+
+    reset_mocks();
+    seed_pmic_regs(1U);
+    m_reg_file[1][0x43U] = 0xd1U; /* bit 0 differs -> must fail */
+    ITE_GPIO_GPDRM = 0x00U;
+    ret = update_i2c2_acpi_pmic2(s_test_cfg_tbl);
+    sim_record((ret == 1U) && (ITE_GPIO_GPDRM == 0x00U) && (m_log_cnt == 1U),
+               "update_i2c2 fails on reg 0x43 non-bit6 mismatch without setting GPDRM");
+
+    /* 9. wPMIC1/2/3_byte retry loop: 1 initial + 3 retries = 4 attempts max */
+    reset_mocks();
+    m_i2c_fail_cnt = 3U; /* fail 3 times, succeed on 4th */
+    ret = wPMIC1_byte(0x10U, 0x55U);
+    sim_record((ret == 1U) && (m_i2c_cnt == 4U) && (m_log_cnt == 0U),
+               "wPMIC1_byte succeeds on 4th attempt (3 retries), no error log");
+
+    reset_mocks();
+    m_i2c_force_fail = 1U;
+    ret = wPMIC2_byte(0x10U, 0x55U);
+    sim_record((ret == 0U) && (m_i2c_cnt == 4U) && (m_log_cnt == 1U),
+               "wPMIC2_byte aborts after 4 attempts (3 retries) and logs fail");
+
+    reset_mocks();
+    m_i2c_fail_cnt = 1U;
+    ret = wPMIC3_byte(0x10U, 0x7aU);
+    sim_record((ret == 1U) && (m_i2c_cnt == 2U) && (m_last_ch == 2U) && (m_reg_file[2][0x10U] == 0x7aU),
+               "wPMIC3_byte succeeds on 2nd attempt on ch 2");
+
+    /* 10. wCsuPM (0x08 addr fix + BE frame), rCsuPM (BE->LE), and wPM_reg float encoding */
+    reset_mocks();
+    g_smb_ext_addr_96b1 = 0xfeU; /* poison to verify wCsuPM overwrites with 0x08 */
+    ret = wCsuPM(0x0015U, 0x2a07U);
+    sim_record((ret == 1U) && (m_ext_wr_ch == 2U) && (m_ext_wr_addr == 0x08U) &&
+               (m_ext_wr_len == 4U) &&
+               (m_ext_wr_bytes[0] == 0x00U) && (m_ext_wr_bytes[1] == 0x15U) &&
+               (m_ext_wr_bytes[2] == 0x2aU) && (m_ext_wr_bytes[3] == 0x07U) &&
+               (m_log_cnt == 0U),
+               "wCsuPM sets g_smb_ext_addr_96b1=0x08, len=4, BE [00 15 2a 07]");
+
+    reset_mocks();
+    m_ext_rd_bytes[0] = 0x19U;
+    m_ext_rd_bytes[1] = 0x80U;
+    stack_word = 0U;
+    ret = rCsuPM(&stack_word);
+    sim_record((ret == 1U) && (m_ext_rd_ch == 2U) && (m_ext_rd_addr == 0x08U) &&
+               (g_smb_ext_len_96ba == 2U) && (g_smb_ext_pec_96be == 0U) &&
+               (stack_word == 0x1980U) && (m_log_cnt == 1U),
+               "rCsuPM converts BE [19 80] -> SDCC LE 0x1980 into stack ptr");
+
+    reset_mocks();
+    g_temp_sensor_filtered[0] = 25.0f;
+    g_temp_sensor_filtered[1] = 31.4f;
+    g_temp_sensor_filtered[2] = 42.75f;
+    g_temp_sensor_filtered[3] = 50.9f;
+    g_temp_sensor_filtered[4] = 60.1f;
+    g_temp_sensor_filtered[5] = 72.3f;
+    wPM_reg(2U);
+    sim_record((m_ext_wr_cnt == 1U) && (m_ext_wr_addr == 0x08U) &&
+               (m_ext_wr_bytes[0] == 0x00U) && (m_ext_wr_bytes[1] == 0x12U) &&
+               (m_ext_wr_bytes[2] == 0x2aU) && (m_ext_wr_bytes[3] == 0x07U),
+               "wPM_reg(2) encodes 42.75C -> addr 0x0012, val 0x2a07");
+
+    reset_mocks();
+    wPM_reg(6U);
+    sim_record((m_ext_wr_cnt == 6U) && (m_nop_cnt == 6U) && (m_nop_last == 1000U) &&
+               (m_log_cnt == 6U) && (m_ext_wr_bytes[1] == 0x15U) &&
+               (m_ext_wr_bytes[2] == 72U) && (m_ext_wr_bytes[3] == 3U),
+               "wPM_reg(6) sends all 6 channels (0x10..0x15) with 1000-loop delays");
+
+    reset_mocks();
+    wPM_reg(7U);
+    sim_record((m_ext_wr_cnt == 0U) && (m_log_cnt == 0U),
+               "wPM_reg(7) out-of-range is a no-op");
+
+    /* 11. CheckPMICVersion & check_board_id_sku */
+    reset_mocks();
+    m_reg_file[0][0x51U] = 0x2aU;
+    m_reg_file[1][0x51U] = 0x99U; /* mismatch vs 0x2a */
+    g_ec_cmd_state_9383[0] = 0U;
+    g_ec_cmd_state_9383[1] = 0U;
+    sim_record((CheckPMICVersion(s_test_cfg_tbl, 0U) == 0U) &&
+               (g_ec_cmd_state_9383[0] == 0x2aU) &&
+               (CheckPMICVersion(s_test_cfg_tbl, 1U) == 1U) &&
+               (g_ec_cmd_state_9383[1] == 0x99U) &&
+               (CheckPMICVersion(s_test_cfg_tbl, 3U) == 0U),
+               "CheckPMICVersion: match->0, mismatch->1, invalid idx->0, updates 0x9383[]");
+
+    reset_mocks();
+    m_reg_file[0][0x51U] = 0x00U;
+    m_reg_file[1][0x51U] = 0x00U;
+    m_reg_file[2][0x51U] = 0x00U;
+    g_board_id_cur = 0xf2U; /* sku = 0xf2 & 0x07 = 2 (<=3 -> sku0 tables) */
+    ret = check_board_id_sku();
+    sim_record((ret == 0U) && (m_smb_init_b_cnt == 1U),
+               "check_board_id_sku masks upper bits (0xf2->sku=2), calls power_smbus_regs_init_b");
+
+    sim_done();
+}
+"""
+
 def compile_rel(src_c: Path, out_rel: Path, extra_inc: Path, use_banked: bool = False) -> None:
     cflags = [f for f in SDCC_UNIT_CFLAGS if not (use_banked and f == "-DBANKED=")]
     cmd = [SDCC_BIN, *cflags, f"-I{extra_inc}", "-c", str(src_c), "-o", str(out_rel)]
@@ -3079,6 +3548,16 @@ def main() -> int:
             [ec_globals_rel],
             None,
             ["-Wl-bGSINIT0=0x0070"],
+            False,
+        ),
+        (
+            "pmic",
+            "pmic.c framing, bitmasks/polarities, retries, error paths & BE/LE",
+            TEST_PMIC_C,
+            [ROOT_DIR / "src" / "pmic.c"],
+            [ec_globals_rel],
+            None,
+            None,
             False,
         ),
     ]
