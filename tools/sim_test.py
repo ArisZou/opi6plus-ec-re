@@ -2380,14 +2380,42 @@ TEST_WUC_ENABLE_C = r"""
 
 extern void ite_wuc_enable_pin(uint8_t wuc_id, uint8_t edge_mode, uint8_t intc_en);
 extern uint8_t pca9535_read_board_id(void);
+extern uint8_t pca9535_write_reg(uint8_t reg, uint8_t value);
+extern uint8_t pca9535_read_reg(uint8_t reg, uint8_t __xdata *out_val);
+extern uint8_t ioexp_check_present(void);
 extern void charger_pre_step_a900(void);
+extern void charger_secondary_poll(void);
 extern void charger_mirror_opt_regs(void);
 extern void charger_budget_and_rate_update(void);
+extern void gpio_dump_gpcr(uint16_t gpcr_addr, char port_letter);
+extern void gpio_poll_port_a_pd_int(void);
+extern void gpio_poll_port_b_pwr_key(void);
+extern void gpio_poll_port_d_prochot_rst(void);
+extern void gpio_poll_port_h_slp_pg(void);
+extern uint8_t OS_RGPIO(uint8_t pin_id);
+extern void OS_WGPIO(uint8_t pin_id, uint8_t value);
 
 static __xdata uint8_t  m_pca_log_hits;
 static __xdata uint16_t m_pca_log_word;
 static __xdata uint8_t  m_pca_log_b0;
 static __xdata uint8_t  m_pca_log_b1;
+static __xdata uint8_t  m_gpcr_log_lvl[8];
+static __xdata uint8_t  m_i2c_calls;
+static __xdata uint8_t  m_i2c_last_ch;
+static __xdata uint8_t  m_i2c_last_mode;
+static __xdata uint8_t  m_i2c_last_addr;
+static __xdata uint8_t  m_i2c_last_hdr;
+static __xdata uint8_t  m_i2c_last_hi;
+static __xdata uint8_t  m_i2c_last_lo;
+static __xdata uint8_t  m_i2c_last_pad;
+static __xdata uint8_t  m_acpi_calls;
+static __xdata uint8_t  m_backup_calls;
+static __xdata uint32_t m_backup_last_reason;
+static __xdata uint8_t  m_pd_port_id;
+static __xdata uint8_t  m_pd_p1_att;
+static __xdata uint8_t  m_pd_p2_att;
+static __xdata uint8_t  m_pd_parse_calls;
+static __xdata uint8_t  m_pd_parse_last_reg;
 
 /* Minimal stubs for unrelated externs referenced by other functions in src/gpio.c */
 void ec_log_printf(uint8_t enable, const char *fmt, ...)
@@ -2401,21 +2429,45 @@ void ec_log_printf(uint8_t enable, const char *fmt, ...)
         m_pca_log_b1   = (uint8_t)va_arg(ap, int);
         va_end(ap);
         m_pca_log_hits++;
+    } else if (fmt[0] == 'G' && fmt[1] == 'P' && fmt[2] == 'C' && fmt[3] == 'R') {
+        uint8_t pin;
+        va_start(ap, fmt);
+        (void)va_arg(ap, int);          /* port_letter */
+        pin = (uint8_t)va_arg(ap, int); /* pin */
+        (void)va_arg(ap, int);          /* gpcr */
+        (void)va_arg(ap, const char *); /* dir */
+        (void)va_arg(ap, const char *); /* pull_up */
+        (void)va_arg(ap, const char *); /* pull_down */
+        if (pin < 8U) {
+            m_gpcr_log_lvl[pin] = (uint8_t)va_arg(ap, int);
+        }
+        va_end(ap);
     }
 }
-uint8_t i2c_master_cmd_xfer(uint8_t ch, uint8_t mode, uint8_t addr) { (void)ch; (void)mode; (void)addr; return 1U; }
+uint8_t i2c_master_cmd_xfer(uint8_t ch, uint8_t mode, uint8_t addr)
+{
+    m_i2c_calls++;
+    m_i2c_last_ch   = ch;
+    m_i2c_last_mode = mode;
+    m_i2c_last_addr = addr;
+    m_i2c_last_hdr  = XDATA_REG(uint8_t, 0x96c0);
+    m_i2c_last_hi   = XDATA_REG(uint8_t, 0x96c1);
+    m_i2c_last_lo   = XDATA_REG(uint8_t, 0x96c2);
+    m_i2c_last_pad  = XDATA_REG(uint8_t, 0x96c3);
+    return 1U;
+}
 uint8_t i2c_master_write_read(uint8_t ch, uint8_t addr_r, uint8_t addr_w) { (void)ch; (void)addr_r; (void)addr_w; return 0U; }
 uint8_t i2c_bus_wait_ready(uint8_t ch, uint8_t timeout_mode) { (void)ch; (void)timeout_mode; return 0U; }
-void acpi_int_event_set(uint32_t event_mask) { (void)event_mask; }
+void acpi_int_event_set(uint32_t event_mask) { (void)event_mask; m_acpi_calls++; }
 void led_blink_update(void) {}
 void bat_poll_status_and_protect(void) {}
-uint8_t pd_trigger_interrupt_slave(void) { return 0U; }
-uint8_t pd_get_port1_attached(void) { return 0U; }
-uint8_t pd_get_port2_attached(void) { return 0U; }
-void pd_parse_src_pdo(uint8_t reg_addr) { (void)reg_addr; }
+uint8_t pd_trigger_interrupt_slave(void) { return m_pd_port_id; }
+uint8_t pd_get_port1_attached(void) { return m_pd_p1_att; }
+uint8_t pd_get_port2_attached(void) { return m_pd_p2_att; }
+void pd_parse_src_pdo(uint8_t reg_addr) { m_pd_parse_calls++; m_pd_parse_last_reg = reg_addr; }
 void delay_ms_busy(uint16_t ms) { (void)ms; }
 void pwm_set_duty_pct(uint8_t channel, uint8_t duty_pct) { (void)channel; (void)duty_pct; }
-void ec_backup_regs_sync(uint32_t power_off_reason) { (void)power_off_reason; }
+void ec_backup_regs_sync(uint32_t power_off_reason) { m_backup_calls++; m_backup_last_reason = power_off_reason; }
 void smfi_spi_bus_select_ext(void) {}
 void ext_flash_update_board_id(uint8_t cur_id, uint8_t flash_id, uint8_t method) { (void)cur_id; (void)flash_id; (void)method; }
 void kbs_clear_kso_idle(void) {}
@@ -2560,6 +2612,155 @@ void main(void)
                (g_charger_timeout_reg == 0xe109U) &&
                (g_chg_idle_tick_div == 1U),
                "charger_budget_and_rate_update: LE 0x8310 override & LE 0x8528 bits 5/6 inhibit");
+
+    /* 7. charger_secondary_poll: ROM table 0x3a12/0x3a4e lookup, mode/addr 0x12, 0x858e clear */
+    g_charger_mode_reg         = 0x1234U;
+    XDATA_REG(uint8_t, 0x8480) = 0x00U;
+    XDATA_REG(uint8_t, 0x8481) = 0x02U; /* phase-0 entry [2]: {0x8c, 0x12, 0x83, 0x80} */
+    m_i2c_calls = 0U;
+    charger_secondary_poll();
+    sim_record((g_charger_mode_reg == 0U) &&
+               (m_i2c_calls == 1U) &&
+               (m_i2c_last_ch == 4U) &&
+               (m_i2c_last_mode == 0x8cU) &&
+               (m_i2c_last_addr == 0x12U) &&
+               (m_i2c_last_hdr == 0x12U) &&
+               (m_i2c_last_hi == 0x83U) &&
+               (m_i2c_last_lo == 0x80U) &&
+               (m_i2c_last_pad == 0U) &&
+               (XDATA_REG(uint8_t, 0x8481) == 0x03U),
+               "charger_secondary_poll: phase0[2] clears 0x858e & xfers 0x8c/0x12->0x8380 @0x12");
+
+    /* Phase-0 wrap at cnt=15 with 0x8594==0 aborts cleanly; with 0x8594!=0 sets bit0 & runs [0] */
+    XDATA_REG(uint8_t, 0x8480) = 0x00U;
+    XDATA_REG(uint8_t, 0x8481) = 15U;
+    XDATA_REG(uint16_t, 0x8594) = 0x0000U;
+    m_i2c_calls = 0U;
+    charger_secondary_poll();
+    sim_record((m_i2c_calls == 0U) &&
+               (XDATA_REG(uint8_t, 0x8480) == 0x00U) &&
+               (XDATA_REG(uint8_t, 0x8481) == 0x00U),
+               "charger_secondary_poll: cnt=15 with 0x8594==0 resets state & returns");
+
+    XDATA_REG(uint8_t, 0x8481) = 15U;
+    XDATA_REG(uint16_t, 0x8594) = 0x0055U;
+    charger_secondary_poll();
+    sim_record((m_i2c_calls == 1U) &&
+               (XDATA_REG(uint8_t, 0x8480) == 0x01U) &&
+               (XDATA_REG(uint8_t, 0x8481) == 0x01U) &&
+               (m_i2c_last_mode == 0x0cU) && (m_i2c_last_hdr == 0xfeU) &&
+               (m_i2c_last_hi == 0x85U) && (m_i2c_last_lo == 0x92U),
+               "charger_secondary_poll: cnt=15 with 0x8594!=0 transitions to phase1 & runs phase0[0]");
+
+    XDATA_REG(uint8_t, 0x8481) = 4U; /* phase-1 entry [4]: {0x0c, 0x12, 0x85, 0x9a} */
+    m_i2c_calls = 0U;
+    charger_secondary_poll();
+    sim_record((m_i2c_calls == 1U) &&
+               (m_i2c_last_mode == 0x0cU) && (m_i2c_last_addr == 0x12U) &&
+               (m_i2c_last_hdr == 0x12U) && (m_i2c_last_hi == 0x85U) && (m_i2c_last_lo == 0x9aU) &&
+               (XDATA_REG(uint8_t, 0x8481) == 5U),
+               "charger_secondary_poll: phase1[4] reads reg 0x12 -> 0x859a");
+
+    /* 8. gpio_dump_gpcr: reads GPDR at 0x15c0 + port_letter (0x1601 for 'A'), NOT gpcr_addr */
+    {
+        uint8_t i;
+        for (i = 0U; i < 8U; i++) {
+            XDATA_REG(uint8_t, (uint16_t)(0x1610U + i)) = 0x80U; /* INPUT mode */
+            m_gpcr_log_lvl[i] = 0xffU;
+        }
+        XDATA_REG(uint8_t, 0x1610) = 0x40U; /* GPCRA0=0x40 (bit2=0, bit6=1) */
+        ITE_GPIO_GPDRA = 0x04U;             /* GPDRA bit2=1, bit6=0 */
+        gpio_dump_gpcr(0x1610U, 'A');
+        sim_record((m_gpcr_log_lvl[2] == 1U) && (m_gpcr_log_lvl[6] == 0U),
+                   "gpio_dump_gpcr: reads level from GPDR (0x15c0+port), not GPCRx0");
+    }
+
+    /* 9. pca9535_write_reg / pca9535_read_reg / ioexp_check_present clear PEC byte 0x96c3 */
+    {
+        static __xdata uint8_t rx_b;
+        XDATA_REG(uint8_t, 0x96c3) = 0xaaU;
+        pca9535_write_reg(2U, 0x55U);
+        sim_record((m_i2c_last_pad == 0U) && (m_i2c_last_mode == 0x88U) && (m_i2c_last_addr == 0x48U),
+                   "pca9535_write_reg clears 0x96c3 (PEC=0)");
+
+        XDATA_REG(uint8_t, 0x96c3) = 0xbbU;
+        pca9535_read_reg(0U, &rx_b);
+        sim_record((m_i2c_last_pad == 0U) && (m_i2c_last_mode == 0x08U) && (m_i2c_last_addr == 0x48U),
+                   "pca9535_read_reg clears 0x96c3 (PEC=0)");
+
+        XDATA_REG(uint8_t, 0x96c3) = 0xccU;
+        ioexp_check_present();
+        sim_record((m_i2c_last_pad == 0U) && (m_i2c_last_mode == 0x08U) && (m_i2c_last_addr == 0x48U),
+                   "ioexp_check_present clears 0x96c3 (PEC=0)");
+    }
+
+    /* 10. gpio_poll_port_a_pd_int: nested attached==1 check preserves sibling port budget */
+    g_pd_pwr_budget_p1 = 0x1111U; g_pd_p1_volt_mv = 0x2222U; g_pd_p1_curr_ma = 0x3333U;
+    g_pd_pwr_budget_p2 = 0x4444U; g_pd_p2_volt_mv = 0x5555U; g_pd_p2_curr_ma = 0x6666U;
+    g_pd_p1_extra_94fc = 0x7777U; g_pd_p1_extra_94fe = 0x8888U;
+    g_pwr_init_mask_1a = 0x01U;
+    ITE_GPIO_GPDRA = 0x00U; /* bit6=0 active-low INT_PD1 */
+    m_pd_port_id = 1U; m_pd_p1_att = 1U; m_pd_parse_calls = 0U;
+    gpio_poll_port_a_pd_int();
+    sim_record((m_pd_parse_calls == 1U) && (m_pd_parse_last_reg == 0xceU) &&
+               (g_pd_pwr_budget_p2 == 0x4444U) && (g_pd_p2_volt_mv == 0x5555U) &&
+               (g_pd_p1_extra_94fc == 0x7777U),
+               "gpio_poll_port_a_pd_int: P1 attach calls parse(0xce) & preserves P2 budget");
+
+    g_pwr_init_mask_1a = 0x01U;
+    m_pd_port_id = 1U; m_pd_p1_att = 0U; m_pd_parse_calls = 0U;
+    gpio_poll_port_a_pd_int();
+    sim_record((m_pd_parse_calls == 0U) &&
+               (g_pd_pwr_budget_p1 == 0U) && (g_pd_p1_volt_mv == 0U) && (g_pd_p1_curr_ma == 0U) &&
+               (g_pd_p1_extra_94fc == 0U) && (g_pd_p1_extra_94fe == 0U) &&
+               (g_pd_pwr_budget_p2 == 0x4444U),
+               "gpio_poll_port_a_pd_int: P1 detach clears P1 budget only, skips parse");
+
+    /* 11. gpio_poll_port_b_pwr_key: RSOC <= 0x5f boundary (SETB CY; SUBB A, #0x5f) */
+    g_sys_event_flags = 0x01U; /* evt_1c bit0 = AC */
+    ITE_GPIO_GPDRB    = 0x00U; /* AC=0, BAT=0 */
+    g_pwr_init_flags  = 0x04U; /* bit2 set, bit3 clear */
+    g_bat_rsoc_raw    = 0x5fU; /* boundary: <= 0x5f must set bit3 & clear bit2 */
+    gpio_poll_port_b_pwr_key();
+    sim_record((g_pwr_init_flags & 0x0cU) == 0x08U,
+               "gpio_poll_port_b_pwr_key: RSOC==0x5f sets bit3 & clears bit2 (<= 0x5f)");
+
+    /* 12. gpio_poll_port_d_prochot_rst & port_h: no spurious acpi_int_event_set on backup sync,
+     *     and SOC_SLP3 accepts g_sys_power_state <= PWR_STATE_SD (2) */
+    m_acpi_calls = 0U; m_backup_calls = 0U;
+    g_pwr_init_mask_1e = 0x10U; /* SOC_PWR_OK */
+    ITE_GPIO_GPDRB = 0x00U; ITE_GPIO_GPDRH = 0x00U; ITE_GPIO_GPDRD = 0x10U;
+    gpio_poll_port_d_prochot_rst();
+    sim_record((m_acpi_calls == 0U) && (m_backup_calls == 1U) && (m_backup_last_reason == 0x10UL),
+               "gpio_poll_port_d_prochot_rst: SOC_PWR_OK syncs 0x10 without ACPI event");
+
+    m_acpi_calls = 0U; m_backup_calls = 0U;
+    g_btn_event_flags = 0x04U; /* THERMTRIP */
+    ITE_GPIO_GPDRH = 0x04U;
+    gpio_poll_port_h_slp_pg();
+    sim_record((m_acpi_calls == 0U) && (m_backup_calls == 1U) && (m_backup_last_reason == 0x01UL),
+               "gpio_poll_port_h_slp_pg: THERMTRIP syncs 0x01 without ACPI event");
+
+    m_acpi_calls = 0U; m_backup_calls = 0U;
+    g_btn_event_flags = 0x01U; /* SOC_SLP3 */
+    g_sys_power_state = PWR_STATE_SD; /* boundary: <= PWR_STATE_SD with GPDRH.4==0 */
+    ITE_GPIO_GPDRB = 0x00U; ITE_GPIO_GPDRH = 0x00U; ITE_GPIO_GPDRD = 0x00U; ITE_GPIO_GPDRJ = 0x00U;
+    gpio_poll_port_h_slp_pg();
+    sim_record((g_sys_power_state == PWR_STATE_S0) && ((ITE_GPIO_GPDRH & 0x08U) != 0U),
+               "gpio_poll_port_h_slp_pg: SOC_SLP3 wakes from PWR_STATE_SD (<= SD)");
+
+    /* 13. OS_RGPIO / OS_WGPIO: <= 0x57 (GPM7) inclusive & IOEXP 0xc8..0xd7 stock stubs (no I2C) */
+    g_os_wgpio_allowlist[0] = 0x57U;
+    ITE_GPIO_GPDRM = 0x00U;
+    OS_WGPIO(0x57U, 1U);
+    sim_record((ITE_GPIO_GPDRM == 0x80U) && (OS_RGPIO(0x57U) == 1U),
+               "OS_WGPIO/OS_RGPIO: pin 0x57 (GPM7) inclusive (<= 0x57)");
+
+    m_i2c_calls = 0U;
+    OS_WGPIO(0xcfU, 1U);
+    OS_WGPIO(0xd7U, 1U);
+    sim_record((m_i2c_calls == 0U) && (OS_RGPIO(0xcfU) == 0U) && (OS_RGPIO(0xd7U) == 0U),
+               "OS_WGPIO/OS_RGPIO: IOEXP 0xcf/0xd7 match stock no-I2C stubs (bank1:abd7/abe3)");
 
     sim_done();
 }
