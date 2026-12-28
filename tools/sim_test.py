@@ -6427,6 +6427,607 @@ void main(void)
 }
 """
 
+# ---------------------------------------------------------------------------
+# Unit Test Suite 15: greenpak.c + ec_misc.c
+# ---------------------------------------------------------------------------
+
+TEST_GREENPAK_EC_MISC_C = r"""
+#include "sdcc_compat.h"
+#include "it5570_mmio.h"
+#include "ec_globals.h"
+#include "sim_harness.h"
+
+/* --- Functions under test: src/greenpak.c --- */
+extern void greenpak_delay_ticks(uint8_t ticks);
+extern uint8_t greenpak_verify_regs(uint8_t slave_idx, uint8_t sub_addr,
+                                    const __code uint8_t *expected);
+extern void rGreenPakChip(uint8_t addr, uint8_t ch);
+extern uint8_t greenpak_erase_nvm(uint8_t slave_idx);
+extern void wGreenPakChip(uint8_t addr, uint8_t ch, const __code uint8_t *image);
+extern uint8_t greenpak_is_need_update_fw(uint8_t addr, uint8_t ch,
+                                          const __code uint8_t *cfg_blob);
+extern uint8_t greenpak_get_version(uint8_t addr, uint8_t ch);
+extern void greenpak_update(void);
+
+/* --- Functions under test: src/ec_misc.c --- */
+extern void ec_ram_zero_init(void);
+extern uint8_t ec_state_table_lookup(void);
+extern void ec_hw_iram_init(void);
+extern void ec_flag_iram_clear(void);
+extern void early_boot_state_init(void);
+extern uint8_t ec_any_flag_active(void);
+extern void ec_state_flag_tick(void);
+extern void ec_mode_set_slot(uint8_t slot, uint8_t value);
+extern uint8_t ec_mode_get_slot(uint8_t slot);
+extern void spi_rom_call_tramp(uint8_t op);
+extern void spi_flash_select_rom_handler(void);
+extern uint8_t flash_backup_read_byte(uint8_t bank, uint8_t mid, uint8_t low);
+extern uint8_t flash_backup_erase_sector(uint8_t bank, uint8_t mid, uint8_t low);
+extern void flash_backup_write_byte(uint8_t bank, uint8_t mid, uint8_t low, uint8_t val);
+
+SFR_AT(SFR_TCON, 0x88);
+SFR_AT(SFR_TMOD, 0x89);
+SFR_AT(SFR_TL0,  0x8a);
+SFR_AT(SFR_TH0,  0x8c);
+SFR_AT(SFR_IE,   0xa8);
+SBIT_AT(SBIT_TR0, 0x8c);
+SBIT_AT(SBIT_TF0, 0x8d);
+SBIT_AT(SBIT_ET1, 0xab);
+SBIT_AT(SBIT_EA,  0xaf);
+
+/* --- Shared SMBus ext buffer pointers referenced by src/greenpak.c --- */
+__xdata uint16_t g_smb_ext_buf_96b4;
+__xdata uint16_t g_smb_ext_buf_96af;
+
+/* --- Test 272-byte (16 x 17) GreenPAK NVM image in CODE space --- */
+static const __code uint8_t s_test_gp_img[272] = {
+    0x00U, 0x11U, 0x12U, 0x13U, 0x14U, 0x15U, 0x16U, 0x17U, 0x18U, 0x19U, 0x1aU, 0x1bU, 0x1cU, 0x1dU, 0x1eU, 0x1fU, 0x20U,
+    0x10U, 0x21U, 0x22U, 0x23U, 0x24U, 0x25U, 0x26U, 0x27U, 0x28U, 0x29U, 0x2aU, 0x2bU, 0x2cU, 0x2dU, 0x2eU, 0x2fU, 0x30U,
+    0x20U, 0x31U, 0x32U, 0x33U, 0x34U, 0x35U, 0x36U, 0x37U, 0x38U, 0x39U, 0x3aU, 0x3bU, 0x3cU, 0x3dU, 0x3eU, 0x3fU, 0x40U,
+    0x30U, 0x41U, 0x42U, 0x43U, 0x44U, 0x45U, 0x46U, 0x47U, 0x48U, 0x49U, 0x4aU, 0x4bU, 0x4cU, 0x4dU, 0x4eU, 0x4fU, 0x50U,
+    0x40U, 0x51U, 0x52U, 0x53U, 0x54U, 0x55U, 0x56U, 0x57U, 0x58U, 0x59U, 0x5aU, 0x5bU, 0x5cU, 0x5dU, 0x5eU, 0x5fU, 0x60U,
+    0x50U, 0x61U, 0x62U, 0x63U, 0x64U, 0x65U, 0x66U, 0x67U, 0x68U, 0x69U, 0x6aU, 0x6bU, 0x6cU, 0x6dU, 0x6eU, 0x6fU, 0x70U,
+    0x60U, 0x71U, 0x72U, 0x73U, 0x74U, 0x75U, 0x76U, 0x77U, 0x78U, 0x79U, 0x7aU, 0x7bU, 0x7cU, 0x7dU, 0x7eU, 0x7fU, 0x80U,
+    0x70U, 0x81U, 0x82U, 0x83U, 0x84U, 0x85U, 0x86U, 0x87U, 0x88U, 0x89U, 0x8aU, 0x8bU, 0x8cU, 0x8dU, 0x8eU, 0x8fU, 0x90U,
+    0x80U, 0x91U, 0x92U, 0x93U, 0x94U, 0x95U, 0x96U, 0x97U, 0x98U, 0x99U, 0x9aU, 0x9bU, 0x9cU, 0x9dU, 0x9eU, 0x9fU, 0xa0U,
+    0x90U, 0xa1U, 0xa2U, 0xa3U, 0xa4U, 0xa5U, 0xa6U, 0xa7U, 0xa8U, 0xa9U, 0xaaU, 0xabU, 0xacU, 0xadU, 0xaeU, 0xafU, 0xb0U,
+    0xa0U, 0xb1U, 0xb2U, 0xb3U, 0xb4U, 0xb5U, 0xb6U, 0xb7U, 0xb8U, 0xb9U, 0xbaU, 0xbbU, 0xbcU, 0xbdU, 0xbeU, 0xbfU, 0xc0U,
+    0xb0U, 0xc1U, 0xc2U, 0xc3U, 0xc4U, 0xc5U, 0xc6U, 0xc7U, 0xc8U, 0xc9U, 0xcaU, 0xcbU, 0xccU, 0xcdU, 0xceU, 0xcfU, 0xd0U,
+    0xc0U, 0xd1U, 0xd2U, 0xd3U, 0xd4U, 0xd5U, 0xd6U, 0xd7U, 0xd8U, 0xd9U, 0xdaU, 0xdbU, 0x42U, 0xddU, 0xdeU, 0xdfU, 0xe0U,
+    0xd0U, 0xe1U, 0xe2U, 0xe3U, 0xe4U, 0xe5U, 0xe6U, 0xe7U, 0xe8U, 0xe9U, 0xeaU, 0xebU, 0xecU, 0xedU, 0xeeU, 0xefU, 0xf0U,
+    0xe0U, 0xf1U, 0xf2U, 0xf3U, 0xf4U, 0xf5U, 0xf6U, 0xf7U, 0xf8U, 0xf9U, 0xfaU, 0xfbU, 0xfcU, 0xfdU, 0xfeU, 0xffU, 0x01U,
+    0xf0U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0xa5U
+};
+
+/* --- Spy state --- */
+static __xdata uint16_t m_log_cnt;
+static __xdata uint16_t m_rren_cnt;
+static __xdata uint8_t  m_rren_mismatch_reg;
+static __xdata uint8_t  m_rren_fail_reg;
+static __xdata uint8_t  m_wren_cnt;
+static __xdata uint8_t  m_wren_fail_idx;
+static __xdata uint8_t  m_wren_regs[16];
+static __xdata uint8_t  m_wren_vals[16];
+static __xdata uint8_t  m_wren_ok;
+
+static __xdata uint8_t  m_blk_rd_cnt;
+static __xdata uint8_t  m_blk_rd_fail_idx;
+static __xdata uint8_t  m_blk_rd_ch;
+static __xdata uint8_t  m_blk_rd_addr;
+static __xdata uint8_t  m_blk_rd_regs[16];
+static __xdata uint8_t  m_blk_rd_len;
+static __xdata uint16_t m_blk_rd_ptr;
+static __xdata uint8_t  m_blk_rd_ver_fill;
+static __xdata uint8_t  m_blk_rd_b0_pre;
+static __xdata uint8_t  m_blk_rd_b1_pre;
+static __xdata uint8_t  m_blk_rd_b2_pre;
+
+static __xdata uint8_t  m_blk_wr_cnt;
+static __xdata uint8_t  m_blk_wr_fail_idx;
+static __xdata uint8_t  m_blk_wr_ch;
+static __xdata uint8_t  m_blk_wr_addr;
+static __xdata uint8_t  m_blk_wr_len;
+static __xdata uint16_t m_blk_wr_ptr;
+static __xdata uint8_t  m_blk_wr_hdrs[16];
+static __xdata uint8_t  m_blk_wr_d0[16];
+
+static __xdata uint16_t m_probe_ret;
+
+static __xdata uint8_t  m_spi_op_cnt;
+static __xdata uint8_t  m_spi_ops[8];
+static __xdata uint8_t  m_spi_ea_during[8];
+static __xdata uint8_t  m_spi_cmd_snap;
+static __xdata uint8_t  m_spi_hi_snap;
+static __xdata uint8_t  m_spi_mid_snap;
+static __xdata uint8_t  m_spi_lo_snap;
+static __xdata uint8_t  m_spi_data_snap;
+
+static void spy_reset(void)
+{
+    m_log_cnt = 0U;
+    m_rren_cnt = 0U;
+    m_rren_mismatch_reg = 0xffU;
+    m_rren_fail_reg = 0xffU;
+    m_wren_cnt = 0U;
+    m_wren_fail_idx = 0xffU;
+    m_wren_ok = 1U;
+    m_blk_rd_cnt = 0U;
+    m_blk_rd_fail_idx = 0xffU;
+    m_blk_rd_ch = 0U;
+    m_blk_rd_addr = 0U;
+    m_blk_rd_len = 0U;
+    m_blk_rd_ptr = 0U;
+    m_blk_rd_ver_fill = 0x42U;
+    m_blk_wr_cnt = 0U;
+    m_blk_wr_fail_idx = 0xffU;
+    m_blk_wr_ch = 0U;
+    m_blk_wr_addr = 0U;
+    m_blk_wr_len = 0U;
+    m_blk_wr_ptr = 0U;
+    m_probe_ret = 0x0100U;
+    m_spi_op_cnt = 0U;
+    m_spi_cmd_snap = 0U;
+    m_spi_hi_snap = 0U;
+    m_spi_mid_snap = 0U;
+    m_spi_lo_snap = 0U;
+    m_spi_data_snap = 0U;
+}
+
+void ec_log_printf(uint8_t enable, const char *fmt, ...)
+{
+    (void)enable;
+    (void)fmt;
+    m_log_cnt++;
+}
+
+uint8_t rRenByte(uint8_t slave_idx, uint8_t sub_addr, uint8_t reg, uint8_t *out_val)
+{
+    uint16_t idx;
+    (void)slave_idx;
+    (void)sub_addr;
+    m_rren_cnt++;
+    if (reg == m_rren_fail_reg) {
+        return 0U; /* leave *out_val untouched, matching real rRenByte */
+    }
+    idx = (uint16_t)reg + ((uint16_t)reg >> 4) + 1U;
+    *out_val = s_test_gp_img[idx];
+    if (reg == m_rren_mismatch_reg) {
+        *out_val ^= 0xffU;
+    }
+    return 1U;
+}
+
+uint8_t wRenByte(uint8_t slave_idx, uint8_t sub_addr, uint8_t reg, uint8_t val)
+{
+    uint8_t idx = m_wren_cnt;
+    if ((slave_idx != 0x03U) || (sub_addr != 0x00U)) {
+        m_wren_ok = 0U;
+    }
+    if (idx < 16U) {
+        m_wren_regs[idx] = reg;
+        m_wren_vals[idx] = val;
+    }
+    m_wren_cnt++;
+    return (idx == m_wren_fail_idx) ? 0U : 1U;
+}
+
+uint16_t i2c_check_slave_addr(void)
+{
+    return m_probe_ret;
+}
+
+uint8_t smbus_block_read_ch(uint8_t ch, uint8_t addr, uint8_t reg, uint8_t len)
+{
+    uint8_t idx = m_blk_rd_cnt;
+    __xdata uint8_t *rx = (__xdata uint8_t *)g_smb_ext_buf_96af;
+    if (idx == 0U) {
+        m_blk_rd_b0_pre = rx[0];
+        m_blk_rd_b1_pre = rx[1];
+        m_blk_rd_b2_pre = rx[2];
+    }
+    m_blk_rd_ch = ch;
+    m_blk_rd_addr = addr;
+    m_blk_rd_len = len;
+    m_blk_rd_ptr = g_smb_ext_buf_96af;
+    if (idx < 16U) {
+        m_blk_rd_regs[idx] = reg;
+    }
+    m_blk_rd_cnt++;
+    if (idx == m_blk_rd_fail_idx) {
+        return 0U;
+    }
+    rx[0x0b] = m_blk_rd_ver_fill;
+    return 1U;
+}
+
+uint8_t smbus_block_write_ch(uint8_t ch, uint8_t addr, uint8_t len)
+{
+    uint8_t idx = m_blk_wr_cnt;
+    __xdata uint8_t *tx = (__xdata uint8_t *)g_smb_ext_buf_96b4;
+    m_blk_wr_ch = ch;
+    m_blk_wr_addr = addr;
+    m_blk_wr_len = len;
+    m_blk_wr_ptr = g_smb_ext_buf_96b4;
+    if (idx < 16U) {
+        m_blk_wr_hdrs[idx] = tx[0];
+        m_blk_wr_d0[idx] = tx[1];
+    }
+    m_blk_wr_cnt++;
+    return (idx == m_blk_wr_fail_idx) ? 0U : 1U;
+}
+
+void kbc_subsystem_init_987c(void) {}
+void smfi_sys_reg_init_tbl(void) {}
+void ec_warm_boot_entry(void) {}
+
+void smfi_rom_op_dispatch(uint8_t op)
+{
+    uint8_t idx = m_spi_op_cnt;
+    if (idx < 8U) {
+        m_spi_ops[idx] = op;
+        m_spi_ea_during[idx] = SBIT_EA ? 1U : 0U;
+    }
+    if (op == SPI_OP_ERASE_ADDR) {
+        m_spi_cmd_snap = XDATA_REG(uint8_t, 0x0098);
+        m_spi_hi_snap  = XDATA_REG(uint8_t, 0x0095);
+        m_spi_mid_snap = XDATA_REG(uint8_t, 0x0096);
+        m_spi_lo_snap  = XDATA_REG(uint8_t, 0x0097);
+    } else if (op == SPI_OP_INT_PROG_BYTE) {
+        m_spi_data_snap = XDATA_REG(uint8_t, 0x8200);
+        m_spi_hi_snap   = XDATA_REG(uint8_t, 0x0095);
+        m_spi_mid_snap  = XDATA_REG(uint8_t, 0x0096);
+        m_spi_lo_snap   = XDATA_REG(uint8_t, 0x0097);
+    }
+    m_spi_op_cnt++;
+}
+
+void main(void)
+{
+    uint8_t r;
+    uint16_t cyc;
+    uint8_t ea_after;
+    uint8_t et1_after;
+
+    /* 1. greenpak_delay_ticks: TH1=0xfd/TL1=0x00 (~768 cyc/tick) + restores EA & ET1 */
+    SFR_IE = 0x00U;
+    SFR_TCON = 0x00U;
+    SFR_TMOD = 0x11U;
+    SFR_TH0 = 0x00U;
+    SFR_TL0 = 0x00U;
+    SBIT_TR0 = 1;
+    greenpak_delay_ticks(2U);
+    SBIT_TR0 = 0;
+    ea_after = SBIT_EA ? 1U : 0U;
+    et1_after = SBIT_ET1 ? 1U : 0U;
+    SFR_IE = 0x00U;
+    cyc = ((uint16_t)SFR_TH0 << 8) | SFR_TL0;
+    sim_record((cyc >= 1500U) && (cyc <= 1800U) && (ea_after == 1U) && (et1_after == 1U),
+               "greenpak_delay_ticks(2): ~1536 cyc (TH1=0xfd,TL1=0x00) and restores EA=1, ET1=1");
+
+    /* 2. greenpak_verify_regs: full 240-byte pass using offset + (offset>>4) + 1 */
+    spy_reset();
+    r = greenpak_verify_regs(1U, 0U, s_test_gp_img);
+    sim_record((r == 1U) && (m_rren_cnt == 240U) && (m_log_cnt == 0U),
+               "greenpak_verify_regs: 240-byte match skips 17-byte row headers");
+
+    /* 3. greenpak_verify_regs: mismatch at row-1 start (reg 16 -> table[18]) */
+    spy_reset();
+    m_rren_mismatch_reg = 16U;
+    r = greenpak_verify_regs(1U, 0U, s_test_gp_img);
+    sim_record((r == 0U) && (m_rren_cnt == 17U) && (m_log_cnt == 1U),
+               "greenpak_verify_regs: detects mismatch at reg 16 (table idx 18)");
+
+    /* 4. greenpak_verify_regs: vendor quirk #32 failed rRenByte leaves stale actual */
+    spy_reset();
+    m_rren_fail_reg = 1U; /* actual retains reg 0 value (0x11) != table[2] (0x12) */
+    r = greenpak_verify_regs(1U, 0U, s_test_gp_img);
+    sim_record((r == 0U) && (m_rren_cnt == 2U) && (m_log_cnt == 1U),
+               "greenpak_verify_regs: failed rRenByte compares stale actual (quirk #32)");
+
+    /* 5. rGreenPakChip: slave_addr = ((addr<<4)&0xf0)|(ch<<1) = 0x14, clears only 2 bytes (#31) */
+    spy_reset();
+    XDATA_REG(uint8_t, 0x9462) = 0xaaU;
+    XDATA_REG(uint8_t, 0x9463) = 0xbbU;
+    XDATA_REG(uint8_t, 0x9464) = 0xccU;
+    rGreenPakChip(0x01U, 0x02U);
+    sim_record((m_blk_rd_cnt == 16U) && (m_blk_rd_ch == 5U) && (m_blk_rd_addr == 0x14U) &&
+               (m_blk_rd_len == 16U) && (m_blk_rd_ptr == 0x9462U) &&
+               (m_blk_rd_regs[0] == 0x00U) && (m_blk_rd_regs[15] == 0xf0U) &&
+               (m_blk_rd_b0_pre == 0x00U) && (m_blk_rd_b1_pre == 0x00U) &&
+               (m_blk_rd_b2_pre == 0xccU),
+               "rGreenPakChip(1,2): addr=0x14, 16 pages 0x00..0xf0, clears only [0..1] (quirk #31)");
+
+    /* 6. rGreenPakChip: early exit on read error */
+    spy_reset();
+    m_blk_rd_fail_idx = 3U;
+    rGreenPakChip(0x05U, 0x02U);
+    sim_record((m_blk_rd_cnt == 4U) && (m_blk_rd_addr == 0x54U),
+               "rGreenPakChip(5,2): addr=0x54, aborts on page 3 read failure");
+
+    /* 7. greenpak_erase_nvm: 15 pages 0x80..0x8e via reg 0xe3, plus early failure */
+    spy_reset();
+    r = greenpak_erase_nvm(0x03U);
+    SFR_IE = 0x00U;
+    sim_record((r == 1U) && (m_wren_cnt == 15U) && (m_wren_ok == 1U) &&
+               (m_wren_regs[0] == 0xe3U) && (m_wren_vals[0] == 0x80U) &&
+               (m_wren_regs[14] == 0xe3U) && (m_wren_vals[14] == 0x8eU),
+               "greenpak_erase_nvm: writes 0x80..0x8e to reg 0xe3 across 15 pages");
+
+    spy_reset();
+    m_wren_fail_idx = 4U;
+    r = greenpak_erase_nvm(0x03U);
+    SFR_IE = 0x00U;
+    sim_record((r == 0U) && (m_wren_cnt == 5U),
+               "greenpak_erase_nvm: aborts and returns 0 on page 4 write failure");
+
+    /* 8. wGreenPakChip: 15 pages x 17B at slave_addr=0x14, plus early failure */
+    spy_reset();
+    wGreenPakChip(0x01U, 0x02U, s_test_gp_img);
+    SFR_IE = 0x00U;
+    sim_record((m_blk_wr_cnt == 15U) && (m_blk_wr_ch == 5U) && (m_blk_wr_addr == 0x14U) &&
+               (m_blk_wr_len == 17U) && (m_blk_wr_ptr == 0x9451U) &&
+               (m_blk_wr_hdrs[0] == 0x00U) && (m_blk_wr_d0[0] == 0x11U) &&
+               (m_blk_wr_hdrs[14] == 0xe0U) && (m_blk_wr_d0[14] == 0xf1U),
+               "wGreenPakChip(1,2): writes 15 x 17B pages to addr=0x14 from tx_buf 0x9451");
+
+    spy_reset();
+    m_blk_wr_fail_idx = 2U;
+    wGreenPakChip(0x01U, 0x02U, s_test_gp_img);
+    SFR_IE = 0x00U;
+    sim_record((m_blk_wr_cnt == 3U),
+               "wGreenPakChip: aborts on page 2 write failure");
+
+    /* 9. greenpak_is_need_update_fw, greenpak_get_version & greenpak_update */
+    spy_reset();
+    m_blk_rd_ver_fill = 0x42U; /* matches s_test_gp_img[0xd8] == 0x42 */
+    r = greenpak_is_need_update_fw(0x01U, 0x02U, s_test_gp_img);
+    sim_record((r == 0U) && (m_blk_rd_addr == 0x14U) && (m_blk_rd_regs[0] == 0xc0U),
+               "greenpak_is_need_update_fw: returns 0 when IC version == cfg[0xd8]");
+
+    spy_reset();
+    m_blk_rd_ver_fill = 0x99U;
+    r = greenpak_is_need_update_fw(0x01U, 0x02U, s_test_gp_img);
+    sim_record((r == 1U),
+               "greenpak_is_need_update_fw: returns 1 when IC version != cfg[0xd8]");
+
+    spy_reset();
+    m_blk_rd_fail_idx = 0U;
+    r = greenpak_is_need_update_fw(0x01U, 0x02U, s_test_gp_img);
+    sim_record((r == 0U) && (m_log_cnt == 1U),
+               "greenpak_is_need_update_fw: returns 0 on I2C read failure");
+
+    spy_reset();
+    XDATA_REG(uint8_t, 0x9386) = 0xeeU;
+    m_probe_ret = 0x0100U;
+    greenpak_update();
+    sim_record((XDATA_REG(uint8_t, 0x9386) == 0xeeU) && (m_blk_rd_cnt == 0U),
+               "greenpak_update: probe 0x0100 terminates without touching version cache");
+
+    spy_reset();
+    m_probe_ret = 0x0003U;
+    m_blk_rd_ver_fill = 0x57U;
+    greenpak_update();
+    sim_record((XDATA_REG(uint8_t, 0x9386) == 0x57U) && (m_blk_rd_addr == 0x34U),
+               "greenpak_update: probe 0x0003 reads addr=0x34 and caches version 0x57");
+
+    /* 10. ec_mode_set_slot: Keil switch cases 0x01/0x02/0x09/0x0a/0x0b + 0x91ee trigger */
+    XDATA_REG(uint8_t, 0x9202) = 0x00U;
+    XDATA_REG(uint8_t, 0x9203) = 0x00U;
+    XDATA_REG(uint8_t, 0x9204) = 0x00U;
+    XDATA_REG(uint8_t, 0x9205) = 0x00U;
+    XDATA_REG(uint8_t, 0x9206) = 0x00U;
+    g_main_loop_flag_91ee = 0U;
+    ec_mode_set_slot(0U, 0x01U);
+    ec_mode_set_slot(1U, 0xaaU);
+    r = g_main_loop_flag_91ee;
+    ec_mode_set_slot(2U, 0xbbU);
+    ec_mode_set_slot(3U, 0xccU); /* out of bounds for mode 1 */
+    sim_record((XDATA_REG(uint8_t, 0x916d) == 0x01U) &&
+               (XDATA_REG(uint8_t, 0x9202) == 0x01U) &&
+               (XDATA_REG(uint8_t, 0x9203) == 0xaaU) &&
+               (XDATA_REG(uint8_t, 0x9204) == 0xbbU) &&
+               (XDATA_REG(uint8_t, 0x9205) == 0x00U) &&
+               (r == 0U) && (g_main_loop_flag_91ee == 1U),
+               "ec_mode_set_slot(mode 0x01): writes [0..2], sets 0x91ee on slot 2, ignores slot 3");
+
+    g_main_loop_flag_91ee = 0U;
+    ec_mode_set_slot(0U, 0x02U);
+    ec_mode_set_slot(1U, 0x11U);
+    ec_mode_set_slot(2U, 0x22U);
+    r = g_main_loop_flag_91ee;
+    ec_mode_set_slot(3U, 0x33U);
+    ec_mode_set_slot(4U, 0x44U);
+    sim_record((XDATA_REG(uint8_t, 0x9202) == 0x02U) &&
+               (XDATA_REG(uint8_t, 0x9205) == 0x33U) &&
+               (XDATA_REG(uint8_t, 0x9206) == 0x00U) &&
+               (r == 0U) && (g_main_loop_flag_91ee == 1U),
+               "ec_mode_set_slot(mode 0x02): writes [0..3], sets 0x91ee on slot 3, ignores slot 4");
+
+    g_main_loop_flag_91ee = 0U;
+    XDATA_REG(uint8_t, 0x9204) = 0x00U;
+    ec_mode_set_slot(0U, 0x09U);
+    ec_mode_set_slot(1U, 0x91U);
+    ec_mode_set_slot(2U, 0x92U);
+    sim_record((XDATA_REG(uint8_t, 0x9202) == 0x09U) &&
+               (XDATA_REG(uint8_t, 0x9203) == 0x91U) &&
+               (XDATA_REG(uint8_t, 0x9204) == 0x00U) &&
+               (g_main_loop_flag_91ee == 1U),
+               "ec_mode_set_slot(mode 0x09): writes [0..1], sets 0x91ee on slot 1, ignores slot 2");
+
+    g_main_loop_flag_91ee = 0U;
+    XDATA_REG(uint8_t, 0x9203) = 0x00U;
+    XDATA_REG(uint8_t, 0x9204) = 0x00U;
+    ec_mode_set_slot(0U, 0x0aU);
+    ec_mode_set_slot(1U, 0xa1U);
+    r = g_main_loop_flag_91ee;
+    ec_mode_set_slot(2U, 0xa2U);
+    sim_record((XDATA_REG(uint8_t, 0x9202) == 0x0aU) &&
+               (XDATA_REG(uint8_t, 0x9203) == 0xa1U) &&
+               (XDATA_REG(uint8_t, 0x9204) == 0xa2U) &&
+               (r == 0U) && (g_main_loop_flag_91ee == 1U),
+               "ec_mode_set_slot(mode 0x0a): writes [0..2], sets 0x91ee on slot 2");
+
+    g_main_loop_flag_91ee = 0U;
+    XDATA_REG(uint8_t, 0x9202) = 0x77U;
+    XDATA_REG(uint8_t, 0x9203) = 0x88U;
+    XDATA_REG(uint8_t, 0x9186) = 0x00U;
+    XDATA_REG(uint8_t, 0x9187) = 0x00U;
+    XDATA_REG(uint8_t, 0x9188) = 0x00U;
+    ec_mode_set_slot(0U, 0x0bU);
+    ec_mode_set_slot(1U, 0xb1U);
+    ec_mode_set_slot(2U, 0xb2U);
+    ec_mode_set_slot(3U, 0xb3U);
+    sim_record((XDATA_REG(uint8_t, 0x9202) == 0x77U) &&
+               (XDATA_REG(uint8_t, 0x9203) == 0x88U) &&
+               (XDATA_REG(uint8_t, 0x9186) == 0xb1U) &&
+               (XDATA_REG(uint8_t, 0x9187) == 0xb2U) &&
+               (XDATA_REG(uint8_t, 0x9188) == 0x00U) &&
+               (g_main_loop_flag_91ee == 0U),
+               "ec_mode_set_slot(mode 0x0b): writes 0x9186..0x9187 (not 0x9202+), no 0x91ee");
+
+    /* Mode 0x05/0x07/0x08/0x0d must NOT write 0x9202+ on slot != 0 */
+    XDATA_REG(uint8_t, 0x9203) = 0x55U;
+    ec_mode_set_slot(0U, 0x05U);
+    ec_mode_set_slot(1U, 0xffU);
+    ec_mode_set_slot(0U, 0x07U);
+    ec_mode_set_slot(1U, 0xffU);
+    sim_record((XDATA_REG(uint8_t, 0x9203) == 0x55U),
+               "ec_mode_set_slot(mode 0x05/0x07): ignores slot != 0 (fixed Keil switch)");
+
+    /* 11. ec_mode_get_slot across all 5 read modes + default */
+    XDATA_REG(uint8_t, 0x916a + 1U) = 0xd1U;
+    XDATA_REG(uint8_t, 0x9192) = 0x55U;
+    XDATA_REG(uint8_t, 0x916e + 2U) = 0x72U;
+    XDATA_REG(uint8_t, 0x917a + 1U) = 0x81U;
+    XDATA_REG(uint8_t, 0x916d) = 0x0dU;
+    r = ec_mode_get_slot(1U);
+    XDATA_REG(uint8_t, 0x916d) = 0x05U;
+    ea_after = ec_mode_get_slot(0U);
+    et1_after = ec_mode_get_slot(0U); /* cleared on first read */
+    XDATA_REG(uint8_t, 0x916d) = 0x0bU;
+    sim_record((r == 0xd1U) && (ea_after == 0x55U) && (et1_after == 0x00U) &&
+               (ec_mode_get_slot(0U) == 0xb1U) && (ec_mode_get_slot(1U) == 0xb2U),
+               "ec_mode_get_slot: reads 0x0d/0x05(clear-on-read)/0x0b tables");
+
+    /* 12. ec_state_flag_tick: normal 3-tick debounce + 0xff wrap-around edge case */
+    g_pwr_init_mask_19 = 0x30U; /* bits 5 & 4 set */
+    XDATA_REG(uint8_t, 0x913e) = 2U;
+    ec_state_flag_tick(); /* bit 5 clears cnt->0, then 0->1, bit 4 stays set */
+    sim_record((g_pwr_init_mask_19 == 0x10U) && (XDATA_REG(uint8_t, 0x913e) == 1U),
+               "ec_state_flag_tick: bit 5 resets counter before increment");
+
+    ec_state_flag_tick(); /* 1->2, bit 4 stays */
+    r = g_pwr_init_mask_19;
+    ec_state_flag_tick(); /* prev==2 >= 2: resets cnt->0 and clears bit 4 */
+    sim_record((r == 0x10U) && (g_pwr_init_mask_19 == 0x00U) &&
+               (XDATA_REG(uint8_t, 0x913e) == 0U),
+               "ec_state_flag_tick: clears bit 4 on 3rd tick (prev==2)");
+
+    g_pwr_init_mask_19 = 0x10U;
+    XDATA_REG(uint8_t, 0x913e) = 0xffU;
+    ec_state_flag_tick(); /* prev==0xff >= 2: must still reset cnt->0 and clear bit 4 */
+    sim_record((g_pwr_init_mask_19 == 0x00U) && (XDATA_REG(uint8_t, 0x913e) == 0U),
+               "ec_state_flag_tick: prev==0xff still triggers clear (post-inc match)");
+
+    /* 13. ec_state_table_lookup, ec_ram_zero_init, ec_any_flag_active, early_boot_state_init */
+    g_ec_state_reg = 0xc2U; /* top bits 0xc0 + idx 0x02 */
+    r = ec_state_table_lookup();
+    sim_record((r == 0xabU) && (g_ec_state_reg == 0xc9U) &&
+               (XDATA_REG(uint8_t, 0x9104) == 0x09U),
+               "ec_state_table_lookup(0xc2): returns 0xab, preserves 0xc0, sets low nibble 0x09");
+
+    XDATA_REG(uint8_t, 0x0000) = 0x5aU;
+    XDATA_REG(uint8_t, 0x00ff) = 0xa5U;
+    XDATA_REG(uint8_t, 0x0100) = 0x33U;
+    XDATA_REG(uint8_t, 0x9000) = 0x5aU;
+    XDATA_REG(uint8_t, 0x97ff) = 0xa5U;
+    XDATA_REG(uint8_t, 0x9800) = 0x44U;
+    ec_ram_zero_init();
+    sim_record((XDATA_REG(uint8_t, 0x0000) == 0U) && (XDATA_REG(uint8_t, 0x00ff) == 0U) &&
+               (XDATA_REG(uint8_t, 0x0100) == 0x33U) &&
+               (XDATA_REG(uint8_t, 0x9000) == 0U) && (XDATA_REG(uint8_t, 0x97ff) == 0U) &&
+               (XDATA_REG(uint8_t, 0x9800) == 0x44U),
+               "ec_ram_zero_init: clears 0x0000..0x00ff & 0x9000..0x97ff, preserves 0x0100/0x9800");
+
+    early_boot_state_init();
+    XDATA_REG(uint8_t, 0x91be) = 1U;
+    sim_record((XDATA_REG(uint8_t, 0x91d7) == 1U) && (XDATA_REG(uint8_t, 0x91dc) == 1U) &&
+               (ec_any_flag_active() == 1U),
+               "early_boot_state_init & ec_any_flag_active");
+
+    /* 14. spi_rom_call_tramp EA masking, spi_flash_select_rom_handler & flash_backup_* */
+    spy_reset();
+    SBIT_EA = 1;
+    spi_rom_call_tramp(SPI_OP_READ_JEDEC_ID);
+    ea_after = SBIT_EA ? 1U : 0U;
+    SFR_IE = 0x00U;
+    sim_record((m_spi_op_cnt == 1U) && (m_spi_ops[0] == SPI_OP_READ_JEDEC_ID) &&
+               (m_spi_ea_during[0] == 0U) && (ea_after == 1U),
+               "spi_rom_call_tramp: disables EA during dispatch and re-enables on exit");
+
+    spy_reset();
+    XDATA_REG(uint8_t, 0x009d) = 0xbfU;
+    XDATA_REG(uint8_t, 0x009e) = 0x01U;
+    spi_flash_select_rom_handler();
+    XDATA_REG(uint8_t, 0x009e) = 0x41U;
+    spi_flash_select_rom_handler();
+    XDATA_REG(uint8_t, 0x009d) = 0xefU;
+    spi_flash_select_rom_handler();
+    SFR_IE = 0x00U;
+    sim_record((m_spi_op_cnt == 3U) &&
+               (m_spi_ops[0] == SPI_OP_AAI_BYTE_PROG) &&
+               (m_spi_ops[1] == SPI_OP_AAI_WORD_PROG) &&
+               (m_spi_ops[2] == SPI_OP_PAGE_PROG_256),
+               "spi_flash_select_rom_handler: dispatches AAI-byte/AAI-word/PageProg256");
+
+    XDATA_REG(uint8_t, 0x103f) = 0x6bU;
+    r = flash_backup_read_byte(0x01U, 0xe2U, 0x34U);
+    sim_record((r == 0x6bU) && (XDATA_REG(uint8_t, 0x103e) == 0x40U) &&
+               (XDATA_REG(uint8_t, 0x103d) == 0x01U) &&
+               (XDATA_REG(uint8_t, 0x103c) == 0xe2U) &&
+               (XDATA_REG(uint8_t, 0x103b) == 0x34U),
+               "flash_backup_read_byte: sets 0x103e=0x40 + 24-bit addr, reads 0x103f");
+
+    spy_reset();
+    r = flash_backup_erase_sector(0x01U, 0xdfU, 0x10U);
+    sim_record((r == 0U) && (m_spi_op_cnt == 0U),
+               "flash_backup_erase_sector: rejects mid < 0xe0");
+
+    spy_reset();
+    r = flash_backup_erase_sector(0x01U, 0xe0U, 0x20U);
+    SFR_IE = 0x00U;
+    sim_record((r == 1U) && (m_spi_op_cnt == 4U) &&
+               (m_spi_ops[0] == SPI_OP_WRITE_STATUS) &&
+               (m_spi_ops[1] == SPI_OP_WRITE_ENABLE) &&
+               (m_spi_ops[2] == SPI_OP_ERASE_ADDR) &&
+               (m_spi_ops[3] == SPI_OP_WRITE_DISABLE_WAIT) &&
+               (m_spi_cmd_snap == 0xd7U) && (m_spi_hi_snap == 0x01U) &&
+               (m_spi_mid_snap == 0xe0U) && (m_spi_lo_snap == 0x20U),
+               "flash_backup_erase_sector(mid=0xe0): runs 4-op 0xd7 erase sequence");
+
+    spy_reset();
+    XDATA_REG(uint8_t, 0x91ef) = 0x00U;
+    flash_backup_write_byte(0x01U, 0xdfU, 0x05U, 0xaaU);
+    sim_record((m_spi_op_cnt == 0U) && (XDATA_REG(uint8_t, 0x91ef) == 0x00U),
+               "flash_backup_write_byte: ignores mid < 0xe0");
+
+    spy_reset();
+    flash_backup_write_byte(0x01U, 0xe5U, 0x09U, 0xc3U);
+    SFR_IE = 0x00U;
+    sim_record((m_spi_op_cnt == 4U) &&
+               (m_spi_ops[0] == SPI_OP_WRITE_STATUS) &&
+               (m_spi_ops[1] == SPI_OP_INT_WRITE_ENABLE) &&
+               (m_spi_ops[2] == SPI_OP_INT_PROG_BYTE) &&
+               (m_spi_ops[3] == SPI_OP_INT_WRITE_DISABLE) &&
+               (m_spi_data_snap == 0xc3U) && (m_spi_hi_snap == 0x01U) &&
+               (m_spi_mid_snap == 0xe5U) && (m_spi_lo_snap == 0x09U) &&
+               (XDATA_REG(uint8_t, 0x91ef) == 0x78U),
+               "flash_backup_write_byte(mid=0xe5): runs 4-op prog sequence and sets 0x91ef=0x78");
+
+    sim_done();
+}
+"""
+
 def compile_rel(src_c: Path, out_rel: Path, extra_inc: Path, use_banked: bool = False) -> None:
     cflags = [f for f in SDCC_UNIT_CFLAGS if not (use_banked and f == "-DBANKED=")]
     cmd = [SDCC_BIN, *cflags, f"-I{extra_inc}", "-c", str(src_c), "-o", str(out_rel)]
@@ -6698,6 +7299,16 @@ def main() -> int:
             "pd.c I2C lengths/payloads, PDO/RDO, max-power product & FW update",
             TEST_PD_C,
             [ROOT_DIR / "src" / "pd.c"],
+            [ec_globals_rel],
+            None,
+            None,
+            False,
+        ),
+        (
+            "greenpak_ec_misc",
+            "greenpak.c + ec_misc.c NVM verify/addr/delay, mode switch & backup flash",
+            TEST_GREENPAK_EC_MISC_C,
+            [ROOT_DIR / "src" / "greenpak.c", ROOT_DIR / "src" / "ec_misc.c"],
             [ec_globals_rel],
             None,
             None,
