@@ -584,21 +584,32 @@ TEST_PWM_C = r"""
 extern uint32_t pwm_set_frequency(uint8_t channel, uint8_t group, uint32_t freq_centihz);
 extern uint32_t pwm_set_frequency_div100(uint8_t channel, uint8_t group, uint32_t freq_hz);
 extern uint8_t pwm_get_clock_sel(uint8_t channel);
+extern void fan_pid_set_duty(void);
+extern void fan_rpm_poll_tick(void);
+extern uint8_t thermal_update_tstate(uint8_t temp_c);
+extern uint16_t rPVT_TEMP(void);
+
+static volatile __xdata uint8_t m_bat_poll_cnt = 0U;
+static volatile __xdata uint8_t m_als_poll_cnt = 0U;
+static volatile __xdata uint8_t m_wpm_reg_arg  = 0xffU;
+static volatile __xdata uint8_t m_rcsupm_ret   = 0U;
+static volatile __xdata uint16_t m_rcsupm_val  = 0U;
 
 /* Minimal stubs for unrelated externs in src/fan_thermal.c */
 void ec_log_printf(uint8_t enable, const char *fmt, ...) { (void)enable; (void)fmt; }
 void busy_wait_nop_loops(uint16_t loops) { (void)loops; }
 uint8_t smbus_csu_write_cmd(uint8_t ch, uint8_t addr, const uint8_t *buf, uint16_t len)
 {
-    (void)ch; (void)addr; (void)buf; (void)len; return 0U;
+    (void)ch; (void)addr; (void)buf; (void)len; return 1U;
 }
-uint8_t rCsuPM(uint16_t *out_value) { *out_value = 0U; return 0U; }
+uint8_t rCsuPM(uint16_t *out_value) { *out_value = m_rcsupm_val; return m_rcsupm_ret; }
 float adc_read_temp_channel(uint8_t channel) { (void)channel; return 0.0f; }
 void ec_backup_regs_sync(uint32_t code_value) { (void)code_value; }
 void ite_etwd_watchdog_init(uint32_t timeout_ms) { (void)timeout_ms; }
 void ec_power_state_handler(void) {}
-void bat_poll_status_and_protect(void) {}
-void wPM_reg(uint8_t reg_addr) { (void)reg_addr; }
+void bat_poll_status_and_protect(void) { m_bat_poll_cnt++; }
+void bat_scm3218_als_poll(void) { m_als_poll_cnt++; }
+void wPM_reg(uint8_t reg_addr) { m_wpm_reg_arg = reg_addr; }
 uint8_t kbc_scancode_fifo_pop(void) { return 0U; }
 
 /* IT5570E PWM MMIO registers verified against s_pwm_grp_desc_tbl / s_pwm_chan_desc_tbl */
@@ -733,6 +744,99 @@ void main(void)
         "Out-of-range guards (freq=0/>10000, ch>=8, grp>=3) -> 0xffff"
     );
 
+    /* Case 8: fan_pid_set_duty target==cur_rpm returns early; target==0 ramps down */
+    /* tach = 718 -> rpm = 2156250 / 718 = 3003 */
+    ITE_PWM_F1TMRR = 0x02U;
+    ITE_PWM_F1TLRR = 0xceU;
+    g_fan_pid_enable = 1U;
+    ITE_PWM_DCR2 = 0x50U;
+    g_fan_target_rpm = 3003UL;
+    fan_pid_set_duty();
+    {
+        uint8_t duty_eq = ITE_PWM_DCR2;
+        uint32_t meas = g_fan_measured_rpm_u32;
+        /* Now target=0 with cur_rpm=3003: err=-3003, prop=60; duty 0x50 -> -1=79 -> 79-60=19 (>0) */
+        g_fan_target_rpm = 0UL;
+        fan_pid_set_duty();
+        sim_record(
+            (meas == 3003UL) && (duty_eq == 0x50U) && (ITE_PWM_DCR2 == 19U),
+            "fan_pid_set_duty: target==cur returns; target==0 ramps duty down"
+        );
+    }
+
+    /* Case 9: fan_pid_set_duty decrease boundary (duty-prop == 0 stays unchanged; >0 subtracts) */
+    /* cur_rpm=3003, target=2500 -> err=-503, prop=10.
+     * Start duty=11 -> -1 = 10 -> 10-10 = 0 (not > 0) -> stays 10.
+     * Start duty=12 -> -1 = 11 -> 11-10 = 1 (> 0)     -> becomes 1. */
+    g_fan_pid_enable = 1U;
+    g_fan_target_rpm = 2500UL;
+    ITE_PWM_DCR2 = 11U;
+    fan_pid_set_duty();
+    {
+        uint8_t d_eq = ITE_PWM_DCR2;
+        ITE_PWM_DCR2 = 12U;
+        fan_pid_set_duty();
+        sim_record(
+            (d_eq == 10U) && (ITE_PWM_DCR2 == 1U),
+            "fan_pid_set_duty: decrease boundary (duty-prop==0 keeps duty, >0 subtracts)"
+        );
+    }
+
+    /* Case 10: fan_pid_set_duty unsigned prop_term >= 128 saturates to 0xff (not negative int8) */
+    /* cur_rpm=3003, target=10003 -> err=7000, prop=140 (0x8c, unsigned!).
+     * Start duty=150 -> +1=151 -> 151+140=291 >= 255 -> clamps to 0xff. */
+    g_fan_target_rpm = 10003UL;
+    ITE_PWM_DCR2 = 150U;
+    fan_pid_set_duty();
+    sim_record(
+        (ITE_PWM_DCR2 == 0xffU),
+        "fan_pid_set_duty: unsigned prop_term=140 saturates duty to 0xff"
+    );
+
+    /* Case 11: fan_rpm_poll_tick div12==4 calls bat_scm3218_als_poll() + wPM_reg(6) */
+    g_fan_div5 = 4U;
+    g_fan_div12 = 3U;
+    g_fan_mode_curr = FAN_MODE_MANUAL;
+    g_fan_mode_prev = FAN_MODE_MANUAL;
+    g_fan_manual_override_en = 0U;
+    g_temp_override_deg_c = 0U;
+    m_bat_poll_cnt = 0U;
+    m_als_poll_cnt = 0U;
+    m_wpm_reg_arg = 0xffU;
+    m_rcsupm_ret = 0U;
+    g_pvt_temp_cached = 0x1900U;
+    fan_rpm_poll_tick();
+    sim_record(
+        (m_bat_poll_cnt == 1U) && (m_als_poll_cnt == 1U) && (m_wpm_reg_arg == 6U),
+        "fan_rpm_poll_tick: div12==4 calls bat_scm3218_als_poll + wPM_reg(6)"
+    );
+
+    /* Case 12: rPVT_TEMP preserves cached on read fail / zero hi-byte, updates on valid */
+    g_pvt_temp_cached = 0x2280U;
+    g_pvt_temp_raw = 0x1111U;
+    m_rcsupm_ret = 0U;
+    m_rcsupm_val = 0x3344U;
+    {
+        uint16_t r_fail = rPVT_TEMP();
+        uint16_t raw_after_fail = g_pvt_temp_raw;
+        m_rcsupm_ret = 1U;
+        m_rcsupm_val = 0x0055U; /* hi==0 -> updates raw, returns cached */
+        {
+            uint16_t r_zero = rPVT_TEMP();
+            uint16_t raw_after_zero = g_pvt_temp_raw;
+            m_rcsupm_val = 0x2d00U; /* 45.0 C -> updates raw & cached */
+            {
+                uint16_t r_ok = rPVT_TEMP();
+                sim_record(
+                    (r_fail == 0x2280U) && (raw_after_fail == 0x1111U) &&
+                    (r_zero == 0x2280U) && (raw_after_zero == 0x0055U) &&
+                    (r_ok == 0x2d00U) && (g_pvt_temp_cached == 0x2d00U),
+                    "rPVT_TEMP: preserves cached on fail/hi==0, updates on valid"
+                );
+            }
+        }
+    }
+
     sim_done();
 }
 """
@@ -748,14 +852,58 @@ TEST_ADC_C = r"""
 #include "ec_globals.h"
 #include "sim_harness.h"
 
+extern uint16_t adc_read_raw_channel(uint8_t ch);
 extern float adc_read_temp_channel(uint8_t channel);
+extern void adc_hw_chip_setup(void);
+extern void adc_post_enable_init(void);
+extern uint16_t adc_table_read_word(uint8_t idx);
+extern uint16_t tsl_read_irdata(void);
+extern void tsl_dump_regs_84_86(void);
+extern uint8_t tsl_read_and_update(void);
+
+static volatile __xdata uint8_t m_log_cnt = 0U;
+static volatile __xdata uint8_t m_last_pwm_pct = 0xffU;
+static volatile __xdata uint8_t m_tsl_rd_mask = 0U;
+static volatile __xdata uint8_t m_tsl_wr_reg[8];
+static volatile __xdata uint8_t m_tsl_wr_val[8];
+static volatile __xdata uint8_t m_tsl_wr_cnt = 0U;
+static volatile __xdata uint8_t m_tsl_vis_hi = 0U;
+static volatile __xdata uint8_t m_tsl_vis_lo = 0U;
 
 /* Minimal stubs for unrelated externs in src/adc_sensors.c */
-void ec_log_printf(uint8_t enable, const char *fmt, ...) { (void)enable; (void)fmt; }
+void ec_log_printf(uint8_t enable, const char *fmt, ...)
+{
+    (void)enable; (void)fmt;
+    m_log_cnt++;
+}
 void adc_channels_enable_mask(uint8_t mask) { (void)mask; }
-uint8_t i2c_ch5_write_byte(uint8_t reg, uint8_t value) { (void)reg; (void)value; return 0U; }
-uint8_t i2c_ch5_read_byte(uint8_t reg, __xdata uint8_t *out_val) { (void)reg; *out_val = 0U; return 0U; }
-void pwm_set_duty_pct(uint8_t channel, uint8_t duty_pct) { (void)channel; (void)duty_pct; }
+uint8_t i2c_ch5_write_byte(uint8_t reg, uint8_t value)
+{
+    if (m_tsl_wr_cnt < 8U) {
+        m_tsl_wr_reg[m_tsl_wr_cnt] = reg;
+        m_tsl_wr_val[m_tsl_wr_cnt] = value;
+        m_tsl_wr_cnt++;
+    }
+    return 1U;
+}
+uint8_t i2c_ch5_read_byte(uint8_t reg, __xdata uint8_t *out_val)
+{
+    if (reg >= 0x84U && reg <= 0x87U) {
+        m_tsl_rd_mask |= (uint8_t)(1U << (reg - 0x84U));
+    }
+    if (reg == 0x95U) { *out_val = m_tsl_vis_hi; }
+    else if (reg == 0x94U) { *out_val = m_tsl_vis_lo; }
+    else if (reg == 0x97U) { *out_val = 0x12U; }
+    else if (reg == 0x96U) { *out_val = 0x34U; }
+    else { *out_val = 0x55U; }
+    return 1U;
+}
+void pwm_set_duty_pct(uint8_t channel, uint8_t duty_pct)
+{
+    if (channel == 0U) {
+        m_last_pwm_pct = duty_pct;
+    }
+}
 
 #define ITE_ADC_VCH1DATM  XDATA_REG(uint8_t, 0x1908)
 #define ITE_ADC_VCH1DATL  XDATA_REG(uint8_t, 0x1907)
@@ -763,8 +911,13 @@ void pwm_set_duty_pct(uint8_t channel, uint8_t duty_pct) { (void)channel; (void)
 #define ITE_ADC_VCH2DATL  XDATA_REG(uint8_t, 0x190a)
 #define ITE_ADC_VCH3DATM  XDATA_REG(uint8_t, 0x190e)
 #define ITE_ADC_VCH3DATL  XDATA_REG(uint8_t, 0x190d)
-#define ITE_ADC_VCH6DATM  XDATA_REG(uint8_t, 0x1919)
-#define ITE_ADC_VCH6DATL  XDATA_REG(uint8_t, 0x1918)
+#define ITE_ADC_CFG03     XDATA_REG(uint8_t, 0x1903)
+#define ITE_ADC_CFG32     XDATA_REG(uint8_t, 0x1932)
+#define ITE_ADC_SCAN_MASK XDATA_REG(uint8_t, 0x1944)
+#define ITE_EC_CHIP_ID_HI XDATA_REG(uint8_t, 0x2000)
+#define ITE_EC_CHIP_VER   XDATA_REG(uint8_t, 0x2002)
+#define g_adc_init_idx    XDATA_REG(uint8_t, 0x960b)
+#define g_adc_init_mask   XDATA_REG(uint8_t, 0x960c)
 #define g_adc_raw_cache   XDATA_REG(uint16_t, 0x96ac)
 
 /* Exact exponent-bit guard used in src/fan_thermal.c::fan_control_update() */
@@ -810,21 +963,31 @@ void main(void)
     int16_t g;
 
     /* Note on SDCC 4.6.0 --model-large --stack-auto libm:
-     *   SDCC's reentrant C logf(x) returns 0.0f for x <= 0.0f (rather than
-     *   NaN/-inf) -> temp_c = 298.5 - 273.5 = 25.0f (0x41c80000), and C
-     *   ___fsdiv(24.0f, 0.0f) saturates to FLT_MAX -> temp_c ~= -232.2f.
-     *   In both C-libm and IEEE-754 ASM-libm (NaN/+-inf) cases, the guarded
-     *   ch_temp from fan_control_update() stays strictly below thermtrip (85 C). */
+     *   With stock e8f4->e900 normalization (norm = raw / 1023.0f), real
+     *   samples 1..1022 produce valid NTC temperatures (e.g. raw=825 -> 25.0C,
+     *   raw=512 -> 58.2C). At boundary raw=0 (r_ntc=0) and raw>=1024 (r_ntc<0),
+     *   SDCC logf(x<=0) returns 0.0f -> 25.0f (0x41c80000); at raw=1023
+     *   (1.0f-norm==0.0f), ___fsdiv saturates to FLT_MAX -> temp_c ~= -230C. */
 
-    /* 1. ch=0 (invalid channel -> raw=0): r_ntc=0 -> logf(0) */
-    t = adc_read_temp_channel(0U);
+    /* 1. ch=6 (invalid channel -> raw=0 even when VCH0 is non-zero): logf(0) */
+    ITE_ADC_VCH0DATM = 0x03U;
+    ITE_ADC_VCH0DATL = 0x39U; /* 825 on ch0 */
+    t = adc_read_temp_channel(6U);
     bits = float_to_bits(t);
     g = fan_guard_temp(t);
     sim_record((g_adc_raw_cache == 0U) && ((bits == 0x41c80000UL && g == 25) || ((bits & 0x7f800000UL) == 0x7f800000UL && g == 0)),
-               "ch=0 (raw=0, r_ntc=0 -> logf(0)): no thermtrip");
-    log_sample("ch0_raw0", t, bits, g);
+               "ch=6 (invalid -> raw=0, r_ntc=0 -> logf(0)): no thermtrip");
+    log_sample("ch6_inv", t, bits, g);
 
-    /* 2. ch=1, raw=0x0000: matches ch=0 raw=0 path via VCH1DATM/L */
+    /* 2. ch=0 reads VCH0DATM/L (0x1919/0x1918): raw=825 -> Rntc=100k -> ~25.0 C */
+    t = adc_read_temp_channel(0U);
+    bits = float_to_bits(t);
+    g = fan_guard_temp(t);
+    sim_record((g_adc_raw_cache == 825U) && (g >= 24) && (g <= 26),
+               "ch=0 VCH0 raw=825 (100k NTC calibration point -> ~25 C)");
+    log_sample("ch0_825", t, bits, g);
+
+    /* 3. ch=1, raw=0x0000: r_ntc=0 -> logf(0) -> guarded safe */
     ITE_ADC_VCH1DATM = 0x00U;
     ITE_ADC_VCH1DATL = 0x00U;
     t = adc_read_temp_channel(1U);
@@ -834,45 +997,35 @@ void main(void)
                "ch=1 raw=0x0000: g_adc_raw_cache=0, guarded safe");
     log_sample("ch1_raw0", t, bits, g);
 
-    /* 3. ch=1, raw=0x0001: 1.0f - raw_f == 0.0f (div0 -> FLT_MAX or +inf) */
-    ITE_ADC_VCH1DATM = 0x00U;
-    ITE_ADC_VCH1DATL = 0x01U;
-    t = adc_read_temp_channel(1U);
-    bits = float_to_bits(t);
-    g = fan_guard_temp(t);
-    sim_record((g_adc_raw_cache == 1U) && (g <= 0) && (g < 85),
-               "ch=1 raw=0x0001 (div0): guarded <= 0, no thermtrip");
-    log_sample("ch1_raw1", t, bits, g);
-
-    /* 4. ch=2, raw=0x0002: r_ntc = -48.0f -> logf(<0) */
-    ITE_ADC_VCH2DATM = 0x00U;
-    ITE_ADC_VCH2DATL = 0x02U;
+    /* 4. ch=2, raw=0x0200 (mid-scale 512): Rntc=24.05k -> ~58.2 C */
+    ITE_ADC_VCH2DATM = 0x02U;
+    ITE_ADC_VCH2DATL = 0x00U;
     t = adc_read_temp_channel(2U);
     bits = float_to_bits(t);
     g = fan_guard_temp(t);
-    sim_record((g_adc_raw_cache == 2U) && ((bits == 0x41c80000UL && g == 25) || ((bits & 0x7f800000UL) == 0x7f800000UL && g == 0)),
-               "ch=2 raw=0x0002 (neg r_ntc -> logf(<0)): guarded safe");
-    log_sample("ch2_raw2", t, bits, g);
+    sim_record((g_adc_raw_cache == 512U) && (g >= 57) && (g <= 59),
+               "ch=2 raw=0x0200 (512 -> ~58 C NTC curve)");
+    log_sample("ch2_512", t, bits, g);
 
-    /* 5. ch=3, raw=0x0200 (mid-scale 512): neg r_ntc -> logf(<0) */
-    ITE_ADC_VCH3DATM = 0x02U;
+    /* 5. ch=3, raw=0x03ff (1023 -> 1.0f - norm == 0.0f div0 -> FLT_MAX or +inf) */
+    ITE_ADC_VCH3DATM = 0x03U;
+    ITE_ADC_VCH3DATL = 0xffU;
+    t = adc_read_temp_channel(3U);
+    bits = float_to_bits(t);
+    g = fan_guard_temp(t);
+    sim_record((g_adc_raw_cache == 1023U) && (g <= 0) && (g < 85),
+               "ch=3 raw=0x03ff (1023 -> div0): guarded <= 0, no thermtrip");
+    log_sample("ch3_1023", t, bits, g);
+
+    /* 6. ch=3, raw=0x0400 (1024 -> norm > 1.0 -> neg r_ntc -> logf(<0)) */
+    ITE_ADC_VCH3DATM = 0x04U;
     ITE_ADC_VCH3DATL = 0x00U;
     t = adc_read_temp_channel(3U);
     bits = float_to_bits(t);
     g = fan_guard_temp(t);
-    sim_record((g_adc_raw_cache == 512U) && ((bits == 0x41c80000UL && g == 25) || ((bits & 0x7f800000UL) == 0x7f800000UL && g == 0)),
-               "ch=3 raw=0x0200 (512 -> neg r_ntc): guarded safe");
-    log_sample("ch3_raw512", t, bits, g);
-
-    /* 6. ch=6, raw=0x03ff (full-scale 1023): neg r_ntc -> logf(<0) */
-    ITE_ADC_VCH6DATM = 0x03U;
-    ITE_ADC_VCH6DATL = 0xffU;
-    t = adc_read_temp_channel(6U);
-    bits = float_to_bits(t);
-    g = fan_guard_temp(t);
-    sim_record((g_adc_raw_cache == 1023U) && ((bits == 0x41c80000UL && g == 25) || ((bits & 0x7f800000UL) == 0x7f800000UL && g == 0)),
-               "ch=6 raw=0x03ff (1023 -> neg r_ntc): guarded safe");
-    log_sample("ch6_raw1023", t, bits, g);
+    sim_record((g_adc_raw_cache == 1024U) && ((bits == 0x41c80000UL && g == 25) || ((bits & 0x7f800000UL) == 0x7f800000UL && g == 0)),
+               "ch=3 raw=0x0400 (1024 -> neg r_ntc -> logf(<0)): guarded safe");
+    log_sample("ch3_1024", t, bits, g);
 
     /* 7. Explicit IEEE-754 exponent-bit guard matching fan_control_update():
      *    proves NaN/+inf/-inf all clamp to 0 (while unguarded cast of +qNaN/+inf >= 85). */
@@ -887,6 +1040,82 @@ void main(void)
         (fan_guard_temp(85.0f) == 85),                          /* thermtrip threshold */
         "fan_control_update exponent guard (+qNaN/-qNaN/+inf/-inf/finite)"
     );
+
+    /* 8. adc_hw_chip_setup: <= 6 boundary sets CFG03/CFG32; rev 7 skips tuning */
+    ITE_EC_CHIP_ID_HI = 0x85U;
+    ITE_EC_CHIP_VER = 0x16U; /* low nibble == 6 -> must tune */
+    ITE_ADC_CFG03 = 0x00U;
+    ITE_ADC_CFG32 = 0x00U;
+    ITE_ADC_ADCCFG = 0x00U;
+    adc_hw_chip_setup();
+    {
+        uint8_t c03_6 = ITE_ADC_CFG03;
+        uint8_t c32_6 = ITE_ADC_CFG32;
+        uint8_t cfg_6 = ITE_ADC_ADCCFG;
+        ITE_EC_CHIP_VER = 0x17U; /* low nibble == 7 -> must NOT tune */
+        ITE_ADC_CFG03 = 0x00U;
+        ITE_ADC_CFG32 = 0x00U;
+        ITE_ADC_ADCCFG = 0x00U;
+        adc_hw_chip_setup();
+        sim_record(
+            (c03_6 == 0x07U) && (c32_6 == 0x0eU) && (cfg_6 == 0x21U) &&
+            (ITE_ADC_CFG03 == 0x00U) && (ITE_ADC_CFG32 == 0x00U) && (ITE_ADC_ADCCFG == 0x21U),
+            "adc_hw_chip_setup: rev<=6 tunes CFG03/32, rev==7 skips, ADCCFG=0x21"
+        );
+    }
+
+    /* 9. adc_post_enable_init: reads DATM as high byte, DATL as low byte via g_adc_init_mask */
+    ITE_ADC_ADCCFG = 0x21U;
+    ITE_ADC_VCH1DATM = 0x02U;
+    ITE_ADC_VCH1DATL = 0xabU;
+    ITE_ADC_SCAN_MASK = 0x02U;
+    g_adc_init_idx = 0U;
+    g_adc_init_mask = 0x02U;
+    adc_post_enable_init();
+    sim_record(
+        (adc_table_read_word(1U) == 0x02abU) && (g_adc_init_idx == 2U),
+        "adc_post_enable_init: ch1 DATM=0x02/DATL=0xab -> 0x02ab (not swapped)"
+    );
+
+    /* 10. tsl_read_irdata logs FMT_TSL_IR and tsl_dump_regs_84_86 reads 0x84..0x87 */
+    m_log_cnt = 0U;
+    m_tsl_rd_mask = 0U;
+    {
+        uint16_t ir = tsl_read_irdata();
+        tsl_dump_regs_84_86();
+        sim_record(
+            (ir == 0x1234U) && (m_log_cnt == 1U) && (m_tsl_rd_mask == 0x0fU),
+            "tsl_read_irdata logs IRdata + tsl_dump_regs_84_86 reads 0x84..0x87"
+        );
+    }
+
+    /* 11. tsl_read_and_update boundaries: vis==0x10 (<=0x10), vis==0x20 (>=0x20 thresh, <=0x20 PWM), vis==0x21 (PWM=0) */
+    m_tsl_vis_hi = 0x00U;
+    m_tsl_vis_lo = 0x10U;
+    m_tsl_wr_cnt = 0U;
+    m_last_pwm_pct = 0xffU;
+    (void)tsl_read_and_update();
+    {
+        uint8_t ok10 = (m_tsl_wr_cnt == 4U) && (m_tsl_wr_val[0] == 0x00U) &&
+                       (m_tsl_wr_val[2] == 0x10U) && (m_last_pwm_pct == 100U);
+        m_tsl_vis_lo = 0x20U;
+        m_tsl_wr_cnt = 0U;
+        m_last_pwm_pct = 0xffU;
+        (void)tsl_read_and_update();
+        {
+            uint8_t ok20 = (m_tsl_wr_cnt == 4U) && (m_tsl_wr_val[0] == 0x10U) &&
+                           (m_tsl_wr_val[2] == 0xffU) && (m_tsl_wr_val[3] == 0xffU) &&
+                           (m_last_pwm_pct == 100U);
+            m_tsl_vis_lo = 0x21U;
+            m_tsl_wr_cnt = 0U;
+            m_last_pwm_pct = 0xffU;
+            (void)tsl_read_and_update();
+            sim_record(
+                ok10 && ok20 && (m_last_pwm_pct == 0U),
+                "tsl_read_and_update: vis==0x10 (<=), vis==0x20 (thresh>=/PWM<=), vis==0x21 (PWM 0)"
+            );
+        }
+    }
 
     sim_done();
 }
@@ -2025,7 +2254,7 @@ void ps2_ch1_isr_body(void) BANKED {}
 void ps2_ch2_isr_body(void) BANKED {}
 void ps2_ch3_isr_body(void) BANKED {}
 void pmc2_intc_isr3_bit1_handler(void) BANKED {}
-void adc_post_enable_init(uint8_t arg) BANKED { m_adc_post_arg = arg; }
+void adc_hw_chip_setup(void) BANKED { m_adc_post_arg++; }
 
 static const __code uint16_t s_isr_addrs[21] = {
     0x1100U, 0x1101U, 0x1102U, 0x1103U,
