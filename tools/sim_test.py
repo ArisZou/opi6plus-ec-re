@@ -1570,9 +1570,12 @@ void ite_wuc_enable_pin(uint8_t pin_idx, uint8_t edge_mode, uint8_t intc_en)
     (void)pin_idx; (void)edge_mode; (void)intc_en;
     m_wuc_cnt++;
 }
-void smbus_slave_ab_init(uint8_t sub_a, uint8_t sub_b, uint8_t addr_arg)
+void smbus_slave_ab_init(uint8_t sub_a, uint8_t sub_b,
+                         uint8_t addr_a1, uint8_t addr_a2,
+                         uint8_t addr_b1, uint8_t addr_b2)
 {
-    (void)sub_a; (void)sub_b; (void)addr_arg;
+    (void)sub_a; (void)sub_b;
+    (void)addr_a1; (void)addr_a2; (void)addr_b1; (void)addr_b2;
     m_smbus_ab_cnt++;
 }
 void uart2_init(void) { m_uart2_init_cnt++; }
@@ -4273,7 +4276,7 @@ extern void smba_slave_irq_handler(void);
 extern void smbb_slave_irq_handler(void);
 extern void smbus_poll_pending_irqs(void);
 extern void ite_smbus_intc_setup(uint8_t bus_grp, uint8_t sub_idx);
-extern void smbus_slave_ab_init(uint8_t sub_a, uint8_t sub_b, uint8_t addr_arg);
+extern void smbus_slave_ab_init(uint8_t sub_a, uint8_t sub_b, uint8_t addr_a1, uint8_t addr_a2, uint8_t addr_b1, uint8_t addr_b2);
 extern void smbus_slave_c_init(uint8_t sub_c, uint8_t addr1, uint8_t addr2);
 extern void smba_slave_tx_byte(void);
 extern void smba_slave_protocol_poll(void);
@@ -4841,17 +4844,14 @@ void main(void)
     XDATA_REG(uint8_t, 0x163e) = 0x80U; XDATA_REG(uint8_t, 0x163f) = 0x80U;
     ITE_SMBA_RESLADR = 0U; ITE_SMBA_RESLADR2 = 0U;
     ITE_SMBB_RESLADR = 0U; ITE_SMBB_RESLADR2 = 0U;
-    XDATA_REG(uint8_t, 0x969b) = 0x76U;
-    XDATA_REG(uint8_t, 0x969c) = 0x3aU;
-    XDATA_REG(uint8_t, 0x969d) = 0x76U;
-    smbus_slave_ab_init(0U, 1U, 0x3aU);
+    smbus_slave_ab_init(0U, 1U, 0x3aU, 0x76U, 0x3aU, 0x76U);
     sim_record((ITE_SMBA_HOCTL2 == 0x20U) && (ITE_SMBB_HOCTL2 == 0x20U) &&
                (ITE_GPIO_GPCRB3 == 0U) && (ITE_GPIO_GPCRB4 == 0U) &&
                (XDATA_REG(uint8_t, 0x1621) == 0U) && (XDATA_REG(uint8_t, 0x1622) == 0U) &&
                (ITE_INTC_IER1 == 0x06U) &&
                (ITE_SMBA_RESLADR == 0x3aU) && (ITE_SMBA_RESLADR2 == 0xf6U) &&
                (ITE_SMBB_RESLADR == 0x3aU) && (ITE_SMBB_RESLADR2 == 0xf6U),
-               "smbus_slave_ab_init(0,1,0x3a): enables SMBA+SMBB, clears GPCRs, sets RESLADR/2");
+               "smbus_slave_ab_init(0,1,0x3a,0x76,0x3a,0x76): enables SMBA+SMBB, clears GPCRs, sets RESLADR/2");
 
     ITE_SMB_1c5a = 0U; ITE_SMB_1c54 = 0U;
     smbus_slave_c_init(2U, 0x24U, 0x42U);
