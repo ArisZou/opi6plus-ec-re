@@ -436,14 +436,14 @@ void ec_ram_zero_init(void)
  * SCAR0M=0x1041, SCAR0H=0x1042) to mirror the 1 KiB flash window containing
  * live SDCC symbol address `fn_ptr` (with flash bank bits[19:16] in `bank_hi`).
  *
- * FLASH SELF-UPDATE CAVEAT:
+ * FLASH SELF-UPDATE NOTE:
  *   External SPI flash ops (ECINDAR3=0x0f) do not stall internal flash fetches.
  *   Internal SPI flash erase/program ops (ECINDAR3=0x4f, e.g. backup regs or
- *   self-flashing) require the executing routine AND any called helpers to
- *   reside completely inside the 1 KiB SCAR0 SRAM mirror without fetching from
- *   internal flash; in this SDCC C build the BANK2 routines call helper
- *   subroutines and have NOT yet been verified for internal flash writes on
- *   real IT5570E silicon.
+ *   self-flashing) require the executing routine to reside completely inside
+ *   the 1 KiB SCAR0 SRAM mirror without fetching from internal flash; all 15
+ *   BANK2 handlers dispatched by smfi_rom_op_dispatch() are self-contained
+ *   (zero LCALLs, < 512 B each), though internal flash self-writes should still
+ *   be bench-verified on real IT5570E silicon.
  * -------------------------------------------------------------------------- */
 void spi_rom_call_setup(uint8_t bank_hi, uint16_t fn_ptr)
 {

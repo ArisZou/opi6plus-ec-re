@@ -164,41 +164,45 @@ void smfi_tramp_read_256(uint16_t buf_addr, uint8_t a_hi, uint8_t a_mid, uint8_t
 #define FMT_BOARD_ID_UPDATE       "Update borad id form %bx to %bx.\n"
 #define FMT_BOARD_ID_UNEXPECT     "Borad id is unexpect...  IDInFlash:%bx, CurrentID:%bx.\n"
 
-/* --- Inline SMFI indirect command sequence helpers --- */
-static void smfi_cmd_begin(uint8_t ar3)
-{
-    ITE_SMFI_ECINDAR3 = ar3;
-    ITE_SMFI_ECINDAR2 = 0xffU;
-    ITE_SMFI_ECINDAR0 = 0x00U;
-}
+/* --- Inline SMFI indirect command sequence macros ---
+ * Must be preprocessor macros (NOT static functions) so SDCC --opt-code-size
+ * keeps every RAM-resident SPI flash routine dispatched via smfi_rom_op_dispatch()
+ * 100% self-contained (zero LCALLs) inside the IT5570E 1 KiB SCAR0 SRAM mirror,
+ * matching stock ec_fw.bin (bank0:8044..8b9f). */
+#define SMFI_CMD_BEGIN(ar3)                                                   \
+    do {                                                                      \
+        ITE_SMFI_ECINDAR3 = (ar3);                                            \
+        ITE_SMFI_ECINDAR2 = 0xffU;                                            \
+        ITE_SMFI_ECINDAR0 = 0x00U;                                            \
+    } while (0)
 
-static void smfi_cmd_prefix(uint8_t spi_cmd)
-{
-    ITE_SMFI_ECINDAR1 = 0xfeU;
-    ITE_SMFI_ECINDDR  = 0xffU;
-    ITE_SMFI_ECINDAR1 = 0xfdU;
-    ITE_SMFI_ECINDDR  = spi_cmd;
-}
+#define SMFI_CMD_PREFIX(spi_cmd)                                              \
+    do {                                                                      \
+        ITE_SMFI_ECINDAR1 = 0xfeU;                                            \
+        ITE_SMFI_ECINDDR  = 0xffU;                                            \
+        ITE_SMFI_ECINDAR1 = 0xfdU;                                            \
+        ITE_SMFI_ECINDDR  = (spi_cmd);                                        \
+    } while (0)
 
-static void smfi_cmd_end(void)
-{
-    ITE_SMFI_ECINDAR3 = 0x00U;
-    ITE_SMFI_ECINDAR2 = 0x00U;
-}
+#define SMFI_CMD_END()                                                        \
+    do {                                                                      \
+        ITE_SMFI_ECINDAR3 = 0x00U;                                            \
+        ITE_SMFI_ECINDAR2 = 0x00U;                                            \
+    } while (0)
 
-static void smfi_wait_wip_clear(void)
-{
-    smfi_cmd_prefix(SPI_CMD_RDSR);
-    while ((ITE_SMFI_ECINDDR & SPI_SR_WIP) != 0U) {
-    }
-}
+#define SMFI_WAIT_WIP_CLEAR()                                                 \
+    do {                                                                      \
+        SMFI_CMD_PREFIX(SPI_CMD_RDSR);                                        \
+        while ((ITE_SMFI_ECINDDR & SPI_SR_WIP) != 0U) {                       \
+        }                                                                     \
+    } while (0)
 
-static void smfi_send_flash_addr(void)
-{
-    ITE_SMFI_ECINDDR = g_smfi_flash_addr[0];
-    ITE_SMFI_ECINDDR = g_smfi_flash_addr[1];
-    ITE_SMFI_ECINDDR = g_smfi_flash_addr[2];
-}
+#define SMFI_SEND_FLASH_ADDR()                                                \
+    do {                                                                      \
+        ITE_SMFI_ECINDDR = g_smfi_flash_addr[0];                              \
+        ITE_SMFI_ECINDDR = g_smfi_flash_addr[1];                              \
+        ITE_SMFI_ECINDDR = g_smfi_flash_addr[2];                              \
+    } while (0)
 
 static void smfi_jump_boot_entry(void)
 {
@@ -212,16 +216,16 @@ static void smfi_jump_boot_entry(void)
  * -------------------------------------------------------------------------- */
 void smfi_flash_write_status(void)
 {
-    smfi_cmd_begin(g_smfi_cmd_mode);
-    smfi_wait_wip_clear();
-    smfi_cmd_prefix(SPI_CMD_WREN);
+    SMFI_CMD_BEGIN(g_smfi_cmd_mode);
+    SMFI_WAIT_WIP_CLEAR();
+    SMFI_CMD_PREFIX(SPI_CMD_WREN);
     if (g_smfi_jedec_mfr == SPI_MFR_SST) {
-        smfi_cmd_prefix(SPI_CMD_EWSR);
+        SMFI_CMD_PREFIX(SPI_CMD_EWSR);
     }
-    smfi_cmd_prefix(SPI_CMD_WRSR);
+    SMFI_CMD_PREFIX(SPI_CMD_WRSR);
     ITE_SMFI_ECINDDR = g_smfi_sr_val;
-    smfi_wait_wip_clear();
-    smfi_cmd_end();
+    SMFI_WAIT_WIP_CLEAR();
+    SMFI_CMD_END();
 }
 
 /* --------------------------------------------------------------------------
@@ -232,8 +236,8 @@ void smfi_flash_write_status(void)
  * -------------------------------------------------------------------------- */
 void smfi_flash_read_jedec_id(void)
 {
-    smfi_cmd_begin(g_smfi_cmd_mode);
-    smfi_cmd_prefix(SPI_CMD_RDSR);
+    SMFI_CMD_BEGIN(g_smfi_cmd_mode);
+    SMFI_CMD_PREFIX(SPI_CMD_RDSR);
 
     SBIT_TR1 = 0;
     SBIT_ET1 = 0;
@@ -250,13 +254,13 @@ void smfi_flash_read_jedec_id(void)
     SBIT_TR1 = 0;
     SBIT_TF1 = 0;
 
-    smfi_cmd_prefix(SPI_CMD_RDID);
+    SMFI_CMD_PREFIX(SPI_CMD_RDID);
     for (g_smfi_loop_idx = 0U; g_smfi_loop_idx < 4U; g_smfi_loop_idx++) {
         g_smfi_flash_id[g_smfi_loop_idx] = ITE_SMFI_ECINDDR;
     }
     g_smfi_jedec_mfr = g_smfi_flash_id[0];
 
-    smfi_cmd_prefix(SPI_CMD_RDSR);
+    SMFI_CMD_PREFIX(SPI_CMD_RDSR);
     SBIT_TR1 = 0;
     SBIT_ET1 = 0;
     NOP();
@@ -271,7 +275,7 @@ void smfi_flash_read_jedec_id(void)
     }
     SBIT_TR1 = 0;
     SBIT_TF1 = 0;
-    smfi_cmd_end();
+    SMFI_CMD_END();
 }
 
 /* --------------------------------------------------------------------------
@@ -281,9 +285,9 @@ void smfi_flash_read_jedec_id(void)
  * -------------------------------------------------------------------------- */
 void smfi_flash_read_dev_id(void)
 {
-    smfi_cmd_begin(g_smfi_cmd_mode);
-    smfi_wait_wip_clear();
-    smfi_cmd_prefix(SPI_CMD_RES);
+    SMFI_CMD_BEGIN(g_smfi_cmd_mode);
+    SMFI_WAIT_WIP_CLEAR();
+    SMFI_CMD_PREFIX(SPI_CMD_RES);
     ITE_SMFI_ECINDDR = 0x00U;
     ITE_SMFI_ECINDDR = 0x00U;
     ITE_SMFI_ECINDDR = 0x00U;
@@ -291,8 +295,8 @@ void smfi_flash_read_dev_id(void)
         g_smfi_flash_id[g_smfi_loop_idx] = ITE_SMFI_ECINDDR;
     }
     g_smfi_jedec_mfr = g_smfi_flash_id[0];
-    smfi_wait_wip_clear();
-    smfi_cmd_end();
+    SMFI_WAIT_WIP_CLEAR();
+    SMFI_CMD_END();
 }
 
 /* --------------------------------------------------------------------------
@@ -302,16 +306,16 @@ void smfi_flash_read_dev_id(void)
  * -------------------------------------------------------------------------- */
 void smfi_flash_erase_addr(void)
 {
-    smfi_cmd_begin(g_smfi_cmd_mode);
-    smfi_cmd_prefix(SPI_CMD_RDSR);
+    SMFI_CMD_BEGIN(g_smfi_cmd_mode);
+    SMFI_CMD_PREFIX(SPI_CMD_RDSR);
     while ((ITE_SMFI_ECINDDR & SPI_SR_WIP_WEL_MASK) != SPI_SR_WEL) {
     }
-    smfi_cmd_prefix(g_smfi_erase_cmd);
+    SMFI_CMD_PREFIX(g_smfi_erase_cmd);
     for (g_smfi_loop_idx = 0U; g_smfi_loop_idx < 3U; g_smfi_loop_idx++) {
         ITE_SMFI_ECINDDR = g_smfi_flash_addr[g_smfi_loop_idx];
     }
-    smfi_wait_wip_clear();
-    smfi_cmd_end();
+    SMFI_WAIT_WIP_CLEAR();
+    SMFI_CMD_END();
 }
 
 /* --------------------------------------------------------------------------
@@ -324,16 +328,16 @@ void smfi_flash_write_enable(void)
     if ((g_smfi_cmd_mode & 0xc0U) == 0x40U) {
         g_smfi_jedec_mfr = SPI_MFR_SST;
     }
-    smfi_cmd_begin(g_smfi_cmd_mode);
-    smfi_wait_wip_clear();
-    smfi_cmd_prefix(SPI_CMD_WREN);
+    SMFI_CMD_BEGIN(g_smfi_cmd_mode);
+    SMFI_WAIT_WIP_CLEAR();
+    SMFI_CMD_PREFIX(SPI_CMD_WREN);
     if (g_smfi_jedec_mfr == SPI_MFR_SST) {
-        smfi_cmd_prefix(SPI_CMD_EWSR);
+        SMFI_CMD_PREFIX(SPI_CMD_EWSR);
     }
-    smfi_cmd_prefix(SPI_CMD_RDSR);
+    SMFI_CMD_PREFIX(SPI_CMD_RDSR);
     while ((ITE_SMFI_ECINDDR & SPI_SR_WIP_WEL_MASK) != SPI_SR_WEL) {
     }
-    smfi_cmd_end();
+    SMFI_CMD_END();
 }
 
 /* --------------------------------------------------------------------------
@@ -344,21 +348,21 @@ void smfi_flash_write_enable(void)
  * -------------------------------------------------------------------------- */
 void smfi_flash_write_disable_wait(void)
 {
-    smfi_cmd_begin(g_smfi_cmd_mode);
-    smfi_cmd_prefix(SPI_CMD_RDSR);
+    SMFI_CMD_BEGIN(g_smfi_cmd_mode);
+    SMFI_CMD_PREFIX(SPI_CMD_RDSR);
     g_flash_dbg_stage = 5U;
     while ((ITE_SMFI_ECINDDR & SPI_SR_WIP) != 0U) {
         g_flash_dbg_stage = 5U;
     }
     g_flash_dbg_stage = 6U;
 
-    smfi_cmd_prefix(SPI_CMD_WRDI);
-    smfi_cmd_prefix(SPI_CMD_RDSR);
+    SMFI_CMD_PREFIX(SPI_CMD_WRDI);
+    SMFI_CMD_PREFIX(SPI_CMD_RDSR);
     while ((ITE_SMFI_ECINDDR & SPI_SR_WIP_WEL_MASK) != 0U) {
         g_flash_dbg_stage = 7U;
     }
     g_flash_dbg_stage = 8U;
-    smfi_cmd_end();
+    SMFI_CMD_END();
 }
 
 /* --------------------------------------------------------------------------
@@ -369,10 +373,10 @@ void smfi_flash_write_disable_wait(void)
  * -------------------------------------------------------------------------- */
 void smfi_flash_page_program_256(void)
 {
-    smfi_cmd_begin(g_smfi_cmd_mode);
-    smfi_wait_wip_clear();
-    smfi_cmd_prefix(SPI_CMD_PP);
-    smfi_send_flash_addr();
+    SMFI_CMD_BEGIN(g_smfi_cmd_mode);
+    SMFI_WAIT_WIP_CLEAR();
+    SMFI_CMD_PREFIX(SPI_CMD_PP);
+    SMFI_SEND_FLASH_ADDR();
 
     g_smfi_loop_idx = 0U;
     do {
@@ -382,8 +386,8 @@ void smfi_flash_page_program_256(void)
         g_smfi_buf_ptr_lo++;
     } while (g_smfi_loop_idx != 0U);
 
-    smfi_wait_wip_clear();
-    smfi_cmd_end();
+    SMFI_WAIT_WIP_CLEAR();
+    SMFI_CMD_END();
 }
 
 /* --------------------------------------------------------------------------
@@ -394,10 +398,10 @@ void smfi_flash_page_program_256(void)
  * -------------------------------------------------------------------------- */
 void smfi_flash_program_one_byte(void)
 {
-    smfi_cmd_begin(g_smfi_cmd_mode);
-    smfi_wait_wip_clear();
-    smfi_cmd_prefix(SPI_CMD_PP);
-    smfi_send_flash_addr();
+    SMFI_CMD_BEGIN(g_smfi_cmd_mode);
+    SMFI_WAIT_WIP_CLEAR();
+    SMFI_CMD_PREFIX(SPI_CMD_PP);
+    SMFI_SEND_FLASH_ADDR();
 
     g_smfi_loop_idx = 0U;
     do {
@@ -407,8 +411,8 @@ void smfi_flash_program_one_byte(void)
         g_smfi_buf_ptr_lo++;
     } while (g_smfi_loop_idx < 1U);
 
-    smfi_wait_wip_clear();
-    smfi_cmd_end();
+    SMFI_WAIT_WIP_CLEAR();
+    SMFI_CMD_END();
 }
 
 /* --------------------------------------------------------------------------
@@ -418,10 +422,10 @@ void smfi_flash_program_one_byte(void)
  * -------------------------------------------------------------------------- */
 void smfi_flash_aai_word_program(void)
 {
-    smfi_cmd_begin(g_smfi_cmd_mode);
-    smfi_wait_wip_clear();
-    smfi_cmd_prefix(SPI_CMD_AAI_WORD);
-    smfi_send_flash_addr();
+    SMFI_CMD_BEGIN(g_smfi_cmd_mode);
+    SMFI_WAIT_WIP_CLEAR();
+    SMFI_CMD_PREFIX(SPI_CMD_AAI_WORD);
+    SMFI_SEND_FLASH_ADDR();
 
     g_smfi_loop_idx = 0U;
     do {
@@ -430,19 +434,19 @@ void smfi_flash_aai_word_program(void)
         g_smfi_loop_idx++;
         g_smfi_buf_ptr_lo++;
         if ((g_smfi_loop_idx & 0x01U) == 0U) {
-            smfi_wait_wip_clear();
+            SMFI_WAIT_WIP_CLEAR();
             if (g_smfi_loop_idx != 0U) {
-                smfi_cmd_prefix(SPI_CMD_AAI_WORD);
+                SMFI_CMD_PREFIX(SPI_CMD_AAI_WORD);
             }
         }
     } while (g_smfi_loop_idx != 0U);
 
-    smfi_cmd_prefix(SPI_CMD_WRDI);
+    SMFI_CMD_PREFIX(SPI_CMD_WRDI);
     ITE_GCTRL_BADDRSEL = 0x00U;
     ITE_GCTRL_BADDRSEL = 0x00U;
     ITE_GCTRL_BADDRSEL = 0x00U;
     ITE_GCTRL_BADDRSEL = 0x00U;
-    smfi_cmd_end();
+    SMFI_CMD_END();
 }
 
 /* --------------------------------------------------------------------------
@@ -452,10 +456,10 @@ void smfi_flash_aai_word_program(void)
  * -------------------------------------------------------------------------- */
 void smfi_flash_aai_byte_program(void)
 {
-    smfi_cmd_begin(g_smfi_cmd_mode);
-    smfi_wait_wip_clear();
-    smfi_cmd_prefix(SPI_CMD_AAI_BYTE);
-    smfi_send_flash_addr();
+    SMFI_CMD_BEGIN(g_smfi_cmd_mode);
+    SMFI_WAIT_WIP_CLEAR();
+    SMFI_CMD_PREFIX(SPI_CMD_AAI_BYTE);
+    SMFI_SEND_FLASH_ADDR();
 
     g_smfi_loop_idx = 0U;
     do {
@@ -463,18 +467,18 @@ void smfi_flash_aai_byte_program(void)
         ITE_SMFI_ECINDDR = XDATA_REG(uint8_t, src_addr);
         g_smfi_loop_idx++;
         g_smfi_buf_ptr_lo++;
-        smfi_wait_wip_clear();
+        SMFI_WAIT_WIP_CLEAR();
         if (g_smfi_loop_idx != 0U) {
-            smfi_cmd_prefix(SPI_CMD_AAI_BYTE);
+            SMFI_CMD_PREFIX(SPI_CMD_AAI_BYTE);
         }
     } while (g_smfi_loop_idx != 0U);
 
-    smfi_cmd_prefix(SPI_CMD_WRDI);
+    SMFI_CMD_PREFIX(SPI_CMD_WRDI);
     ITE_GCTRL_BADDRSEL = 0x00U;
     ITE_GCTRL_BADDRSEL = 0x00U;
     ITE_GCTRL_BADDRSEL = 0x00U;
     ITE_GCTRL_BADDRSEL = 0x00U;
-    smfi_cmd_end();
+    SMFI_CMD_END();
 }
 
 /* --------------------------------------------------------------------------
@@ -484,10 +488,10 @@ void smfi_flash_aai_byte_program(void)
  * -------------------------------------------------------------------------- */
 void smfi_flash_fast_read_256(void)
 {
-    smfi_cmd_begin(g_smfi_cmd_mode);
-    smfi_wait_wip_clear();
-    smfi_cmd_prefix(SPI_CMD_FAST_READ);
-    smfi_send_flash_addr();
+    SMFI_CMD_BEGIN(g_smfi_cmd_mode);
+    SMFI_WAIT_WIP_CLEAR();
+    SMFI_CMD_PREFIX(SPI_CMD_FAST_READ);
+    SMFI_SEND_FLASH_ADDR();
     ITE_SMFI_ECINDDR = 0x00U; /* dummy byte */
 
     g_smfi_loop_idx = 0U;
@@ -498,8 +502,8 @@ void smfi_flash_fast_read_256(void)
         g_smfi_buf_ptr_lo++;
     } while (g_smfi_loop_idx != 0U);
 
-    smfi_wait_wip_clear();
-    smfi_cmd_end();
+    SMFI_WAIT_WIP_CLEAR();
+    SMFI_CMD_END();
 }
 
 /* --------------------------------------------------------------------------
@@ -555,16 +559,16 @@ void smfi_ecind_read_buf(uint8_t addr_hi, uint8_t addr_mid, uint8_t addr_lo)
  * -------------------------------------------------------------------------- */
 void smfi_int_flash_write_enable(void)
 {
-    smfi_cmd_begin(SMFI_AR3_INTERNAL);
-    smfi_wait_wip_clear();
-    smfi_cmd_prefix(SPI_CMD_WREN);
+    SMFI_CMD_BEGIN(SMFI_AR3_INTERNAL);
+    SMFI_WAIT_WIP_CLEAR();
+    SMFI_CMD_PREFIX(SPI_CMD_WREN);
     if (g_smfi_jedec_mfr == SPI_MFR_SST) {
-        smfi_cmd_prefix(SPI_CMD_EWSR);
+        SMFI_CMD_PREFIX(SPI_CMD_EWSR);
     }
-    smfi_cmd_prefix(SPI_CMD_RDSR);
+    SMFI_CMD_PREFIX(SPI_CMD_RDSR);
     while ((ITE_SMFI_ECINDDR & SPI_SR_WIP_WEL_MASK) != SPI_SR_WEL) {
     }
-    smfi_cmd_end();
+    SMFI_CMD_END();
 }
 
 /* --------------------------------------------------------------------------
@@ -574,13 +578,13 @@ void smfi_int_flash_write_enable(void)
  * -------------------------------------------------------------------------- */
 void smfi_int_flash_write_disable(void)
 {
-    smfi_cmd_begin(SMFI_AR3_INTERNAL);
-    smfi_wait_wip_clear();
-    smfi_cmd_prefix(SPI_CMD_WRDI);
-    smfi_cmd_prefix(SPI_CMD_RDSR);
+    SMFI_CMD_BEGIN(SMFI_AR3_INTERNAL);
+    SMFI_WAIT_WIP_CLEAR();
+    SMFI_CMD_PREFIX(SPI_CMD_WRDI);
+    SMFI_CMD_PREFIX(SPI_CMD_RDSR);
     while ((ITE_SMFI_ECINDDR & SPI_SR_WIP_WEL_MASK) != 0U) {
     }
-    smfi_cmd_end();
+    SMFI_CMD_END();
 }
 
 /* --------------------------------------------------------------------------
@@ -590,14 +594,14 @@ void smfi_int_flash_write_disable(void)
  * -------------------------------------------------------------------------- */
 void smfi_int_flash_program_byte(void)
 {
-    smfi_cmd_begin(SMFI_AR3_INTERNAL);
-    smfi_wait_wip_clear();
-    smfi_cmd_prefix(SPI_CMD_PP);
-    smfi_send_flash_addr();
+    SMFI_CMD_BEGIN(SMFI_AR3_INTERNAL);
+    SMFI_WAIT_WIP_CLEAR();
+    SMFI_CMD_PREFIX(SPI_CMD_PP);
+    SMFI_SEND_FLASH_ADDR();
     g_smfi_loop_idx = 0U;
     ITE_SMFI_ECINDDR = g_flash_page_buf[0];
-    smfi_wait_wip_clear();
-    smfi_cmd_end();
+    SMFI_WAIT_WIP_CLEAR();
+    SMFI_CMD_END();
 }
 
 /* --------------------------------------------------------------------------

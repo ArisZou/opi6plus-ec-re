@@ -56,6 +56,8 @@ static __xdata uint32_t g_log_arg_u32_b;
 #define FMT_EC_MIRROR             "EC mirror...\n"
 #define FMT_ACPI_EVT_SET          "ACPI_INT_EventSet IntVal:%lx BITx:0x%lx.\n"
 #define FMT_SANITY_CMD            "SanityCmd: %bx %bx %bx %bx.\n"
+#define FMT_SANITY_GPCR_VAL       "GPCR%C%bd:%bx %s %s %s\t\tval:%bd.\n"
+#define STR_SANITY_OUTPUT         "OUTPUT"
 #define STR_SANITY_PU             "PU"
 #define STR_SANITY_SPACE          "  "
 #define STR_SANITY_PD             "PD"
@@ -833,12 +835,13 @@ static void sanity_cmd_dump_gpio_port(void)
 
             level = (uint8_t)(((*dr & bit) != 0U) ? 1U : 0U);
             {
-                const char *pull_str = ((cfg & 0x04U) != 0U) ? STR_SANITY_PU :
-                                       (((cfg & 0x02U) != 0U) ? STR_SANITY_PD : STR_SANITY_SPACE);
+                const char *pu_str = ((cfg & 0x04U) != 0U) ? STR_SANITY_PU : STR_SANITY_SPACE;
+                const char *pd_str = ((cfg & 0x02U) != 0U) ? STR_SANITY_PD : STR_SANITY_SPACE;
                 g_log_printf_arg0 = g_sanity_gpio_val;
                 g_log_printf_arg1 = g_sanity_gpio_pin;
-                ec_log_printf(1U, "GPCR%C%bd:%bx OUTPUT %s		val:%bd.\n",
-                              g_log_printf_arg0, g_log_printf_arg1, cfg, pull_str, level);
+                ec_log_printf(1U, (const char *)FMT_SANITY_GPCR_VAL,
+                              g_log_printf_arg0, g_log_printf_arg1, cfg,
+                              STR_SANITY_OUTPUT, pu_str, pd_str, level);
             }
         }
     }
