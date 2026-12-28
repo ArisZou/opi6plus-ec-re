@@ -24,7 +24,7 @@ extern void timer1_delay_ms(uint16_t ms);
 extern void busy_wait_nop_loops(uint16_t loops);
 
 extern void ite_wuc_enable_pin(uint8_t pin_idx, uint8_t edge_mode, uint8_t intc_en) BANKED;
-extern void smbus_slave_ab_init(uint8_t sub_a, uint8_t sub_b, uint8_t addr_arg) BANKED;
+extern void smbus_slave_ab_init(uint8_t sub_a, uint8_t sub_b, uint8_t addr_a1, uint8_t addr_a2, uint8_t addr_b1, uint8_t addr_b2) BANKED;
 extern void uart2_init(void);
 extern void ite_adc_init(void) BANKED;
 extern void fan0_pwm_init(void) BANKED;
@@ -489,7 +489,7 @@ void cix_function_init(void)
     g_ec_version_tag[2] = '1';
 
     uart2_init();
-    smbus_slave_ab_init(0U, 1U, 0x3aU);
+    smbus_slave_ab_init(0U, 1U, 0x3aU, 0x76U, 0x3aU, 0x76U);
     ITE_GPIO_GPCRB3 = 0x80U; /* bank1:c89d: configure GPB3 (PWR_BTN_N) input */
     ite_adc_init();
     fan0_pwm_init();

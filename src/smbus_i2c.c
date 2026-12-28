@@ -75,9 +75,6 @@ __xdata uint16_t g_smb_ext_buf_96bc;
 #define g_smb_probe_out           XDATA_REG(uint8_t, 0x96aa)
 #define g_smb_probe_idx           XDATA_REG(uint8_t, 0x96ab)
 #define g_smb_probe_status        XDATA_REG(uint8_t, 0x96ac)
-#define g_smb_ab_addr_a2_969b     XDATA_REG(uint8_t, 0x969b)
-#define g_smb_ab_addr_b1_969c     XDATA_REG(uint8_t, 0x969c)
-#define g_smb_ab_addr_b2_969d     XDATA_REG(uint8_t, 0x969d)
 
 /* --- Slave offset & callback state block (typed SDCC pointers; no raw casts) --- */
 typedef void (*smbus_cb_fn_t)(void);
@@ -1454,15 +1451,17 @@ void smbe_slave_addr_cfg(uint8_t addr1, uint8_t addr2)
 }
 
 /* Original: BANK2::932b (72 bytes) */
-void smbus_slave_ab_init(uint8_t sub_a, uint8_t sub_b, uint8_t addr_arg) BANKED
+void smbus_slave_ab_init(uint8_t sub_a, uint8_t sub_b,
+                         uint8_t addr_a1, uint8_t addr_a2,
+                         uint8_t addr_b1, uint8_t addr_b2) BANKED
 {
     ite_smbus_intc_setup(0U, sub_a);
     ite_smbus_intc_setup(1U, sub_b);
     if (sub_a <= 1U) {
-        smba_slave_addr_cfg(addr_arg, g_smb_ab_addr_a2_969b);
+        smba_slave_addr_cfg(addr_a1, addr_a2);
     }
     if (sub_b <= 1U) {
-        smbb_slave_addr_cfg(g_smb_ab_addr_b1_969c, g_smb_ab_addr_b2_969d);
+        smbb_slave_addr_cfg(addr_b1, addr_b2);
     }
 }
 
