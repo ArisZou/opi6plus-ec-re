@@ -31,6 +31,17 @@ Runs with Python 3 stdlib + /usr/bin/ucsim_51 (no external dependencies):
          G3 resume gating, OS_Resume/OS_Suspend), power_seq_sx_to_s0 hold
          reset polarity, cix_function_init, led_blink_update LE bit-6 check,
          ec_reset BE delay, and ec_read/write_backup_reg BE flash layout.
+       - intc_gctrl (src/intc_gctrl.c + src/ite_bank.asm): ite_intc_init,
+         gctrl_save_and_clear_rsts, WUC edge/clear handlers, INTC W1C vs RMW,
+         and real hardware INT1 ISR register/P1[2:0]/SP preservation across
+         unbanked and __sdcc_banked_call handlers.
+       - wuc_enable (src/gpio.c): ite_wuc_enable_pin WUBEMR null-pointer guard,
+         edge_mode/intc_en polarity, direct W1C ISR clear, and IER enable.
+       - timers (src/timers.c + src/ec_misc.c): Timer 0/1/2 init/reload/stop,
+         real hardware TF0/TF1/TF2 ISRs, timer1_delay_ms 1ms reload timing,
+         sw_timer_* expiry/reload/cancel boundaries, ite_etwd_watchdog_init &
+         ite_etwd_ext_timer1_init math/boundaries, and busy_wait_nop_loops
+         (0, 1, 10, 50) cycle scaling.
 """
 
 from __future__ import annotations
@@ -1930,8 +1941,933 @@ void main(void)
 }
 """
 
-def compile_rel(src_c: Path, out_rel: Path, extra_inc: Path) -> None:
-    cmd = [SDCC_BIN, *SDCC_UNIT_CFLAGS, f"-I{extra_inc}", "-c", str(src_c), "-o", str(out_rel)]
+# ---------------------------------------------------------------------------
+# Unit Test Suite 6: intc_gctrl.c + real INT1 ISR register/P1[2:0]/SP safety
+# ---------------------------------------------------------------------------
+
+TEST_INTC_GCTRL_C = r"""
+#include "sdcc_compat.h"
+#include "it5570_mmio.h"
+#include "ec_globals.h"
+#include "sim_harness.h"
+
+/* Real INT1 ISR prototype so SDCC emits vector 2 (0x0013) -> _isr_ext1_intc */
+extern void isr_ext1_intc(void) INTERRUPT(2) USING_BANK(2);
+
+/* Functions under test from src/intc_gctrl.c */
+extern void ite_intc_init(void);
+extern void gctrl_save_and_clear_rsts(void);
+extern void delay_1ms_spin(void);
+extern void delay_ms_busy(uint16_t ms);
+extern void ec2i_write_sio_table(void);
+extern void intc_isr0_bit4_handler(void);
+extern void intc_isr3_bit0_handler(void);
+extern void intc_isr20_bit1_handler(void);
+extern void wuc2_bit3_handler(void);
+extern void wuc5_bit0_handler(void);
+extern void wuc9_bit7_pwr_btn_handler(void);
+extern void wuc10_bit0_lid_handler(void);
+extern void adc_channels_enable_mask(uint8_t mask);
+extern void adc_channels_disable_mask(uint8_t mask);
+
+/* ASM probe helpers in intc_isr_probe.asm */
+extern uint8_t probe_int1_isr(uint8_t ivect_val, uint8_t init_p1);
+
+SFR_AT(SFR_IE, 0xa8);
+SBIT_AT(SBIT_EX1, 0xaa);
+SBIT_AT(SBIT_EA,  0xaf);
+
+/* Shared telemetry populated by intc_isr_probe.asm */
+volatile __xdata uint8_t g_isr_sp_before  = 0U;
+volatile __xdata uint8_t g_isr_sp_after   = 0U;
+volatile __xdata uint8_t g_isr_p1_after   = 0U;
+volatile __xdata uint8_t g_isr_p1_in_bank = 0U;
+volatile __xdata uint8_t g_isr_ie_after   = 0U;
+volatile __xdata uint8_t g_isr_bank_hits  = 0U;
+
+/* Stubs for unrelated externs referenced by src/intc_gctrl.c */
+static volatile __xdata uint8_t  m_pre_hook_cnt = 0U;
+static volatile __xdata uint8_t  m_post_hook_cnt = 0U;
+static volatile __xdata uint8_t  m_isr3_b0_hook_cnt = 0U;
+static volatile __xdata uint16_t m_last_nop_loops = 0U;
+static volatile __xdata uint8_t  m_adc_post_arg = 0U;
+
+void busy_wait_nop_loops(uint16_t loops) { m_last_nop_loops = loops; }
+void intc_pre_dispatch_hook(void) { m_pre_hook_cnt++; }
+void intc_post_dispatch_hook(void) { m_post_hook_cnt++; }
+void intc_isr3_bit0_hook(void) { m_isr3_b0_hook_cnt++; }
+void intc_isr3_bit3_hook(void) {}
+void uart2_rx_cmd_parser(void) {}
+void smbb_slave_hw_isr(void) BANKED {}
+void ps2_ch1_isr_body(void) BANKED {}
+void ps2_ch2_isr_body(void) BANKED {}
+void ps2_ch3_isr_body(void) BANKED {}
+void pmc2_intc_isr3_bit1_handler(void) BANKED {}
+void adc_post_enable_init(uint8_t arg) BANKED { m_adc_post_arg = arg; }
+
+static const __code uint16_t s_isr_addrs[21] = {
+    0x1100U, 0x1101U, 0x1102U, 0x1103U,
+    0x1114U, 0x1118U, 0x111cU, 0x1120U,
+    0x1124U, 0x1128U, 0x112cU, 0x1130U,
+    0x1134U, 0x1138U, 0x113cU, 0x1140U,
+    0x1144U, 0x1148U, 0x114cU, 0x1150U,
+    0x1154U
+};
+
+void main(void)
+{
+    uint8_t i;
+    uint8_t all_ff;
+    uint8_t ex1_after;
+    uint8_t ea_after;
+    uint8_t ok;
+
+    /* 1. ite_intc_init(): clears all 21 ISR0..ISR20 = 0xff, sets EX1=1 and EA=1 */
+    SFR_IE = 0x00U;
+    for (i = 0U; i < 21U; i++) {
+        XDATA_REG(uint8_t, s_isr_addrs[i]) = 0x00U;
+    }
+    ITE_INTC_IER0 = 0x5aU;
+    ITE_INTC_IER3 = 0xa5U;
+    ite_intc_init();
+    ex1_after = SBIT_EX1 ? 1U : 0U;
+    ea_after  = SBIT_EA  ? 1U : 0U;
+    SFR_IE = 0x00U;
+    all_ff = 1U;
+    for (i = 0U; i < 21U; i++) {
+        if (XDATA_REG(uint8_t, s_isr_addrs[i]) != 0xffU) {
+            all_ff = 0U;
+        }
+    }
+    sim_record(all_ff && (ex1_after == 1U) && (ea_after == 1U) &&
+               (ITE_INTC_IER0 == 0x5aU) && (ITE_INTC_IER3 == 0xa5U),
+               "ite_intc_init: all 21 ISR0..20=0xff, EX1=1, EA=1, IER untouched");
+
+    /* 2. gctrl_save_and_clear_rsts(): snapshots RSTS and ORs 0x03 preserving VCCDO[7:6] */
+    ITE_GCTRL_RSTS = 0xc1U;
+    g_gctrl_rsts_saved = 0x00U;
+    gctrl_save_and_clear_rsts();
+    sim_record((g_gctrl_rsts_saved == 0xc1U) && (ITE_GCTRL_RSTS == 0xc3U),
+               "gctrl_save_and_clear_rsts: saves 0xc1, writes 0xc3 (preserves upper bits)");
+
+    /* 3. INTC W1C semantics: direct write to ISR (no RMW clearing sibling flags) */
+    ITE_INTC_IER0 = 0xffU;
+    ITE_INTC_ISR0 = 0xefU; /* sibling pending bits set */
+    g_intc_isr0_bit4_flag = 0U;
+    intc_isr0_bit4_handler();
+    sim_record((ITE_INTC_IER0 == 0xefU) && (ITE_INTC_ISR0 == 0x10U) &&
+               (g_intc_isr0_bit4_flag == 1U),
+               "intc_isr0_bit4_handler: masks IER0.4, direct W1C ISR0=0x10, sets flag");
+
+    ITE_INTC_IER3 = 0xffU;
+    ITE_INTC_ISR3 = 0xfeU;
+    g_iram_b0_flags = 0x00U;
+    g_tmr_shared_bits = 0x00U;
+    m_isr3_b0_hook_cnt = 0U;
+    intc_isr3_bit0_handler();
+    sim_record((ITE_INTC_IER3 == 0xfeU) && (ITE_INTC_ISR3 == 0x01U) &&
+               (g_iram_b0_flags == 0x80U) && ((g_tmr_shared_bits & 0x01U) == 0x01U) &&
+               (m_isr3_b0_hook_cnt == 1U),
+               "intc_isr3_bit0_handler: IER3.0 clr, direct W1C ISR3=0x01, iram_b0|0x80");
+
+    ITE_INTC_IER20 = 0x07U;
+    ITE_INTC_ISR20 = 0xfdU;
+    g_intc_isr20_bit1_flag = 0U;
+    intc_isr20_bit1_handler();
+    sim_record((ITE_INTC_IER20 == 0x05U) && (ITE_INTC_ISR20 == 0x02U) &&
+               (g_intc_isr20_bit1_flag == 1U),
+               "intc_isr20_bit1_handler: IER20.1 clr, direct W1C ISR20=0x02, sets flag");
+
+    /* 4. WUC clear + edge toggle handlers */
+    ITE_WUC_WUESR2 = 0x00U;
+    ITE_WUC_WUEMR2 = 0x01U; /* sibling bit0 set */
+    g_pwr_init_mask_1d = 0x00U;
+    wuc2_bit3_handler();
+    sim_record((ITE_WUC_WUESR2 == 0x08U) && (ITE_WUC_WUEMR2 == 0x09U) &&
+               (g_pwr_init_mask_1d == 0x40U),
+               "wuc2_bit3_handler: WUESR2|=0x08, toggles WUEMR2.3 0->1, mask_1d|=0x40");
+
+    wuc2_bit3_handler();
+    sim_record(ITE_WUC_WUEMR2 == 0x01U,
+               "wuc2_bit3_handler: toggles WUEMR2.3 1->0 preserving sibling bits");
+
+    ITE_WUC_WUESR5 = 0x00U;
+    ITE_WUC_WUEMR5 = 0x00U;
+    ITE_GPIO_GPDRH = 0x01U;
+    g_pwr_wake_mask = 0x00U;
+    g_btn_event_flags = 0x00U;
+    wuc5_bit0_handler();
+    sim_record((ITE_WUC_WUESR5 == 0x01U) && (ITE_WUC_WUEMR5 == 0x01U) &&
+               (g_pwr_wake_mask == 0x02U) && (g_btn_event_flags == 0x03U),
+               "wuc5_bit0_handler: 0->1 edge + GPDRH.0=1 sets wake_mask.1 & btn_flags=0x03");
+
+    ITE_GPIO_GPDRH = 0x00U;
+    wuc5_bit0_handler();
+    sim_record((ITE_WUC_WUEMR5 == 0x00U) && (g_pwr_wake_mask == 0x03U) &&
+               (g_btn_event_flags == 0x01U),
+               "wuc5_bit0_handler: 1->0 edge + GPDRH.0=0 sets wake_mask.0, clears btn bit1");
+
+    /* 5. wuc9_bit7_pwr_btn_handler(): press latch + debounce + G3 release wake */
+    ITE_WUC_WUESR9 = 0x00U;
+    g_sys_event_flags = 0x00U;
+    g_pwr_btn_release_flag = 0U;
+    g_pwr_flags = 0x01U; /* boot_done=1 */
+    g_sys_power_state = PWR_STATE_G3;
+    ITE_GPIO_GPDRB = 0x00U; /* GPB3=0 (pressed) */
+    ITE_GPIO_GPDRJ = 0x00U;
+    m_last_nop_loops = 0U;
+    wuc9_bit7_pwr_btn_handler();
+    sim_record((ITE_WUC_WUESR9 == 0x80U) && ((g_sys_event_flags & 0x18U) == 0x18U) &&
+               (g_pwr_btn_release_flag == 1U) && (m_last_nop_loops == 200U) &&
+               ((ITE_GPIO_GPDRJ & 0x10U) == 0x10U) && ((g_pwr_flags & 0x02U) == 0U),
+               "wuc9_bit7_pwr_btn_handler: press debounces 200 loops, latches GPDRJ.4");
+
+    ITE_GPIO_GPDRB = 0x08U; /* GPB3=1 (released in G3) */
+    wuc9_bit7_pwr_btn_handler();
+    sim_record(((g_sys_event_flags & 0x10U) == 0U) && ((ITE_GPIO_GPDRJ & 0x10U) == 0U) &&
+               (g_pwr_btn_release_flag == 0U) && ((g_pwr_flags & 0x02U) == 0x02U),
+               "wuc9_bit7_pwr_btn_handler: release in G3 clears GPDRJ.4 & sets G3 resume");
+
+    /* 6. wuc10_bit0_lid_handler(): edge toggle + GPDRB.5 polarity */
+    ITE_WUC_WUESR10 = 0x00U;
+    ITE_WUC_WUEMR10 = 0x00U;
+    ITE_GPIO_GPDRB = 0x20U;
+    g_pwr_wake_mask = 0x00U;
+    g_sys_event_flags = 0x00U;
+    wuc10_bit0_lid_handler();
+    sim_record((ITE_WUC_WUESR10 == 0x01U) && (ITE_WUC_WUEMR10 == 0x01U) &&
+               (g_pwr_wake_mask == 0x08U) && ((g_sys_event_flags & 0x60U) == 0x60U),
+               "wuc10_bit0_lid_handler: 0->1 edge + GPDRB.5=1 sets wake.3 & sys_evt=0x60");
+
+    /* 7. delay_ms_busy & ec2i_write_sio_table */
+    ITE_GCTRL_BADDRSEL = 0xffU;
+    delay_ms_busy(2U);
+    sim_record((g_delay_spin_idx == 0x42U) && (g_delay_ms_rem == 0U) &&
+               (ITE_GCTRL_BADDRSEL == 0x00U),
+               "delay_ms_busy(2): completes 2x66 GCTRL_BADDRSEL writes");
+
+    ITE_EC2I_LSIOHA = 0x00U;
+    ITE_EC2I_IBMAE  = 0x00U;
+    ITE_EC2I_IBCTL  = 0x00U; /* bit2=0 (buffer free) */
+    ec2i_write_sio_table();
+    sim_record((ITE_EC2I_IHIOA == 0x01U) && (ITE_EC2I_IHD == 0x01U) &&
+               (ITE_EC2I_LSIOHA == 0x00U) && (ITE_EC2I_IBMAE == 0x00U) &&
+               (ITE_EC2I_IBCTL == 0x00U),
+               "ec2i_write_sio_table: writes final pair {0x30,0x01} and disables bridge");
+
+    /* 8. Real hardware INT1 -> _isr_ext1_intc unbanked dispatch (IVECT=0x14):
+     *    verifies ACC, B, DPL, DPH, R0..R7, CY, P1[7:0], IE, and SP preservation. */
+    g_intc_override_byte = 0x00U;
+    ITE_INTC_IER0 = 0x10U;
+    ITE_INTC_ISR0 = 0x00U;
+    g_intc_isr0_bit4_flag = 0U;
+    m_post_hook_cnt = 0U;
+    ok = probe_int1_isr(0x14U, 0xaaU); /* P1[7:3]=0xa8, P1[2:0]=0x02 (BANK1) */
+    sim_record((ok == 1U) && (g_isr_p1_after == 0xaaU) &&
+               (g_isr_sp_after == g_isr_sp_before) &&
+               (g_isr_ie_after == 0x84U) &&
+               (g_intc_isr0_bit4_flag == 1U) && (m_post_hook_cnt == 1U),
+               "INT1 ISR (unbanked IVECT=0x14): preserves regs/CY/P1=0xaa/IE/SP");
+
+    /* 9. Real hardware INT1 -> _isr_ext1_intc BANKED dispatch (IVECT=0x19 -> smba_slave_hw_isr):
+     *    __sdcc_banked_call switches P1[2:0] 0x02 -> 0x00, callee clobbers regs,
+     *    __sdcc_banked_ret restores P1[2:0]=0x02; RETI restores all regs/CY/SP/IE. */
+    g_intc_override_byte = 0x00U;
+    g_isr_bank_hits = 0U;
+    g_isr_p1_in_bank = 0xffU;
+    m_post_hook_cnt = 0U;
+    ok = probe_int1_isr(0x19U, 0xaaU);
+    sim_record((ok == 1U) && (g_isr_bank_hits == 1U) &&
+               (g_isr_p1_in_bank == 0xa8U) && /* P1[7:3]=0xa8 kept, P1[2:0]=0x00 in callee */
+               (g_isr_p1_after == 0xaaU) &&   /* P1[2:0]=0x02 restored on RETI */
+               (g_isr_sp_after == g_isr_sp_before) &&
+               (g_isr_ie_after == 0x84U) &&
+               (m_post_hook_cnt == 1U),
+               "INT1 ISR (banked IVECT=0x19): P1[2:0] 2->0->2, P1[7:3]/regs/CY/SP/IE intact");
+
+    /* 10. Real hardware INT1 with g_intc_override_byte bit 6 set -> pre_dispatch_hook */
+    g_intc_override_byte = 0x40U;
+    m_pre_hook_cnt = 0U;
+    m_post_hook_cnt = 0U;
+    g_isr_bank_hits = 0U;
+    ok = probe_int1_isr(0x19U, 0x53U); /* P1[7:3]=0x50, P1[2:0]=0x03 (BANK2) */
+    sim_record((ok == 1U) && (m_pre_hook_cnt == 1U) && (m_post_hook_cnt == 1U) &&
+               (g_isr_bank_hits == 0U) && (g_isr_p1_after == 0x53U) &&
+               (g_isr_sp_after == g_isr_sp_before),
+               "INT1 ISR (override bit6=1): calls pre_dispatch_hook, preserves P1=0x53/SP");
+
+    sim_done();
+}
+"""
+
+TEST_INTC_ISR_PROBE_ASM = r"""
+	.module intc_isr_probe
+
+_SP	= 0x81
+_TCON	= 0x88
+_IT1	= 0x8a
+_IE1	= 0x8b
+_P1	= 0x90
+_IE	= 0xa8
+_EX1	= 0xaa
+_EA	= 0xaf
+
+	.globl _probe_int1_isr
+	.globl _smba_slave_hw_isr
+	.globl __sdcc_banked_ret
+	.globl _g_isr_sp_before
+	.globl _g_isr_sp_after
+	.globl _g_isr_p1_after
+	.globl _g_isr_p1_in_bank
+	.globl _g_isr_ie_after
+	.globl _g_isr_bank_hits
+
+	.area CSEG (CODE)
+
+;--------------------------------------------------------------------------
+; uint8_t probe_int1_isr(uint8_t ivect_val [DPL], uint8_t init_p1 [stack])
+;   Sets IVECT (0x1110), loads sentinel values into A, B, DPL, DPH, R0..R7,
+;   CY=1, and P1=init_p1, fires hardware INT1 (edge-triggered IT1=1, IE1=1,
+;   EX1=1, EA=1), and verifies every register, CY, P1, IE, and SP after RETI.
+;--------------------------------------------------------------------------
+_probe_int1_isr::
+	push	_bp
+	mov	_bp, sp
+	; Write ivect_val (DPL) to ITE_INTC_IVECT (0x1110)
+	mov	a, dpl
+	mov	dptr, #0x1110
+	movx	@dptr, a
+	; Load init_p1 from stack (_bp - 3) into P1
+	mov	a, _bp
+	add	a, #0xfd
+	mov	r0, a
+	mov	a, @r0
+	mov	_P1, a
+
+	; Record SP before firing INT1
+	mov	dptr, #_g_isr_sp_before
+	mov	a, _SP
+	movx	@dptr, a
+
+	; Configure edge-triggered INT1 (IT1=1), IE = 0x84 (EA=1, EX1=1)
+	clr	_IE1
+	setb	_IT1
+	mov	_IE, #0x84
+
+	; Load known sentinels into all CPU registers + CY=1
+	mov	r0, #0x10
+	mov	r1, #0x21
+	mov	r2, #0x32
+	mov	r3, #0x43
+	mov	r4, #0x54
+	mov	r5, #0x65
+	mov	r6, #0x76
+	mov	r7, #0x87
+	mov	dpl, #0x5a
+	mov	dph, #0xa5
+	mov	b, #0x3c
+	mov	a, #0xc3
+	setb	c
+
+	; Trigger hardware INT1 (vector 2 @ 0x0013 -> _isr_ext1_intc)
+	setb	_IE1
+	nop
+	nop
+
+	; Verify CY and every register survived intact across RETI
+	jnc	probe_fail
+	cjne	a, #0xc3, probe_fail
+	mov	a, b
+	cjne	a, #0x3c, probe_fail
+	mov	a, dpl
+	cjne	a, #0x5a, probe_fail
+	mov	a, dph
+	cjne	a, #0xa5, probe_fail
+	cjne	r0, #0x10, probe_fail
+	cjne	r1, #0x21, probe_fail
+	cjne	r2, #0x32, probe_fail
+	cjne	r3, #0x43, probe_fail
+	cjne	r4, #0x54, probe_fail
+	cjne	r5, #0x65, probe_fail
+	cjne	r6, #0x76, probe_fail
+	cjne	r7, #0x87, probe_fail
+
+	mov	dptr, #_g_isr_ie_after
+	mov	a, _IE
+	movx	@dptr, a
+	mov	_IE, #0x00
+
+	mov	dptr, #_g_isr_p1_after
+	mov	a, _P1
+	movx	@dptr, a
+	mov	dptr, #_g_isr_sp_after
+	mov	a, _SP
+	movx	@dptr, a
+
+	mov	dpl, #0x01
+	pop	_bp
+	ret
+
+probe_fail:
+	mov	_IE, #0x00
+	mov	dpl, #0x00
+	pop	_bp
+	ret
+
+;--------------------------------------------------------------------------
+; Real BANKED ISR callee (_smba_slave_hw_isr) invoked via __sdcc_banked_call.
+; Records P1 inside the banked callee, clobbers A/B/DPTR/R0..R7/CY, and
+; returns via __sdcc_banked_ret to verify full P1[2:0] + register restoration.
+;--------------------------------------------------------------------------
+_smba_slave_hw_isr::
+	mov	dptr, #_g_isr_p1_in_bank
+	mov	a, _P1
+	movx	@dptr, a
+	mov	dptr, #_g_isr_bank_hits
+	movx	a, @dptr
+	inc	a
+	movx	@dptr, a
+	; Clobber all bank-0 scratch regs, A, B, DPTR, CY
+	mov	r0, #0xee
+	mov	r1, #0xee
+	mov	r2, #0xee
+	mov	r3, #0xee
+	mov	r4, #0xee
+	mov	r5, #0xee
+	mov	r6, #0xee
+	mov	r7, #0xee
+	mov	dpl, #0x11
+	mov	dph, #0x22
+	mov	b, #0x33
+	mov	a, #0x44
+	clr	c
+	ljmp	__sdcc_banked_ret
+"""
+
+
+# ---------------------------------------------------------------------------
+# Unit Test Suite 7: ite_wuc_enable_pin (src/gpio.c)
+# ---------------------------------------------------------------------------
+
+TEST_WUC_ENABLE_C = r"""
+#include "sdcc_compat.h"
+#include "it5570_mmio.h"
+#include "ec_globals.h"
+#include "sim_harness.h"
+
+extern void ite_wuc_enable_pin(uint8_t wuc_id, uint8_t edge_mode, uint8_t intc_en);
+
+/* Minimal stubs for unrelated externs referenced by other functions in src/gpio.c */
+void ec_log_printf(uint8_t enable, const char *fmt, ...) { (void)enable; (void)fmt; }
+uint8_t i2c_master_cmd_xfer(uint8_t ch, uint8_t mode, uint8_t addr) { (void)ch; (void)mode; (void)addr; return 0U; }
+uint8_t i2c_master_write_read(uint8_t ch, uint8_t addr_r, uint8_t addr_w) { (void)ch; (void)addr_r; (void)addr_w; return 0U; }
+uint8_t i2c_bus_wait_ready(uint8_t ch, uint8_t timeout_mode) { (void)ch; (void)timeout_mode; return 0U; }
+void acpi_int_event_set(uint32_t event_mask) { (void)event_mask; }
+void led_blink_update(void) {}
+void bat_poll_status_and_protect(void) {}
+uint8_t pd_trigger_interrupt_slave(void) { return 0U; }
+uint8_t pd_get_port1_attached(void) { return 0U; }
+uint8_t pd_get_port2_attached(void) { return 0U; }
+void pd_parse_src_pdo(uint8_t reg_addr) { (void)reg_addr; }
+void delay_ms_busy(uint16_t ms) { (void)ms; }
+void pwm_set_duty_pct(uint8_t channel, uint8_t duty_pct) { (void)channel; (void)duty_pct; }
+void ec_backup_regs_sync(uint32_t power_off_reason) { (void)power_off_reason; }
+void smfi_spi_bus_select_ext(void) {}
+void ext_flash_update_board_id(uint8_t cur_id, uint8_t flash_id, uint8_t method) { (void)cur_id; (void)flash_id; (void)method; }
+void kbs_clear_kso_idle(void) {}
+void kbs_clear_kso_and_enable_irq(void) {}
+void kbc_scan_post_clear(void) {}
+void kbc_clear_buf_e0(void) {}
+void smba_slave_irq_handler(void) {}
+void smbb_slave_irq_handler(void) {}
+void smbc_slave_irq_handler(void) {}
+void smbd_slave_irq_handler(void) {}
+void smbe_slave_irq_handler(void) {}
+void smbf_slave_irq_handler(void) {}
+
+#define REG_WUC_WUEMR1   XDATA_REG(uint8_t, 0x1b00)
+#define REG_WUC_WUESR1   XDATA_REG(uint8_t, 0x1b04)
+#define REG_WUC_WUBEMR1  XDATA_REG(uint8_t, 0x1b08)
+#define REG_WUC_WUEMR9   XDATA_REG(uint8_t, 0x1b20)
+#define REG_WUC_WUESR9   XDATA_REG(uint8_t, 0x1b21)
+#define REG_INTC_ISR13   XDATA_REG(uint8_t, 0x1138)
+#define REG_INTC_IER13   XDATA_REG(uint8_t, 0x1139)
+#define REG_CANARY_FFFF  XDATA_REG(uint8_t, 0xffff)
+
+void main(void)
+{
+    /* 1. Pin 0x4f (WUC9.7 power button, WUBEMR = {0x00,0xff,0xff} null sentinel):
+     *    Must NOT touch XDATA[0xffff], must direct-write WUESR9 & ISR13 (W1C),
+     *    and must OR-enable IER13.4 (0x10) preserving sibling IER bits. */
+    REG_CANARY_FFFF = 0xa5U;
+    REG_WUC_WUEMR9  = 0x05U;
+    REG_WUC_WUESR9  = 0x7fU; /* sibling pending bits */
+    REG_INTC_ISR13  = 0xefU; /* sibling pending bits */
+    REG_INTC_IER13  = 0x01U; /* sibling enabled bit */
+
+    ite_wuc_enable_pin(0x4fU, 1U, 1U);
+    sim_record((REG_CANARY_FFFF == 0xa5U) &&
+               (REG_WUC_WUEMR9 == 0x85U) &&
+               (REG_WUC_WUESR9 == 0x80U) && /* direct W1C write */
+               (REG_INTC_ISR13 == 0x10U) && /* direct W1C write (offset 13) */
+               (REG_INTC_IER13 == 0x11U),   /* OR enable (offset 10) */
+               "ite_wuc_enable_pin(0x4f): skips null WUBEMR (0xffff safe), W1C ISR13, sets IER13");
+
+    /* 2. Pin 0x09 (WUC2.1, WUBEMR = {0x00,0xff,0xff}, IER3=0x1107, ISR3=0x1103, mask=0x80) */
+    REG_CANARY_FFFF = 0x5aU;
+    ITE_WUC_WUEMR2  = 0x02U;
+    ITE_WUC_WUESR2  = 0xfdU;
+    ITE_INTC_ISR3   = 0x7fU;
+    ITE_INTC_IER3   = 0x03U;
+
+    ite_wuc_enable_pin(0x09U, 0U, 1U);
+    sim_record((REG_CANARY_FFFF == 0x5aU) &&
+               (ITE_WUC_WUEMR2 == 0x00U) &&
+               (ITE_WUC_WUESR2 == 0x02U) &&
+               (ITE_INTC_ISR3 == 0x80U) &&
+               (ITE_INTC_IER3 == 0x83U),
+               "ite_wuc_enable_pin(0x09, edge=0): clears WUEMR2.1, W1C ISR3=0x80, enables IER3.7");
+
+    /* 3. Pin 0x00 (WUC1.0, valid WUBEMR1=0x1b08, pmask=0x01, IER0=0x1104, ISR0=0x1100, imask=0x20) */
+    REG_WUC_WUEMR1  = 0x03U;
+    REG_WUC_WUESR1  = 0xfeU;
+    REG_WUC_WUBEMR1 = 0x02U;
+    ITE_INTC_ISR0   = 0xdfU;
+    ITE_INTC_IER0   = 0x04U;
+
+    ite_wuc_enable_pin(0x00U, 0U, 0U);
+    sim_record((REG_WUC_WUEMR1 == 0x02U) &&
+               (REG_WUC_WUESR1 == 0x01U) &&
+               (REG_WUC_WUBEMR1 == 0x03U) && /* intc_en==0 -> sets WUBEMR1.0 */
+               (ITE_INTC_ISR0 == 0x20U) &&
+               (ITE_INTC_IER0 == 0x24U),
+               "ite_wuc_enable_pin(0x00, edge=0, both=0): sets WUBEMR1.0, W1C ISR0=0x20, IER0|=0x20");
+
+    ite_wuc_enable_pin(0x00U, 1U, 1U);
+    sim_record((REG_WUC_WUEMR1 == 0x03U) && (REG_WUC_WUBEMR1 == 0x02U),
+               "ite_wuc_enable_pin(0x00, edge=1, both=1): sets WUEMR1.0, clears WUBEMR1.0");
+
+    sim_done();
+}
+"""
+
+
+# ---------------------------------------------------------------------------
+# Unit Test Suite 8: timers.c + ec_misc.c timers & busy_wait_nop_loops
+# ---------------------------------------------------------------------------
+
+TEST_TIMERS_C = r"""
+#include "sdcc_compat.h"
+#include "it5570_mmio.h"
+#include "ec_globals.h"
+#include "sim_harness.h"
+
+/* Real Timer 0/1/2 ISRs so SDCC emits vectors 1, 3, 5 */
+extern void isr_timer0(void) INTERRUPT(1) USING_BANK(2);
+extern void isr_timer1(void) INTERRUPT(3) USING_BANK(2);
+extern void isr_timer2(void) INTERRUPT(5) USING_BANK(2);
+
+/* Functions under test from src/timers.c and src/ec_misc.c */
+extern void timer0_countdown_tick(void);
+extern void timer0_1ms_tick(void);
+extern void sw_timer_clear(void);
+extern void timer2_hw_start(void);
+extern void timer2_hw_stop(void);
+extern void sw_timer_start_cb(uint16_t target_ticks, void (*callback)(void));
+extern void sw_timer_start(uint16_t target_ticks, void (*callback)(void));
+extern uint8_t timer2_sw_dispatch(void);
+extern void charge_mode_timer_cb(void);
+extern void ite_etwd_ext_timer1_init(uint32_t period_ms);
+extern void ite_etwd_watchdog_init(uint32_t timeout_ms);
+extern void ec_timers01_init(void);
+extern void timer1_delay_ms(uint16_t ms);
+extern void busy_wait_nop_loops(uint16_t loops);
+
+SFR_AT(SFR_TCON,   0x88);
+SFR_AT(SFR_TMOD,   0x89);
+SFR_AT(SFR_TL0,    0x8a);
+SFR_AT(SFR_TL1,    0x8b);
+SFR_AT(SFR_TH0,    0x8c);
+SFR_AT(SFR_TH1,    0x8d);
+SFR_AT(SFR_IE,     0xa8);
+SFR_AT(SFR_T2CON,  0xc8);
+SFR_AT(SFR_T2MOD,  0xc9);
+SFR_AT(SFR_RCAP2L, 0xca);
+SFR_AT(SFR_RCAP2H, 0xcb);
+SFR_AT(SFR_TL2,    0xcc);
+SFR_AT(SFR_TH2,    0xcd);
+
+SBIT_AT(SBIT_TR0,  0x8c);
+SBIT_AT(SBIT_TF0,  0x8d);
+SBIT_AT(SBIT_TR1,  0x8e);
+SBIT_AT(SBIT_TF1,  0x8f);
+SBIT_AT(SBIT_ET0,  0xa9);
+SBIT_AT(SBIT_ET1,  0xab);
+SBIT_AT(SBIT_ET2,  0xad);
+SBIT_AT(SBIT_EA,   0xaf);
+SBIT_AT(SBIT_TR2,  0xca);
+SBIT_AT(SBIT_TF2,  0xcf);
+
+static volatile __xdata uint8_t m_shdn_cnt = 0U;
+static volatile __xdata uint8_t m_cb_cnt   = 0U;
+
+void ec_self_shutdown_hold(void) { m_shdn_cnt++; }
+
+/* Unrelated extern stubs for src/ec_misc.c */
+void kbc_subsystem_init_987c(void) {}
+void smfi_sys_reg_init_tbl(void) {}
+void smfi_rom_op_dispatch(uint8_t op) { (void)op; }
+void ec_warm_boot_entry(void) {}
+
+static void test_sw_cb(void)
+{
+    m_cb_cnt++;
+}
+
+static uint16_t measure_nop_loops(uint16_t loops)
+{
+    uint8_t hi;
+    uint8_t lo;
+    SFR_IE = 0x00U;
+    SBIT_TR0 = 0;
+    SBIT_TF0 = 0;
+    SFR_TMOD = 0x11U;
+    SFR_TH0 = 0x00U;
+    SFR_TL0 = 0x00U;
+    SBIT_TR0 = 1;
+    busy_wait_nop_loops(loops);
+    SBIT_TR0 = 0;
+    hi = SFR_TH0;
+    lo = SFR_TL0;
+    return ((uint16_t)hi << 8) | lo;
+}
+
+static void reset_etwd_regs(void)
+{
+    ITE_INTC_ISR7     = 0x00U;
+    ITE_ETWD_ETWCFG   = 0x00U;
+    ITE_ETWD_ETPSR    = 0xaaU;
+    ITE_ETWD_ETCNTLHR = 0x00U;
+    ITE_ETWD_ETWCTRL  = 0x25U; /* bit5=1, bits[2,0]=101 */
+    ITE_ETWD_EWDCNTLR = 0xaaU;
+    ITE_ETWD_EWDCNTHR = 0x55U;
+    ITE_ETWD_ET1PSR    = 0xaaU;
+    ITE_ETWD_ET1CNTLHR = 0xaaU;
+    ITE_ETWD_ET1CNTLMR = 0xaaU;
+    ITE_ETWD_ET1CNTLLR = 0xaaU;
+}
+
+void main(void)
+{
+    uint8_t i;
+    uint8_t r;
+    uint16_t t0;
+    uint16_t t1;
+    uint16_t t10;
+    uint16_t t50;
+    uint16_t t1_cycles;
+    uint8_t th0_snap;
+    uint8_t tmod_snap;
+    uint8_t tr0_snap;
+    uint8_t et0_snap;
+    uint8_t tr1_snap;
+    uint8_t tl1_snap;
+    uint8_t th1_snap;
+    uint8_t et1_snap;
+    uint16_t wdt_cnt;
+    uint32_t et1_cnt;
+
+    /* 1. ec_timers01_init(): verifies TMOD=0x11, T0=0xfd00 running+ET0, T1=0xfa01 stopped+ET1 */
+    SFR_IE = 0x00U;
+    SFR_TCON = 0x00U;
+    SFR_TMOD = 0x00U;
+    ec_timers01_init();
+    tmod_snap = SFR_TMOD;
+    th0_snap  = SFR_TH0;
+    tr0_snap  = SBIT_TR0 ? 1U : 0U;
+    et0_snap  = SBIT_ET0 ? 1U : 0U;
+    tr1_snap  = SBIT_TR1 ? 1U : 0U;
+    tl1_snap  = SFR_TL1;
+    th1_snap  = SFR_TH1;
+    et1_snap  = SBIT_ET1 ? 1U : 0U;
+    SBIT_TR0 = 0;
+    SFR_IE = 0x00U;
+    sim_record((tmod_snap == 0x11U) && (th0_snap == 0xfdU) && (tr0_snap == 1U) && (et0_snap == 1U) &&
+               (tr1_snap == 0U) && (tl1_snap == 0x01U) && (th1_snap == 0xfaU) && (et1_snap == 1U),
+               "ec_timers01_init: TMOD=0x11, T0=0xfd00 TR0=1 ET0=1, T1=0xfa01 TR1=0 ET1=1");
+
+    /* 2. timer2_hw_start() and timer2_hw_stop() */
+    SFR_T2MOD = 0xffU;
+    SFR_T2CON = 0xffU;
+    SBIT_ET2 = 0;
+    timer2_hw_start();
+    sim_record((SFR_T2MOD == 0x00U) && (SFR_TH2 == 0xfdU) &&
+               (SBIT_TF2 == 0) && (SBIT_ET2 == 1) && (SBIT_TR2 == 1),
+               "timer2_hw_start: T2MOD=0, TH2=0xfd, TF2=0, ET2=1, TR2=1");
+
+    g_sw_timer_cnt = 7U;
+    g_sw_timer_target = 9U;
+    g_sw_timer_active = 1U;
+    timer2_hw_stop();
+    sim_record((SBIT_TF2 == 0) && (SBIT_TR2 == 0) &&
+               (g_sw_timer_cnt == 0U) && (g_sw_timer_target == 0U) && (g_sw_timer_active == 0U),
+               "timer2_hw_stop: clears TF2/TR2 and sw_timer state");
+
+    /* 3. Real hardware TF0 -> isr_timer0: reload, countdowns, debounce, delay_ms, pwr hold */
+    SFR_IE = 0x00U;
+    SBIT_TR0 = 0;
+    g_tmr_shared_bits = 0x00U;
+    g_tmr0_countdown_a = 2U;
+    g_tmr0_countdown_b = 1U;
+    g_delay_ms_cnt = 1U;
+    g_delay_flag_lo = 0x00U;
+    g_delay_flag_hi = 0x00U;
+    g_pwr_flags = 0x60U; /* LID + BTN debounce enabled */
+    g_lid_debounce_cnt = 14U; /* 15th tick fires! */
+    g_pwr_btn_debounce_cnt = 13U; /* 14th tick does NOT fire yet */
+    g_sys_event_flags = 0x10U; /* PWR_HOLD_EN */
+    g_btn_event_flags = 0x00U;
+    g_pwr_btn_hold_ticks = 7999U; /* next tick hits 8000 -> shutdown! */
+    m_shdn_cnt = 0U;
+
+    SBIT_TF0 = 1;
+    SBIT_ET0 = 1;
+    SBIT_EA  = 1;
+    NOP();
+    NOP();
+    SFR_IE = 0x00U;
+    sim_record((SFR_TH0 == 0xfdU) && (SBIT_TF0 == 0) &&
+               ((g_tmr_shared_bits & 0x20U) == 0x20U) &&
+               (g_tmr0_countdown_a == 1U) && (g_tmr0_countdown_b == 0U) &&
+               (g_delay_ms_cnt == 0U) && (g_delay_flag_lo == 0xffU) && (g_delay_flag_hi == 0xffU) &&
+               ((g_pwr_flags & 0x40U) == 0U) && ((g_sys_event_flags & 0x20U) == 0x20U) &&
+               (g_lid_debounce_cnt == 0U) &&
+               ((g_pwr_flags & 0x20U) == 0x20U) && (g_pwr_btn_debounce_cnt == 14U) &&
+               (g_pwr_btn_hold_ticks == 8000U) && (m_shdn_cnt == 1U),
+               "isr_timer0 (HW TF0): reload 0xfd00, countdowns, 15ms debounce, 8000ms hold");
+
+    /* Fire TF0 once more with PWR_HOLD_EN=0: countdown_b stays 0 (no underflow), hold resets */
+    g_sys_event_flags = 0x00U;
+    SBIT_TF0 = 1;
+    SBIT_ET0 = 1;
+    SBIT_EA  = 1;
+    NOP();
+    NOP();
+    SFR_IE = 0x00U;
+    sim_record((g_tmr0_countdown_a == 0U) && (g_tmr0_countdown_b == 0U) &&
+               ((g_pwr_flags & 0x20U) == 0U) && ((g_btn_event_flags & 0x01U) == 0x01U) &&
+               (g_pwr_btn_hold_ticks == 0U),
+               "isr_timer0 (tick 2): no underflow at 0, btn debounce fires at 15, hold resets");
+
+    /* 4. Real hardware TF1 -> isr_timer1: stop path & reload-request path */
+    SBIT_TR1 = 1;
+    g_tmr_shared_bits = 0x04U;
+    g_tmr1_ctrl_flags = 0x00U;
+    SBIT_TF1 = 1;
+    SBIT_ET1 = 1;
+    SBIT_EA  = 1;
+    NOP();
+    NOP();
+    SFR_IE = 0x00U;
+    sim_record((SBIT_TR1 == 0) && (SBIT_TF1 == 0) && ((g_tmr_shared_bits & 0x04U) == 0U),
+               "isr_timer1 (no reload req): stops TR1, clears TF1 and TMR1_DONE");
+
+    g_tmr1_ctrl_flags = 0x10U; /* TMR1_FLAG_RELOAD_REQ */
+    SFR_TL1 = 0x00U;
+    SFR_TH1 = 0x00U;
+    SBIT_TF1 = 1;
+    SBIT_ET1 = 1;
+    SBIT_EA  = 1;
+    NOP();
+    NOP();
+    SFR_IE = 0x00U;
+    SBIT_TR1 = 0;
+    sim_record(((g_tmr_shared_bits & 0x04U) == 0x04U) &&
+               ((g_tmr1_ctrl_flags & 0x10U) == 0U) &&
+               (SFR_TH1 == 0xfaU) && (SBIT_TF1 == 0),
+               "isr_timer1 (reload req): sets TMR1_DONE, clears req, reloads TH1=0xfa");
+
+    /* 5. timer1_delay_ms(1U) regression test: must use 0xfd00 (~768 cycles), NOT 0xfa01 (~1535) */
+    SFR_IE = 0x00U;
+    SFR_TMOD = 0x11U;
+    SBIT_TR0 = 0;
+    SBIT_TF0 = 0;
+    SFR_TH0 = 0x00U;
+    SFR_TL0 = 0x00U;
+    SBIT_TR0 = 1;
+    timer1_delay_ms(1U);
+    SBIT_TR0 = 0;
+    t1_cycles = ((uint16_t)SFR_TH0 << 8) | SFR_TL0;
+    sim_record((t1_cycles >= 760U) && (t1_cycles <= 860U) &&
+               (SBIT_ET1 == 1) && (SBIT_TR1 == 0) && (SBIT_TF1 == 0),
+               "timer1_delay_ms(1): 0xfd00 reload (~768 cycles, not ~1535), restores ET1=1");
+    SFR_IE = 0x00U;
+
+    /* 6. sw_timer_* expiry, reload, re-arm guard, cancel, and charge_mode coupling */
+    sw_timer_clear();
+    g_charge_mode_flag = 0U;
+    m_cb_cnt = 0U;
+    sw_timer_start(0U, test_sw_cb); /* target=0 -> expires on 1st dispatch */
+    SBIT_TR2 = 0;
+    r = timer2_sw_dispatch();
+    sim_record((r == 1U) && (m_cb_cnt == 1U) && (g_charge_mode_flag == 1U) &&
+               (g_sw_timer_active == 0U) && (SBIT_TR2 == 0),
+               "sw_timer_start(0): expires on 1st dispatch, sets g_charge_mode_flag=1");
+
+    /* target=3 -> ticks 1..3 return 0, tick 4 returns 1 and fires callback */
+    g_charge_mode_flag = 0U;
+    m_cb_cnt = 0U;
+    sw_timer_start_cb(3U, test_sw_cb);
+    /* Re-arm while active must be ignored */
+    sw_timer_start(99U, charge_mode_timer_cb);
+    SBIT_TR2 = 0;
+    sim_record((g_sw_timer_target == 3U) && (g_sw_timer_target_arg == 3U) &&
+               (g_charge_mode_flag == 0U) && (g_sw_timer_active == 1U),
+               "sw_timer_start_cb(3): keeps charge_mode=0, ignores re-arm while active");
+
+    r = 0U;
+    for (i = 0U; i < 3U; i++) {
+        r |= timer2_sw_dispatch();
+    }
+    sim_record((r == 0U) && (g_sw_timer_cnt == 3U) && (m_cb_cnt == 0U),
+               "timer2_sw_dispatch(target=3): ticks 1..3 return 0 without firing cb");
+
+    r = timer2_sw_dispatch();
+    sim_record((r == 1U) && (m_cb_cnt == 1U) && (g_sw_timer_active == 0U) &&
+               (g_sw_timer_cnt == 0U) && (g_sw_timer_target == 0U),
+               "timer2_sw_dispatch(target=3): tick 4 fires cb, clears state, stops T2");
+
+    /* Real hardware TF2 -> isr_timer2 with charge_mode_timer_cb (target=1) */
+    g_charge_tick_flag = 0U;
+    sw_timer_start(1U, charge_mode_timer_cb);
+    SBIT_TR2 = 0;
+    SFR_RCAP2L = 0x55U;
+    SFR_RCAP2H = 0x55U;
+    SBIT_TF2 = 1;
+    SBIT_EA  = 1;
+    NOP(); NOP();
+    SFR_IE = 0x00U;
+    sim_record((SFR_RCAP2L == 0x00U) && (SFR_RCAP2H == 0xfdU) &&
+               (SBIT_TF2 == 0) && (g_sw_timer_cnt == 1U) && (g_charge_tick_flag == 0U),
+               "isr_timer2 (HW TF2 tick 1/2): loads RCAP2=0xfd00, cnt=1, tick_flag=0");
+
+    SBIT_TF2 = 1;
+    SBIT_ET2 = 1;
+    SBIT_EA  = 1;
+    NOP(); NOP();
+    SFR_IE = 0x00U;
+    sim_record((g_charge_tick_flag == 1U) && (g_sw_timer_active == 0U) && (SBIT_TR2 == 0),
+               "isr_timer2 (HW TF2 tick 2/2): charge_mode_timer_cb sets g_charge_tick_flag=1");
+
+    /* 7. ite_etwd_watchdog_init(): range guards, prescaler 0/1/2 boundaries, 16-bit wrap */
+    reset_etwd_regs();
+    ite_etwd_watchdog_init(0UL);
+    ite_etwd_watchdog_init(999UL);
+    ite_etwd_watchdog_init(1800001UL);
+    ite_etwd_watchdog_init((uint32_t)(uint16_t)(66U * 1000U)); /* 66000 wraps mod 65536 -> 464 < 1000 */
+    sim_record((ITE_ETWD_ETPSR == 0xaaU) && (ITE_ETWD_EWDCNTHR == 0x55U) &&
+               (ITE_ETWD_EWDCNTLR == 0xaaU),
+               "ite_etwd_watchdog_init: rejects 0, 999, 1800001, and 16-bit wrap (66*1000=464)");
+
+    reset_etwd_regs();
+    ite_etwd_watchdog_init(1000UL);
+    wdt_cnt = ((uint16_t)ITE_ETWD_EWDCNTHR << 8) | ITE_ETWD_EWDCNTLR;
+    sim_record((ITE_ETWD_ETPSR == 0U) && (ITE_ETWD_ETCNTLHR == 0xffU) &&
+               (ITE_ETWD_ETWCFG == 0x30U) && (ITE_ETWD_ETWCTRL == 0x15U) &&
+               (wdt_cnt == 0x7ff8U),
+               "ite_etwd_watchdog_init(1000ms): psr=0, count=0x7ff8, ETWCTRL=0x15");
+
+    ite_etwd_watchdog_init(1800UL);
+    wdt_cnt = ((uint16_t)ITE_ETWD_EWDCNTHR << 8) | ITE_ETWD_EWDCNTLR;
+    sim_record((ITE_ETWD_ETPSR == 0U) && (wdt_cnt == 0xe658U),
+               "ite_etwd_watchdog_init(1800ms): psr=0 max, count=0xe658 (58968)");
+
+    ite_etwd_watchdog_init(1801UL);
+    wdt_cnt = ((uint16_t)ITE_ETWD_EWDCNTHR << 8) | ITE_ETWD_EWDCNTLR;
+    sim_record((ITE_ETWD_ETPSR == 1U) && (wdt_cnt == 0x0400U),
+               "ite_etwd_watchdog_init(1801ms): psr=1 min, count=0x0400 (1024)");
+
+    ite_etwd_watchdog_init(60000UL);
+    wdt_cnt = ((uint16_t)ITE_ETWD_EWDCNTHR << 8) | ITE_ETWD_EWDCNTLR;
+    sim_record((ITE_ETWD_ETPSR == 1U) && (wdt_cnt == 0xf000U),
+               "ite_etwd_watchdog_init(60000ms): psr=1 max, count=0xf000 (61440)");
+
+    ite_etwd_watchdog_init(60001UL);
+    wdt_cnt = ((uint16_t)ITE_ETWD_EWDCNTHR << 8) | ITE_ETWD_EWDCNTLR;
+    sim_record((ITE_ETWD_ETPSR == 2U) && (wdt_cnt == 0x076cU),
+               "ite_etwd_watchdog_init(60001ms): psr=2 min, count=0x076c (1900)");
+
+    ite_etwd_watchdog_init((uint32_t)(uint16_t)(65U * 1000U)); /* max un-wrapped ec_reset */
+    wdt_cnt = ((uint16_t)ITE_ETWD_EWDCNTHR << 8) | ITE_ETWD_EWDCNTLR;
+    sim_record((ITE_ETWD_ETPSR == 2U) && (wdt_cnt == 0x07d0U),
+               "ite_etwd_watchdog_init(65000ms): psr=2, count=0x07d0 (2000)");
+
+    ite_etwd_watchdog_init(1800000UL);
+    wdt_cnt = ((uint16_t)ITE_ETWD_EWDCNTHR << 8) | ITE_ETWD_EWDCNTLR;
+    sim_record((ITE_ETWD_ETPSR == 2U) && (wdt_cnt == 0xe100U),
+               "ite_etwd_watchdog_init(1800000ms): psr=2 max, count=0xe100 (57600)");
+
+    /* 8. ite_etwd_ext_timer1_init(): range guards & 24-bit prescaler 0/1/2 boundaries */
+    reset_etwd_regs();
+    ite_etwd_ext_timer1_init(0UL);
+    ite_etwd_ext_timer1_init(86400001UL);
+    sim_record((ITE_ETWD_ET1PSR == 0xaaU) && (ITE_INTC_ISR7 == 0x00U),
+               "ite_etwd_ext_timer1_init: rejects 0 and 86400001");
+
+    ITE_INTC_ISR7 = 0xfbU;
+    ite_etwd_ext_timer1_init(500000UL);
+    et1_cnt = ((uint32_t)ITE_ETWD_ET1CNTLHR << 16) |
+              ((uint32_t)ITE_ETWD_ET1CNTLMR << 8) |
+              ITE_ETWD_ET1CNTLLR;
+    sim_record((ITE_INTC_ISR7 == 0x04U) && (ITE_ETWD_ET1PSR == 0U) &&
+               (et1_cnt == 0xf9f060UL),
+               "ite_etwd_ext_timer1_init(500000ms): W1C ISR7=0x04, psr=0, count=0xf9f060");
+
+    ite_etwd_ext_timer1_init(500001UL);
+    et1_cnt = ((uint32_t)ITE_ETWD_ET1CNTLHR << 16) |
+              ((uint32_t)ITE_ETWD_ET1CNTLMR << 8) |
+              ITE_ETWD_ET1CNTLLR;
+    sim_record((ITE_ETWD_ET1PSR == 1U) && (et1_cnt == 0x07d000UL),
+               "ite_etwd_ext_timer1_init(500001ms): psr=1 min, count=0x07d000");
+
+    ite_etwd_ext_timer1_init(16000000UL);
+    et1_cnt = ((uint32_t)ITE_ETWD_ET1CNTLHR << 16) |
+              ((uint32_t)ITE_ETWD_ET1CNTLMR << 8) |
+              ITE_ETWD_ET1CNTLLR;
+    sim_record((ITE_ETWD_ET1PSR == 1U) && (et1_cnt == 0xfa0000UL),
+               "ite_etwd_ext_timer1_init(16000000ms): psr=1 max, count=0xfa0000");
+
+    ite_etwd_ext_timer1_init(16000001UL);
+    et1_cnt = ((uint32_t)ITE_ETWD_ET1CNTLHR << 16) |
+              ((uint32_t)ITE_ETWD_ET1CNTLMR << 8) |
+              ITE_ETWD_ET1CNTLLR;
+    sim_record((ITE_ETWD_ET1PSR == 2U) && (et1_cnt == 0x07d000UL),
+               "ite_etwd_ext_timer1_init(16000001ms): psr=2 min, count=0x07d000");
+
+    ite_etwd_ext_timer1_init(86400000UL);
+    et1_cnt = ((uint32_t)ITE_ETWD_ET1CNTLHR << 16) |
+              ((uint32_t)ITE_ETWD_ET1CNTLMR << 8) |
+              ITE_ETWD_ET1CNTLLR;
+    sim_record((ITE_ETWD_ET1PSR == 2U) && (et1_cnt == 0x2a3000UL),
+               "ite_etwd_ext_timer1_init(86400000ms): psr=2 max, count=0x2a3000");
+
+    /* 9. busy_wait_nop_loops(0, 1, 10, 50): no 0->65536 wrap, not optimized away, linear scaling */
+    t0  = measure_nop_loops(0U);
+    t1  = measure_nop_loops(1U);
+    t10 = measure_nop_loops(10U);
+    t50 = measure_nop_loops(50U);
+    sim_record((t0 < 40U) && (t1 > t0) && (t10 > t1) && (t50 > t10) &&
+               ((t50 - t0) >= (uint16_t)(4U * (t10 - t0))) &&
+               ((t50 - t0) <= (uint16_t)(6U * (t10 - t0))),
+               "busy_wait_nop_loops(0,1,10,50): no 0-wrap, live NOP loop, ~5x scaling");
+
+    sim_done();
+}
+"""
+
+def compile_rel(src_c: Path, out_rel: Path, extra_inc: Path, use_banked: bool = False) -> None:
+    cflags = [f for f in SDCC_UNIT_CFLAGS if not (use_banked and f == "-DBANKED=")]
+    cmd = [SDCC_BIN, *cflags, f"-I{extra_inc}", "-c", str(src_c), "-o", str(out_rel)]
     proc = subprocess.run(cmd, text=True, capture_output=True, check=False)
     if proc.returncode != 0:
         raise RuntimeError(f"SDCC compile failed for {src_c}:\n{proc.stderr}\n{proc.stdout}")
@@ -1952,6 +2888,7 @@ def run_unit_suite(
     timeout: float = 15.0,
     extra_asm_texts: Optional[List[Tuple[str, str]]] = None,
     extra_ldflags: Optional[List[str]] = None,
+    use_banked: bool = False,
 ) -> Tuple[bool, int, int, str]:
     """Compile a standalone 8052 unit test with SDCC and execute in ucsim_51."""
     suite_dir = SIM_TEST_DIR / name
@@ -1963,7 +2900,7 @@ def run_unit_suite(
     rels: List[Path] = []
     # Driver first so main() / IVT is cleanly placed
     driver_rel = suite_dir / f"test_{name}.rel"
-    compile_rel(driver_c, driver_rel, SIM_TEST_DIR)
+    compile_rel(driver_c, driver_rel, SIM_TEST_DIR, use_banked=use_banked)
     rels.append(driver_rel)
 
     for src in prod_sources:
@@ -1971,7 +2908,7 @@ def run_unit_suite(
         if src.suffix == ".asm":
             assemble_rel(src, rel)
         else:
-            compile_rel(src, rel, SIM_TEST_DIR)
+            compile_rel(src, rel, SIM_TEST_DIR, use_banked=use_banked)
         rels.append(rel)
 
     for asm_name, asm_body in (extra_asm_texts or []):
@@ -2072,6 +3009,7 @@ def main() -> int:
             [ec_globals_rel, ec_rom_tables_rel],
             None,
             None,
+            False,
         ),
         (
             "pwm",
@@ -2081,6 +3019,7 @@ def main() -> int:
             [ec_globals_rel],
             None,
             None,
+            False,
         ),
         (
             "adc_temp",
@@ -2090,6 +3029,7 @@ def main() -> int:
             [ec_globals_rel, ec_rom_tables_rel],
             None,
             None,
+            False,
         ),
         (
             "ite_bank",
@@ -2099,6 +3039,7 @@ def main() -> int:
             [],
             [("bank_probe.asm", TEST_ITE_BANK_PROBE_ASM)],
             ["-Wl-bGSINIT0=0x0070"],
+            False,
         ),
         (
             "power",
@@ -2108,12 +3049,43 @@ def main() -> int:
             [ec_globals_rel, ec_rom_tables_rel],
             None,
             None,
+            False,
+        ),
+        (
+            "intc_gctrl",
+            "intc_gctrl.c INTC/WUC/GCTRL/EC2I + INT1 ISR banking safety",
+            TEST_INTC_GCTRL_C,
+            [ROOT_DIR / "src" / "intc_gctrl.c", ROOT_DIR / "src" / "ite_bank.asm"],
+            [ec_globals_rel, ec_rom_tables_rel],
+            [("intc_isr_probe.asm", TEST_INTC_ISR_PROBE_ASM)],
+            ["-Wl-bGSINIT0=0x0070"],
+            True,
+        ),
+        (
+            "wuc_enable",
+            "ite_wuc_enable_pin (src/gpio.c) WUBEMR guard, W1C ISR & IER enable",
+            TEST_WUC_ENABLE_C,
+            [ROOT_DIR / "src" / "gpio.c"],
+            [ec_globals_rel, ec_rom_tables_rel],
+            None,
+            None,
+            False,
+        ),
+        (
+            "timers",
+            "timers.c + ec_misc.c HW/SW timers, ETWD math & busy_wait_nop_loops",
+            TEST_TIMERS_C,
+            [ROOT_DIR / "src" / "timers.c", ROOT_DIR / "src" / "ec_misc.c", ROOT_DIR / "src" / "ite_bank.asm"],
+            [ec_globals_rel],
+            None,
+            ["-Wl-bGSINIT0=0x0070"],
+            False,
         ),
     ]
 
     total_pass = 0
     total_fail = 0
-    for idx, (sname, title, src_code, prod_srcs, shared, extra_asms, extra_ld) in enumerate(suites, 1):
+    for idx, (sname, title, src_code, prod_srcs, shared, extra_asms, extra_ld, use_bk) in enumerate(suites, 1):
         print(f"\n[Suite {idx}] {title}")
         try:
             ok, n_pass, n_fail, log_text = run_unit_suite(
@@ -2124,6 +3096,7 @@ def main() -> int:
                 timeout=args.timeout,
                 extra_asm_texts=extra_asms,
                 extra_ldflags=extra_ld,
+                use_banked=use_bk,
             )
             total_pass += n_pass
             total_fail += n_fail
