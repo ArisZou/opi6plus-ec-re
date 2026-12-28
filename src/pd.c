@@ -80,7 +80,6 @@
 #define PD_STATUS_COMPLETE        0x01U
 
 #define PD_CMD_VENDOR_EN          0x01U
-#define PD_CMD_FLASH_ACCESS       0x03U
 #define PD_CMD_FLASH_WRITE_B0     0x04U
 #define PD_CMD_RESET_BANK         0x05U
 #define PD_CMD_FLASH_WRITE_B1     0x06U
@@ -285,7 +284,7 @@ void pd_read_capabilities(uint8_t port_addr)
 
     pd_clear_xfer_bufs();
     g_pd_tx_buf[0] = PD_CMD_GET_CAP;
-    rlen = rPDTransProtocol(port_addr, 0x0eU, g_pd_tx_buf, 1U);
+    rlen = rPDTransProtocol(port_addr, 0x0eU, g_pd_tx_buf, 2U);
 
     for (i = 0U; i < rlen; i++) {
         ec_log_printf(1U, FMT_PD_CAP_BYTE, rlen, i, g_pd_rx_buf[i]);
@@ -295,7 +294,7 @@ void pd_read_capabilities(uint8_t port_addr)
 /* bank1:95c1 (392B); absorbs a26f, a2db, a2e4, a2e6, a2e9, a2eb, a333, a33a,
  * a359, a35e, a3aa, a3b6, a3bd, a3e2, a3e5, a413, a452, a477, a4ad, a4b5,
  * a4f1, a4f4, a505, a520, a566, a574, a57e, a585 */
-void pd_parse_pdo_list(uint8_t port_addr)
+void pd_parse_pdo_list(uint8_t port_addr, uint8_t role_sel)
 {
     uint8_t rlen;
     uint8_t pdo_count;
@@ -304,7 +303,7 @@ void pd_parse_pdo_list(uint8_t port_addr)
     pd_clear_xfer_bufs();
     g_pd_tx_buf[0] = PD_CMD_GET_PDO;
     g_pd_tx_buf[1] = 0x00U;
-    g_pd_tx_buf[2] = 0x01U;
+    g_pd_tx_buf[2] = role_sel;
     rlen = rPDTransProtocol_Alt(port_addr, 0x08U, g_pd_tx_buf, 3U);
 
     for (i = 0U; i < rlen; i++) {
@@ -364,7 +363,7 @@ void pd_read_rdo_list(uint8_t port_addr)
 
     pd_clear_xfer_bufs();
     g_pd_tx_buf[0] = PD_CMD_GET_RDO;
-    rlen = rPDTransProtocol(port_addr, 0x08U, g_pd_tx_buf, 1U);
+    rlen = rPDTransProtocol(port_addr, 0x08U, g_pd_tx_buf, 2U);
 
     for (i = 0U; i < rlen; i++) {
         ec_log_printf(1U, FMT_PD_RDO_BYTE, rlen, i, g_pd_rx_buf[i]);
@@ -394,6 +393,7 @@ void pd_read_rdo_list(uint8_t port_addr)
 /* bank1:9c6e (31B); absorbs a320, a417, a574 */
 void pd_set_power_role(uint8_t port_addr, uint8_t role_cmd)
 {
+    pd_clear_xfer_bufs();
     g_pd_tx_buf[0] = PD_CMD_SET_PWR_ROLE;
     g_pd_tx_buf[1] = 0x00U;
     g_pd_tx_buf[2] = role_cmd;
@@ -419,8 +419,8 @@ void pd_prepare_and_select_switch(void)
                   ((float)g_pd_p2_max_curr_raw * 10.0f) / 1000.0f,
                   ((float)g_pd_p2_max_volt_raw * 50.0f) / 1000.0f);
 
-    p1_score = ((float)g_pd_p1_max_volt_raw * 0.001f) * (float)g_pd_p1_max_curr_raw;
-    p2_score = ((float)g_pd_p2_max_volt_raw * 0.001f) * (float)g_pd_p2_max_curr_raw;
+    p1_score = ((float)g_pd_p1_max_volt_raw * 0.0005f) * (float)g_pd_p1_max_curr_raw;
+    p2_score = ((float)g_pd_p2_max_volt_raw * 0.0005f) * (float)g_pd_p2_max_curr_raw;
 
     if (p1_score > p2_score) {
         g_pd_p1_extra_94fc = g_pd_p1_max_curr_raw;
@@ -453,6 +453,7 @@ void pd_parse_src_pdo(uint8_t port_addr) BANKED
     uint16_t volt_mv;
     uint16_t power_w;
 
+    pd_clear_xfer_bufs();
     g_pd_tx_buf[0] = 0xa7U;
     g_pd_tx_buf[1] = 0x00U;
     rlen = rPDTransProtocol(port_addr, 0x08U, g_pd_tx_buf, 2U);
@@ -472,7 +473,8 @@ void pd_parse_src_pdo(uint8_t port_addr) BANKED
         g_pd_src_volt_raw = (uint16_t)(((uint16_t)(b2 & 0x0fU) << 6) |
                                        ((b1 >> 2) & 0x3fU));
 
-        if (g_pd_src_curr_raw >= g_pd_p1_extra_94fc) {
+        if ((uint16_t)(g_pd_src_curr_raw * g_pd_src_volt_raw) >
+            (uint16_t)(g_pd_p1_extra_94fc * g_pd_p1_extra_94fe)) {
             g_pd_p1_extra_94fc = g_pd_src_curr_raw;
             g_pd_p1_extra_94fe = g_pd_src_volt_raw;
             ec_log_printf(1U, FMT_PD_MAX_PDO_CHG, port_addr,
@@ -542,6 +544,7 @@ uint8_t pd_trigger_interrupt_slave(void) BANKED
 /* bank1:9b6b (63B); absorbs a464, a566 */
 void pd_ack_rtk_status(uint8_t port_addr)
 {
+    pd_clear_xfer_bufs();
     g_pd_tx_buf[0] = 0x00U;
     g_pd_tx_buf[1] = 0x00U;
     g_pd_tx_buf[2] = g_pd_rtk_status_buf[0];
@@ -559,8 +562,9 @@ void pd_read_connector_status(uint8_t port_addr)
     uint8_t rlen;
     uint8_t i;
 
+    pd_clear_xfer_bufs();
     g_pd_tx_buf[0] = PD_CMD_GET_CONN_STATUS;
-    rlen = rPDTransProtocol(port_addr, 0x0eU, g_pd_tx_buf, 1U);
+    rlen = rPDTransProtocol(port_addr, 0x0eU, g_pd_tx_buf, 2U);
 
     for (i = 0U; i < rlen; i++) {
         ec_log_printf(1U, FMT_PD_CONN_STATUS_BYTE, rlen, i, g_pd_rx_buf[i]);
@@ -573,6 +577,7 @@ uint8_t pd_read_rtk_status(uint8_t port_addr)
     uint8_t rlen;
     uint8_t i;
 
+    pd_clear_xfer_bufs();
     g_pd_tx_buf[0] = 0x00U;
     g_pd_tx_buf[1] = 0x00U;
     g_pd_tx_buf[2] = 0x06U;
@@ -619,7 +624,7 @@ void pd_read_ic_status_and_ver(uint8_t port_addr, uint8_t port_idx) BANKED
     pd_write_trans_protocol(port_addr, PD_CMD_VENDOR_EN, g_pd_tx_buf, 3U);
 
     pd_clear_xfer_bufs();
-    g_pd_tx_buf[1] = 0x14U;
+    g_pd_tx_buf[2] = 0x14U;
     rlen = rPDTransProtocol(port_addr, PD_CMD_GET_IC_STATUS, g_pd_tx_buf, 3U);
 
     for (i = 0U; i < rlen; i++) {
@@ -646,21 +651,19 @@ void pd_init_port(uint8_t port_addr) BANKED
     i2c_master_read(PD_I2C_CH, PD_ADDR_ARA, &trig_addr);
     ec_log_printf(1U, FMT_PD_INIT, port_addr, trig_addr);
 
-    if (trig_addr == 0U && port_addr != 0U) {
+    if (trig_addr == 0U) {
         trig_addr = port_addr;
     }
 
-    if (trig_addr != 0U) {
-        attached = pd_read_rtk_status(trig_addr);
-        pd_ack_rtk_status(trig_addr);
-        ec_log_printf(1U, FMT_PD_USB_CABLE,
-                      (attached != 0U) ? STR_PD_ATTACHED : STR_PD_UNATTACHED);
-        if (attached == 1U) {
-            pd_parse_src_pdo(trig_addr);
-        } else {
-            g_pd_p1_extra_94fe = 0U;
-            g_pd_p1_extra_94fc = 0U;
-        }
+    attached = pd_read_rtk_status(trig_addr);
+    pd_ack_rtk_status(trig_addr);
+    ec_log_printf(1U, FMT_PD_USB_CABLE,
+                  (attached != 0U) ? STR_PD_ATTACHED : STR_PD_UNATTACHED);
+    if (attached == 1U) {
+        pd_parse_src_pdo(trig_addr);
+    } else {
+        g_pd_p1_extra_94fe = 0U;
+        g_pd_p1_extra_94fc = 0U;
     }
 
     pd_clear_xfer_bufs();
@@ -766,7 +769,7 @@ uint8_t pd_fw_update(uint8_t port_addr, uint8_t port_idx, uint8_t is_start) BANK
         }
 
         pd_clear_xfer_bufs();
-        g_pd_tx_buf[1] = 0x14U;
+        g_pd_tx_buf[2] = 0x14U;
         rlen = rPDTransProtocol(port_addr, PD_CMD_GET_IC_STATUS, g_pd_tx_buf, 3U);
         for (i = 0U; i < rlen; i++) {
             ec_log_printf(1U, FMT_PD_IC_STATUS_BYTE, rlen, i, g_pd_rx_buf[i]);
@@ -806,7 +809,8 @@ uint8_t pd_fw_update(uint8_t port_addr, uint8_t port_idx, uint8_t is_start) BANK
     }
 
     pd_clear_xfer_bufs();
-    status = pd_write_trans_protocol(port_addr, PD_CMD_FLASH_ACCESS, g_pd_tx_buf, 1U);
+    pd_stage_vendor_prefix();
+    status = pd_write_trans_protocol(port_addr, PD_CMD_VENDOR_EN, g_pd_tx_buf, 3U);
     if (status != 1U) {
         ec_log_printf(1U, STR_PD_FLASH_DIS_FAIL);
         goto fail;
@@ -821,7 +825,8 @@ uint8_t pd_fw_update(uint8_t port_addr, uint8_t port_idx, uint8_t is_start) BANK
     }
 
     pd_clear_xfer_bufs();
-    status = pd_write_trans_protocol(port_addr, PD_CMD_RESET_BANK, g_pd_tx_buf, 5U);
+    pd_stage_vendor_prefix();
+    status = pd_write_trans_protocol(port_addr, PD_CMD_RESET_BANK, g_pd_tx_buf, 3U);
     if (status != 1U) {
         ec_log_printf(1U, STR_PD_REBOOT_FAIL);
         goto fail;
@@ -834,7 +839,7 @@ uint8_t pd_fw_update(uint8_t port_addr, uint8_t port_idx, uint8_t is_start) BANK
     }
 
     pd_clear_xfer_bufs();
-    g_pd_tx_buf[1] = 0x14U;
+    g_pd_tx_buf[2] = 0x14U;
     rlen = rPDTransProtocol(port_addr, PD_CMD_GET_IC_STATUS, g_pd_tx_buf, 3U);
     for (i = 0U; i < rlen; i++) {
         ec_log_printf(1U, FMT_PD_IC_STATUS_BYTE, rlen, i, g_pd_rx_buf[i]);
