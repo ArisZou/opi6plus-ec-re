@@ -439,11 +439,30 @@ void sim_done(void)
 TEST_VFORMAT_C = r"""
 #include <stdarg.h>
 #include "sdcc_compat.h"
+#include "it5570_mmio.h"
 #include "ec_globals.h"
 #include "sim_harness.h"
 
 extern int ec_vformat(char *dst, uint8_t max_len, const char *fmt, va_list ap);
 extern int ec_format_str(char *dst, uint8_t max_len, const char *fmt, ...);
+extern void ec_uart2_post_init(uint8_t arg0, uint8_t arg1);
+extern void gpio_desc_clr_alt_and_out(uint8_t pin);
+extern void gpio_desc_clr_alt(uint8_t pin);
+extern void uart2_init(void);
+extern void uart2_rx_cmd_parser(void);
+extern void uart_ring_push_byte(uint8_t ch);
+extern void sspi_uart1_init(uint8_t mode, uint8_t alt_en);
+extern void sspi_uart1_transfer_byte(uint8_t byte0, uint8_t byte1, uint8_t cs_sel);
+extern void gpio_gpf4_clear_after_read(void);
+extern void periodic_1ms_subtask(uint8_t skip_sub);
+extern void ec_main_loop_dispatch(void);
+
+static volatile __xdata uint8_t m_kbc_read_cnt = 0U;
+static volatile __xdata uint8_t m_fan_ctrl_cnt = 0U;
+static volatile __xdata uint8_t m_fan_rpm_cnt  = 0U;
+static volatile __xdata uint8_t m_led_blink_cnt = 0U;
+static volatile __xdata uint8_t m_outer2_cnt   = 0U;
+static volatile __xdata uint8_t m_outer4_cnt   = 0U;
 
 /* Minimal stubs for unrelated externs referenced by other functions in src/uart_log.c */
 void gpio_poll_port_j_alw_pg(void) {}
@@ -451,7 +470,13 @@ void os_host_cmd_handler(void) {}
 void sanity_cmd_handler(void) {}
 void kbc_periodic_poll(void) {}
 void hid_log_packet(void) {}
-uint8_t kbc_read_status_byte(void) { return 0U; }
+uint8_t kbc_read_status_byte(void)
+{
+    m_kbc_read_cnt++;
+    ITE_GPIO_GPDRF |= 0x10U;
+    ITE_GCTRL_BADDRSEL = 0U;
+    return 0U;
+}
 void kbc_dispatch_pending_byte(uint8_t val) { (void)val; }
 void kbc_timer_tick_handler(void) {}
 void smfi_spi_flash_update_wait(void) {}
@@ -467,9 +492,12 @@ void ec_state_flag_tick(void) {}
 void tick_phase8_even_handler(void) {}
 void tick_odd_handler_9f60(void) {}
 void tick_outer_handler_a021(void) {}
-void tick_outer_case2_a022(void) {}
-void tick_outer_case4_a024(void) {}
+void tick_outer_case2_a022(void) { m_outer2_cnt++; }
+void tick_outer_case4_a024(void) { m_outer4_cnt++; }
 void tick_hid_hook_9fea(void) {}
+void fan_control_tick(void) { m_fan_ctrl_cnt++; }
+void fan_rpm_poll_tick(void) { m_fan_rpm_cnt++; }
+void led_blink_update(void) { m_led_blink_cnt++; }
 
 static __xdata char s_buf[96];
 
@@ -565,6 +593,209 @@ void main(void)
     n = ec_format_str(s_buf, 0U, "hello");
     sim_record((n == 0) && (s_buf[0] == 'K'),
                "truncation max_len=0 untouched");
+
+    /* 11. ec_uart2_post_init (bank2:8fff): W1C ISR4 clear + IER4 enable */
+    XDATA_REG(uint8_t, 0x1115U) = 0x05U; /* IER4 pre-existing bits */
+    XDATA_REG(uint8_t, 0x1114U) = 0xaaU; /* ISR4 */
+    XDATA_REG(uint8_t, 0x1116U) = 0x00U; /* IELMR4 */
+    XDATA_REG(uint8_t, 0x1117U) = 0x00U; /* IPOLR4 */
+    ec_uart2_post_init(0x26U, 0x81U);
+    sim_record((XDATA_REG(uint8_t, 0x1116U) == 0x40U) &&
+               (XDATA_REG(uint8_t, 0x1117U) == 0x40U) &&
+               (XDATA_REG(uint8_t, 0x1114U) == 0x40U) &&
+               (XDATA_REG(uint8_t, 0x1115U) == 0x45U),
+               "ec_uart2_post_init(0x26,0x81) sets IELMR4/IPOLR4, W1C ISR4, enables IER4.6");
+
+    /* 12. 0x97 boundary (SETB CY; SUBB #0x97; JNC ret): 0x97 accepted, 0x98 rejected */
+    XDATA_REG(uint8_t, 0x114dU) = 0x01U; /* port 18 IER */
+    XDATA_REG(uint8_t, 0x114cU) = 0x00U; /* port 18 ISR */
+    XDATA_REG(uint8_t, 0x114eU) = 0xffU; /* port 18 IELMR */
+    XDATA_REG(uint8_t, 0x114fU) = 0xffU; /* port 18 IPOLR */
+    ec_uart2_post_init(0x98U, 0x00U);
+    sim_record((XDATA_REG(uint8_t, 0x114dU) == 0x01U) &&
+               (XDATA_REG(uint8_t, 0x114eU) == 0xffU),
+               "ec_uart2_post_init rejects pin 0x98");
+
+    ec_uart2_post_init(0x97U, 0x00U);
+    sim_record((XDATA_REG(uint8_t, 0x114eU) == 0x7fU) &&
+               (XDATA_REG(uint8_t, 0x114fU) == 0x7fU) &&
+               (XDATA_REG(uint8_t, 0x114cU) == 0x80U) &&
+               (XDATA_REG(uint8_t, 0x114dU) == 0x81U),
+               "ec_uart2_post_init accepts pin 0x97 (port 18 bit 7)");
+
+    XDATA_REG(uint8_t, 0x114cU) = 0x00U;
+    gpio_desc_clr_alt_and_out(0x97U);
+    sim_record((XDATA_REG(uint8_t, 0x114dU) == 0x01U) &&
+               (XDATA_REG(uint8_t, 0x114cU) == 0x80U),
+               "gpio_desc_clr_alt_and_out accepts pin 0x97");
+
+    XDATA_REG(uint8_t, 0x114dU) = 0x83U;
+    gpio_desc_clr_alt(0x98U);
+    sim_record(XDATA_REG(uint8_t, 0x114dU) == 0x83U,
+               "gpio_desc_clr_alt rejects pin 0x98");
+    gpio_desc_clr_alt(0x97U);
+    sim_record(XDATA_REG(uint8_t, 0x114dU) == 0x03U,
+               "gpio_desc_clr_alt accepts pin 0x97");
+
+    /* 13. uart2_init configures UART2 regs + enables INT38 (IER4.6) */
+    ITE_GPIO_GCR = 0xa0U;
+    ITE_GPIO_GCR7 = 0x50U;
+    ITE_GCTRL_SPCTRL2 = 0x10U;
+    XDATA_REG(uint8_t, 0x1115U) = 0x00U;
+    uart2_init();
+    sim_record((ITE_ECPM_CGCTRL2 == 0x00U) &&
+               (ITE_GPIO_GCR == 0xa6U) &&
+               (ITE_GPIO_GCR5 == 0x0fU) &&
+               (ITE_GPIO_GCR7 == 0x56U) &&
+               (ITE_GCTRL_SPCTRL1 == 0x1fU) &&
+               (ITE_GCTRL_SPCTRL2 == 0x16U) &&
+               (ITE_UART2_PRESCALE == 0x02U) &&
+               (ITE_UART2_LCR == 0x03U) &&
+               (ITE_UART2_MCR == 0x08U) &&
+               (ITE_UART2_FCR == 0xc7U) &&
+               (ITE_UART2_IER == 0x01U) &&
+               (XDATA_REG(uint8_t, 0x1115U) == 0x40U),
+               "uart2_init programs UART2/GCR/GPIO and enables IER4.6");
+
+    /* 14. uart2_rx_cmd_parser: valid frame + Vendor Bug #33 on bad terminator */
+    {
+        static const __code uint8_t frame_ok[9] = { 'E', 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 'C' };
+        static const __code uint8_t frame_bad[9] = { 'E', 0xa1, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7, 'X' };
+        uint8_t k;
+
+        g_uart2_rx_state = 0U;
+        g_pwr_init_mask_19 = 0U;
+        for (k = 0U; k < 9U; k++) {
+            ITE_UART2_RBR = frame_ok[k];
+            uart2_rx_cmd_parser();
+        }
+        sim_record((g_uart2_rx_state == 0U) &&
+                   ((g_pwr_init_mask_19 & 0x40U) == 0x40U) &&
+                   (g_sanity_cmd_buf[0] == 0x11U) &&
+                   (g_sanity_cmd_buf[6] == 0x77U),
+                   "uart2_rx_cmd_parser valid E+7B+C frame sets flag 0x40");
+
+        g_pwr_init_mask_19 = 0U;
+        for (k = 0U; k < 9U; k++) {
+            ITE_UART2_RBR = frame_bad[k];
+            uart2_rx_cmd_parser();
+        }
+        sim_record((g_uart2_rx_state == 0U) &&
+                   ((g_pwr_init_mask_19 & 0x40U) == 0U) &&
+                   (g_sanity_cmd_buf[0] == 0x00U) &&
+                   (g_sanity_cmd_buf[1] == 0xa2U) &&
+                   (g_sanity_cmd_buf[6] == 0xa7U),
+                   "uart2_rx_cmd_parser bad terminator preserves VENDOR_BUGS #33 ([0]=0, [1..6] stale)");
+    }
+
+    /* 15. uart_ring_push_byte wrap at 0xfe preserves VENDOR_BUGS #34 */
+    g_uart_ring_buf[0] = 0x55U;
+    g_uart_ring_buf[253] = 0x66U;
+    g_uart_ring_buf[254] = 0x77U;
+    g_uart_ring_idx = 0xfeU;
+    uart_ring_push_byte(0x99U);
+    sim_record((g_uart_ring_idx == 0x00U) &&
+               (g_uart_ring_buf[0] == 0x00U) &&
+               (g_uart_ring_buf[253] == 0x00U) &&
+               (g_uart_ring_buf[254] == 0x99U),
+               "uart_ring_push_byte wrap clears [0..254] then stores ch at [254] (VENDOR_BUGS #34)");
+
+    /* 16. sspi_uart1_init(mode, alt_en) parameter order & invalid mode */
+    ITE_GPIO_GCR = 0x00U;
+    ITE_GPIO_GPCRG0 = 0xaaU;
+    ITE_GPIO_GPCRG2 = 0xbbU;
+    ITE_UART1_2601 = 0x01U;
+    sspi_uart1_init(1U, 0U);
+    sim_record((ITE_GPIO_GCR == 0x20U) &&
+               (ITE_GPIO_GPCRG0 == 0x00U) &&
+               (ITE_GPIO_GPCRG2 == 0xbbU) &&
+               (ITE_UART1_2601 == 0x71U),
+               "sspi_uart1_init(mode=1, alt_en=0) sets GCR.5 + GPCRG0=0 without GCR.6");
+
+    ITE_GPIO_GCR = 0x00U;
+    sspi_uart1_init(0U, 1U);
+    sim_record((ITE_GPIO_GCR == 0x50U) && (ITE_GPIO_GPCRG2 == 0x00U),
+               "sspi_uart1_init(mode=0, alt_en=1) sets GCR.4 + GCR.6");
+
+    ITE_GPIO_GCR = 0x33U;
+    ITE_UART1_2601 = 0x02U;
+    sspi_uart1_init(3U, 1U);
+    sim_record((ITE_GPIO_GCR == 0x03U) && (ITE_UART1_2601 == 0x02U),
+               "sspi_uart1_init(mode=3, alt_en=1) clears GCR[5:4] and skips pin/ctrl setup");
+
+    /* 17. sspi_uart1_transfer_byte(byte0, byte1, cs_sel) */
+    ITE_UART1_2600 = 0x00U;
+    ITE_UART1_2602 = 0x05U;
+    ITE_UART1_2603 = 0x00U;
+    sspi_uart1_transfer_byte(0x12U, 0x34U, 0U);
+    sim_record((ITE_UART1_2602 == 0x03U) &&
+               (ITE_UART1_2600 == 0x34U) &&
+               (ITE_UART1_2603 == 0x10U),
+               "sspi_uart1_transfer_byte cs0 clears 2602.2, sends byte1, sets 2603.4");
+
+    ITE_UART1_2600 = 0x00U;
+    ITE_UART1_2602 = 0x04U;
+    ITE_UART1_2603 = 0x00U;
+    sspi_uart1_transfer_byte(0x56U, 0x78U, 1U);
+    sim_record((ITE_UART1_2602 == 0x02U) &&
+               (ITE_UART1_2600 == 0x78U) &&
+               (ITE_UART1_2603 == 0x08U),
+               "sspi_uart1_transfer_byte cs1 clears 2602.2, sends byte1, sets 2603.3");
+
+    /* 18. gpio_gpf4_clear_after_read + ec_main_loop_dispatch preserves XDATA 0x0120 */
+    XDATA_REG(uint8_t, 0x0120U) = 0x08U;
+    XDATA_REG(uint8_t, 0x0106U) = 0x00U;
+    ITE_GPIO_GPDRF = 0x20U;
+    ITE_GCTRL_BADDRSEL = 0xffU;
+    m_kbc_read_cnt = 0U;
+    g_tmr_shared_bits = 0x08U; /* bit 0x33 -> cleared in 1 iteration */
+    g_tmr_shared_bits_hi = 0x00U;
+    g_pwr_irq_flags_a = 0U;
+    g_pwr_irq_flags_b = 0U;
+    g_pwr_init_elapsed = 0UL;
+    g_pwr_init_mask_19 = 0U;
+    g_pwr_flags = 0U;
+    ec_main_loop_dispatch();
+    sim_record((XDATA_REG(uint8_t, 0x0120U) == 0x08U) &&
+               (XDATA_REG(uint8_t, 0x0106U) == 0xecU) &&
+               (ITE_GCTRL_BADDRSEL == 0x00U) &&
+               ((ITE_GPIO_GPDRF & 0x10U) == 0U) &&
+               (m_kbc_read_cnt == 1U),
+               "ec_main_loop_dispatch pulses GPF4/0x200b without zeroing g_hid_pkt_buf[0] (0x0120)");
+
+    /* 19. periodic_1ms_subtask outer switch: case 8 (fan_ctrl+led), case 10 (fan_rpm), wrap at 20 */
+    m_fan_ctrl_cnt = 0U;
+    m_fan_rpm_cnt = 0U;
+    m_led_blink_cnt = 0U;
+    m_outer2_cnt = 0U;
+    m_outer4_cnt = 0U;
+    /* Set div10=4 -> becomes 5 (%5==0), phase=9 -> becomes 10 -> default resets phase=0,
+     * outer=7 -> becomes 8 -> invokes fan_control_tick + led_blink_update */
+    g_tick_div10 = 4U;
+    g_tick_phase = 9U;
+    g_tick_outer = 7U;
+    periodic_1ms_subtask(0U);
+    sim_record((g_tick_outer == 8U) &&
+               (m_fan_ctrl_cnt == 1U) &&
+               (m_led_blink_cnt == 1U) &&
+               (m_fan_rpm_cnt == 0U),
+               "periodic_1ms_subtask outer==8 calls fan_control_tick + led_blink_update");
+
+    g_tick_div10 = 4U;
+    g_tick_phase = 9U;
+    g_tick_outer = 9U;
+    periodic_1ms_subtask(0U);
+    sim_record((g_tick_outer == 10U) &&
+               (m_fan_rpm_cnt == 1U) &&
+               (m_fan_ctrl_cnt == 1U),
+               "periodic_1ms_subtask outer==10 calls fan_rpm_poll_tick");
+
+    g_tick_div10 = 4U;
+    g_tick_phase = 9U;
+    g_tick_outer = 19U;
+    periodic_1ms_subtask(0U);
+    sim_record(g_tick_outer == 0U,
+               "periodic_1ms_subtask outer==20 resets g_tick_outer to 0");
 
     sim_done();
 }
