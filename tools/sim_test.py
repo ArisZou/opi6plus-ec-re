@@ -2386,7 +2386,12 @@ extern uint8_t ioexp_check_present(void);
 extern void charger_pre_step_a900(void);
 extern void charger_secondary_poll(void);
 extern void charger_mirror_opt_regs(void);
+extern void charger_sc8886_step_machine(void);
 extern void charger_budget_and_rate_update(void);
+extern void smbus_channel_reset(uint8_t ch);
+extern uint8_t smbus_quick_cmd(uint8_t ch, uint8_t slave_addr, uint8_t cmd);
+extern void smbus_poll_channel_advance(uint8_t arg);
+extern void smbus_irq_poll_channel(uint8_t ch);
 extern void gpio_dump_gpcr(uint16_t gpcr_addr, char port_letter);
 extern void gpio_poll_port_a_pd_int(void);
 extern void gpio_poll_port_b_pwr_key(void);
@@ -2416,6 +2421,16 @@ static __xdata uint8_t  m_pd_p1_att;
 static __xdata uint8_t  m_pd_p2_att;
 static __xdata uint8_t  m_pd_parse_calls;
 static __xdata uint8_t  m_pd_parse_last_reg;
+static __xdata uint8_t  m_wr_calls;
+static __xdata uint8_t  m_wr_last_cmd;
+static __xdata uint8_t  m_wr_last_hi;
+static __xdata uint8_t  m_wr_last_lo;
+static __xdata uint8_t  m_wait_ret;
+static __xdata uint8_t  m_smb_irq_cb_hits;
+static __xdata uint8_t  m_async_proto;
+static __xdata uint8_t  m_async_ch;
+static __xdata uint8_t  m_async_addr;
+static __xdata uint8_t  m_async_cmd;
 
 /* Minimal stubs for unrelated externs referenced by other functions in src/gpio.c */
 void ec_log_printf(uint8_t enable, const char *fmt, ...)
@@ -2456,8 +2471,16 @@ uint8_t i2c_master_cmd_xfer(uint8_t ch, uint8_t mode, uint8_t addr)
     m_i2c_last_pad  = XDATA_REG(uint8_t, 0x96c3);
     return 1U;
 }
-uint8_t i2c_master_write_read(uint8_t ch, uint8_t addr_r, uint8_t addr_w) { (void)ch; (void)addr_r; (void)addr_w; return 0U; }
-uint8_t i2c_bus_wait_ready(uint8_t ch, uint8_t timeout_mode) { (void)ch; (void)timeout_mode; return 0U; }
+uint8_t i2c_master_write_read(uint8_t ch, uint8_t addr_r, uint8_t addr_w)
+{
+    (void)ch; (void)addr_r; (void)addr_w;
+    m_wr_calls++;
+    m_wr_last_cmd = XDATA_REG(uint8_t, 0x96b8);
+    m_wr_last_hi  = XDATA_REG(uint8_t, 0x96b9);
+    m_wr_last_lo  = XDATA_REG(uint8_t, 0x96ba);
+    return 1U;
+}
+uint8_t i2c_bus_wait_ready(uint8_t ch, uint8_t timeout_mode) { (void)ch; (void)timeout_mode; return m_wait_ret; }
 void acpi_int_event_set(uint32_t event_mask) { (void)event_mask; m_acpi_calls++; }
 void led_blink_update(void) {}
 void bat_poll_status_and_protect(void) {}
@@ -2474,12 +2497,20 @@ void kbs_clear_kso_idle(void) {}
 void kbs_clear_kso_and_enable_irq(void) {}
 void kbc_scan_post_clear(void) {}
 void kbc_clear_buf_e0(void) {}
-void smba_slave_irq_handler(void) {}
-void smbb_slave_irq_handler(void) {}
-void smbc_slave_irq_handler(void) {}
-void smbd_slave_irq_handler(void) {}
-void smbe_slave_irq_handler(void) {}
-void smbf_slave_irq_handler(void) {}
+void smba_slave_irq_handler(void) { m_smb_irq_cb_hits++; g_smb_ch_active[0] = 0U; }
+void smbb_slave_irq_handler(void) { m_smb_irq_cb_hits++; g_smb_ch_active[1] = 0U; }
+void smbc_slave_irq_handler(void) { m_smb_irq_cb_hits++; g_smb_ch_active[2] = 0U; }
+void smbd_slave_irq_handler(void) { m_smb_irq_cb_hits++; g_smb_ch_active[3] = 0U; }
+void smbe_slave_irq_handler(void) { m_smb_irq_cb_hits++; g_smb_ch_active[4] = 0U; }
+void smbf_slave_irq_handler(void) { m_smb_irq_cb_hits++; g_smb_ch_active[5] = 0U; }
+void smbus_async_send_byte_tail(uint8_t ch, uint8_t addr) { m_async_proto = 2U; m_async_ch = ch; m_async_addr = addr; m_async_cmd = 0U; }
+void smbus_async_send_byte(uint8_t ch, uint8_t addr, uint8_t cmd) { m_async_proto = 1U; m_async_ch = ch; m_async_addr = addr; m_async_cmd = cmd; }
+void smbus_async_write_byte(uint8_t ch, uint8_t addr, uint8_t cmd) { m_async_proto = 3U; m_async_ch = ch; m_async_addr = addr; m_async_cmd = cmd; }
+void smbus_async_write_byte_data(uint8_t ch, uint8_t addr, uint8_t cmd) { m_async_proto = 4U; m_async_ch = ch; m_async_addr = addr; m_async_cmd = cmd; }
+void smbus_async_read_byte(uint8_t ch, uint8_t addr, uint8_t cmd) { m_async_proto = 5U; m_async_ch = ch; m_async_addr = addr; m_async_cmd = cmd; }
+void smbus_async_read_word_data(uint8_t ch, uint8_t addr, uint8_t cmd) { m_async_proto = 6U; m_async_ch = ch; m_async_addr = addr; m_async_cmd = cmd; }
+void smbus_async_read_block(uint8_t ch, uint8_t addr, uint8_t cmd) { m_async_proto = 7U; m_async_ch = ch; m_async_addr = addr; m_async_cmd = cmd; }
+void smbus_async_write_block(uint8_t ch, uint8_t addr, uint8_t cmd) { m_async_proto = 8U; m_async_ch = ch; m_async_addr = addr; m_async_cmd = cmd; }
 
 #define REG_WUC_WUEMR1   XDATA_REG(uint8_t, 0x1b00)
 #define REG_WUC_WUESR1   XDATA_REG(uint8_t, 0x1b04)
@@ -2489,6 +2520,10 @@ void smbf_slave_irq_handler(void) {}
 #define REG_INTC_ISR13   XDATA_REG(uint8_t, 0x1138)
 #define REG_INTC_IER13   XDATA_REG(uint8_t, 0x1139)
 #define REG_CANARY_FFFF  XDATA_REG(uint8_t, 0xffff)
+SFR_AT(TEST_TMOD, 0x89);
+SFR_AT(TEST_TH1, 0x8d);
+SFR_AT(TEST_TL1, 0x8b);
+SBIT_AT(TEST_ET1, 0xab);
 
 void main(void)
 {
@@ -2600,18 +2635,27 @@ void main(void)
                (g_chg_idle_tick_div == 1U),
                "charger_budget_and_rate_update: LE 0x8504=25C -> 0x10cc, LE 0x8528=0x6000 keeps charging");
 
-    /* Override 0x8310 = 0x07d0 (LE {0xd0, 0x07}); 0x8528 = 0x0060 (FULLY_CHARGED | DISCHARGING) */
+    /* Override 0x8310 = 0x07d0 (LE {0xd0, 0x07}); 0x8528 = 0x0040 (DISCHARGING only -> keeps override, skips div++) */
     XDATA_REG(uint8_t, 0x8310) = 0xd0U;
     XDATA_REG(uint8_t, 0x8311) = 0x07U;
-    XDATA_REG(uint8_t, 0x8528) = 0x60U;
+    XDATA_REG(uint8_t, 0x8528) = 0x40U;
     XDATA_REG(uint8_t, 0x8529) = 0x00U;
     charger_budget_and_rate_update();
     sim_record((g_charger_mode_reg == 0x07d0U) &&
                (XDATA_REG(uint8_t, 0x858e) == 0xd0U) &&
                (XDATA_REG(uint8_t, 0x858f) == 0x07U) &&
-               (g_charger_timeout_reg == 0xe109U) &&
+               (g_charger_timeout_reg == 0xe108U) &&
                (g_chg_idle_tick_div == 1U),
-               "charger_budget_and_rate_update: LE 0x8310 override & LE 0x8528 bits 5/6 inhibit");
+               "charger_budget_and_rate_update: LE 0x8310 override & LE 0x8528 bit6 pauses div");
+
+    /* 0x8528 = 0x0060 (FULLY_CHARGED | DISCHARGING) -> bank0:a89a..a8ab sets 0x8580=0xe109 AND zeroes 0x858e */
+    XDATA_REG(uint8_t, 0x8528) = 0x60U;
+    XDATA_REG(uint8_t, 0x8529) = 0x00U;
+    charger_budget_and_rate_update();
+    sim_record((g_charger_timeout_reg == 0xe109U) &&
+               (g_charger_mode_reg == 0x0000U) &&
+               (g_chg_idle_tick_div == 1U),
+               "charger_budget_and_rate_update: FULLY_CHARGED inhibits 0x8580=0xe109 & zeroes 0x858e");
 
     /* 7. charger_secondary_poll: ROM table 0x3a12/0x3a4e lookup, mode/addr 0x12, 0x858e clear */
     g_charger_mode_reg         = 0x1234U;
@@ -2761,6 +2805,130 @@ void main(void)
     OS_WGPIO(0xd7U, 1U);
     sim_record((m_i2c_calls == 0U) && (OS_RGPIO(0xcfU) == 0U) && (OS_RGPIO(0xd7U) == 0U),
                "OS_WGPIO/OS_RGPIO: IOEXP 0xcf/0xd7 match stock no-I2C stubs (bank1:abd7/abe3)");
+
+    /* 14. charger_sc8886_step_machine: skip 0x851a..0x851b, || graduation, BE 0x96b9..0x96ba */
+    ITE_GPIO_GPDRB = 0x04U; /* battery absent */
+    XDATA_REG(uint16_t, 0x8518) = 0x1111U;
+    XDATA_REG(uint16_t, 0x851a) = 0xa55aU;
+    XDATA_REG(uint16_t, 0x851c) = 0x2222U;
+    charger_sc8886_step_machine();
+    sim_record((XDATA_REG(uint16_t, 0x8518) == 0U) &&
+               (XDATA_REG(uint16_t, 0x851a) == 0xa55aU) &&
+               (XDATA_REG(uint16_t, 0x851c) == 0U),
+               "charger_sc8886_step_machine: bat-absent clear skips 0x851a..0x851b");
+
+    ITE_GPIO_GPDRB = 0x00U;
+    g_chg_init_flags = 0U; g_chg_init_step = 0x18U;
+    g_chg_reg_word_8520 = 0x1234U; g_chg_reg_word_8514 = 0x0000U;
+    charger_sc8886_step_machine();
+    sim_record((g_chg_init_flags == 0U) && (g_chg_init_step == 0U),
+               "charger_sc8886_step_machine: phase0 step>=0x18 resets when 0x8514==0 (OR check)");
+
+    g_chg_init_flags = 0U; g_chg_init_step = 0x14U; /* step 20: {0x14, 0x20, 0x85, 0x2a} */
+    m_wr_calls = 0U;
+    charger_sc8886_step_machine();
+    sim_record((m_wr_calls == 1U) && (m_wr_last_cmd == 0x20U) &&
+               (m_wr_last_hi == 0x85U) && (m_wr_last_lo == 0x2aU),
+               "charger_sc8886_step_machine: step20 stages BE ptr {0x85,0x2a} in 0x96b9..0x96ba");
+
+    /* 15. charger_budget_and_rate_update: a840..a857 updates 0x858c immediately on single-port PD */
+    ITE_GPIO_GPDRB = 0x00U;
+    g_pd_pwr_budget_a = 0U; g_pd_pwr_budget_p1 = 0x0a00U; g_pd_pwr_budget_p2 = 0U;
+    g_pd_pwr_budget_sel = 0x0500U; g_chg_input_limit_reg = 0U;
+    g_bat_soc_cache = 0x0000U; g_chg_mode_override = 0U; g_pwr_seq_hold_copy = 0U;
+    charger_budget_and_rate_update();
+    sim_record((g_pd_pwr_budget_sel == 0x0a00U) && (g_chg_input_limit_reg == 0x0a00U),
+               "charger_budget_and_rate_update: a840..a857 updates 0x8360 & 0x858c immediately");
+
+    /* 16. smbus_channel_reset: HOCTL.KILL, HOSTA=0xfe, gpcra/gpcrb=0x00, gpdr|=mask, hctl2=1, srst=7 */
+    XDATA_REG(uint8_t, 0x1c01) = 0x00U; /* ch0 HOCTL */
+    XDATA_REG(uint8_t, 0x1c00) = 0x00U; /* ch0 HOSTA */
+    XDATA_REG(uint8_t, 0x1c10) = 0xaaU; /* ch0 HOCTL2 (hctl2) */
+    XDATA_REG(uint8_t, 0x1c0a) = 0xbbU; /* ch0 SMBPCTL (srst) */
+    XDATA_REG(uint8_t, 0x163a) = 0x80U; /* ch0 gpcra */
+    XDATA_REG(uint8_t, 0x163b) = 0x80U; /* ch0 gpcrb */
+    XDATA_REG(uint8_t, 0x1606) = 0x01U; /* ch0 gpdr (pin_mask=0x0c) */
+    XDATA_REG(uint8_t, 0x1105) = 0x07U; /* ch0 IER (irq_mask=0x02) */
+    XDATA_REG(uint8_t, 0x1101) = 0x00U; /* ch0 ISR */
+    g_smb_ch_active[0] = 1U; g_smb_irq_pending[0] = 1U;
+    g_boot_zero_block_c[0] = 0x00U;
+    smbus_channel_reset(0U);
+    sim_record((XDATA_REG(uint8_t, 0x1c01) == 0x00U) &&
+               (XDATA_REG(uint8_t, 0x1c00) == 0xfeU) &&
+               (XDATA_REG(uint8_t, 0x163a) == 0x00U) &&
+               (XDATA_REG(uint8_t, 0x163b) == 0x00U) &&
+               (XDATA_REG(uint8_t, 0x1606) == 0x0dU) &&
+               (XDATA_REG(uint8_t, 0x1c10) == 0x01U) &&
+               (XDATA_REG(uint8_t, 0x1c0a) == 0x07U) &&
+               (XDATA_REG(uint8_t, 0x1105) == 0x05U) &&
+               (XDATA_REG(uint8_t, 0x1101) == 0x02U) &&
+               (g_smb_ch_active[0] == 0U) &&
+               (g_smb_irq_pending[0] == 0U),
+               "smbus_channel_reset: exact ch0 HOCTL/HOSTA/GPCR/GPDR/HOCTL2/SRST/IER/ISR");
+
+    /* 17. smbus_quick_cmd: reloads TH1=0xb2, TL1=0x19 and re-enables ET1=1 on exit */
+    {
+        uint8_t qret;
+        m_wait_ret = 1U;
+        TEST_TMOD = 0x10U; /* Timer 1 16-bit mode 1 (matches EC init) */
+        TEST_ET1 = 0;
+        /* In ucsim XRAM, HOSTA retains 0xfe written at start -> breaks on 1st poll & takes err path */
+        qret = smbus_quick_cmd(0U, 0x48U, 0x05U);
+        sim_record((qret == 0U) && (TEST_TH1 == 0xb2U) &&
+                   (TEST_TL1 >= 0x19U) && (TEST_TL1 < 0x80U) && (TEST_ET1 == 1),
+                   "smbus_quick_cmd: TH1=0xb2, TL1=0x19(+cycles) and re-enables ET1=1");
+    }
+
+    /* 18. smbus_poll_channel_advance & smbus_irq_poll_channel: timeout, launch, pending IRQ */
+    g_smb_poll_chan = 5U; /* next advance wraps to ch=0 */
+    g_smb_poll_idx[0] = 0U;
+    XDATA_REG(uint8_t, 0x91d7) = 1U; /* count=1 */
+    g_smb_ch_active[0] = 1U;
+    XDATA_REG(uint8_t, 0x91c5) = 0x31U; /* timeout_cnt=49 -> 50 (<=0x32, no abort!) */
+    g_smb_slave_blk_len[0] = 0x77U;     /* 0x91bf must NOT be touched by timeout counter */
+    g_boot_zero_block_b[0] = 0x04U;     /* ch0 status var 0x0059 bit2 */
+    g_boot_zero_block_c[0] = 0x00U;
+    smbus_poll_channel_advance(0U);
+    sim_record((XDATA_REG(uint8_t, 0x91c5) == 0x32U) &&
+               (g_smb_slave_blk_len[0] == 0x77U) &&
+               (g_smb_ch_active[0] == 1U),
+               "smbus_poll_channel_advance: active timeout uses 0x91c5 & strict >0x32 boundary");
+
+    g_smb_poll_chan = 5U; /* ch=0 again: timeout_cnt 0x32 -> 0x33 (>0x32) aborts & calls err_cb */
+    smbus_poll_channel_advance(0U);
+    sim_record((g_smb_ch_active[0] == 0U) &&
+               (g_boot_zero_block_b[0] == 0x00U) &&
+               (g_boot_zero_block_c[0] == 0x44U),
+               "smbus_poll_channel_advance: count==0x33 resets ch0, clears 0x0059.2, calls err_cb(0x44)");
+
+    /* Idle launch on ch1 (pdesc[1] -> status 0x005a & 0x04, proto=3, dynamic mailbox 0x56/0x57) */
+    g_smb_poll_chan = 0U; /* next advance -> ch=1 */
+    g_smb_poll_idx[1] = 0U;
+    XDATA_REG(uint8_t, 0x91d8) = 1U;
+    g_smb_ch_active[1] = 0U;
+    g_boot_zero_block_b[1] = 0x04U; /* 0x005a bit2 set -> triggers */
+    g_boot_zero_block_a = 0x34U;    /* dynamic addr */
+    XDATA_REG(uint8_t, 0x0057) = 0x56U; /* dynamic cmd */
+    m_async_proto = 0U;
+    smbus_poll_channel_advance(0U);
+    sim_record((g_smb_ch_active[1] == 1U) &&
+               (m_async_proto == 3U) && (m_async_ch == 1U) &&
+               (m_async_addr == 0x34U) && (m_async_cmd == 0x56U),
+               "smbus_poll_channel_advance: ch1 idle launch dispatches proto3 via dynamic mailbox");
+
+    /* smbus_irq_poll_channel checks g_smb_irq_pending[ch] (0x91b9), NOT timeout_cnt (0x91c5) */
+    g_smb_ch_active[0] = 1U;
+    g_smb_irq_pending[0] = 1U;
+    XDATA_REG(uint8_t, 0x91c5) = 0x00U;
+    XDATA_REG(uint8_t, 0x1105) = 0x02U; /* ch0 IER */
+    XDATA_REG(uint8_t, 0x1101) = 0x00U; /* ch0 ISR */
+    m_smb_irq_cb_hits = 0U;
+    smbus_irq_poll_channel(0U);
+    sim_record((m_smb_irq_cb_hits == 1U) &&
+               (g_smb_irq_pending[0] == 0U) &&
+               (XDATA_REG(uint8_t, 0x1105) == 0x00U) &&
+               (XDATA_REG(uint8_t, 0x1101) == 0x02U),
+               "smbus_irq_poll_channel: dispatches on g_smb_irq_pending[0]==1, clears IER/ISR/pending");
 
     sim_done();
 }
