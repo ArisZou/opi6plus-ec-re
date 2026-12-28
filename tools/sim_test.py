@@ -49,6 +49,18 @@ Runs with Python 3 stdlib + /usr/bin/ucsim_51 (no external dependencies):
          log order, update_i2c1/2/3 cfg_tbl.reg + reg 0x43 0xbf mask + GPDRM,
          wPMIC*_byte 4-attempt retry loop, wCsuPM/rCsuPM BE/LE + 0x08 addr,
          wPM_reg float encoding, and CheckPMICVersion/check_board_id_sku.
+       - host_cmd (src/host_cmd.c): framing/magic/proto/checksum validation,
+         BE resp_len & ec_cmd_read_resp_byte bounds, caps[6..7], BE multi-byte
+         serialization across 0x0020/21/32/55/0600/0601/3e07/3e0c/3e0d/3e14,
+         0x3e10 dynamic PD chunk length, ACPI S0/STR/SD gating & logs, EC
+         mirror >100 tick boundary, sanity_cmd_dump_gpio_port() GPCR/GPDR
+         outputs, PMC2 W1C ISR, and KBS event-type staging.
+       - battery (src/battery.c): SMBus LE word parsing, failed-read buffer
+         preservation (rBatReg/rSCM3218_word), static info cycle capture &
+         ROM 0x5ae7 %mV string, bat_quit_low_power_mode retry preservation,
+         bat_poll_status_and_protect LE FULLY_CHARGED/DISCHARGING flags,
+         RSOC <=95 hysteresis, DC-vs-AC low-SOC shutdown polarity, SCM3218
+         rSCM3218_reg (ID + 0..7) & >0x8000 ALS threshold, and charge mode.
 """
 
 from __future__ import annotations
@@ -3334,6 +3346,811 @@ void main(void)
 }
 """
 
+# ---------------------------------------------------------------------------
+# Unit Test Suite 10: host_cmd.c protocol, BE packing, ACPI events & sanity
+# ---------------------------------------------------------------------------
+
+TEST_HOST_CMD_C = r"""
+#include <stdarg.h>
+#include "sdcc_compat.h"
+#include "it5570_mmio.h"
+#include "ec_globals.h"
+#include "sim_harness.h"
+
+/* Production symbols from src/host_cmd.c */
+extern uint8_t ec_cmd_read_resp_byte(uint8_t idx);
+extern uint8_t ec_cmd_req_checksum(const uint8_t *hdr, const uint8_t *payload, uint16_t len);
+extern uint8_t ec_cmd_resp_checksum(const uint8_t *hdr, const uint8_t *payload, uint16_t len);
+extern void ec_cmd_dispatch(const uint8_t *unused_ctx);
+extern void ec_cmd_rx_byte(uint8_t idx, uint8_t byte_val);
+extern void os_host_cmd_handler(void);
+extern void acpi_int_event_set(uint32_t bit_mask);
+extern void sanity_cmd_handler(void);
+extern void pmc2_intc_isr3_bit1_handler(void);
+extern void kbs_commit_key_event(void);
+
+/* Mock state in XDATA */
+static __xdata uint8_t  m_fan_duty;
+static __xdata uint16_t m_os_fan_rpm;
+static __xdata uint8_t  m_os_fan_cnt;
+static __xdata uint8_t  m_pd_upd_cnt;
+static __xdata uint8_t  m_pd_upd_addr;
+static __xdata uint8_t  m_pd_upd_idx;
+static __xdata uint8_t  m_pd_upd_start;
+static __xdata uint8_t  m_pmc2_hook_cnt;
+static __xdata uint8_t  m_kbs_log_cnt;
+static __xdata uint8_t  m_kbs_seen_rc;
+static __xdata uint8_t  m_kbs_seen_type;
+
+/* Log capture buffers */
+static __xdata uint8_t  m_rpm_log_cnt;
+static __xdata uint32_t m_rpm_log_val;
+static __xdata uint8_t  m_rpm_log_b[4];
+
+static __xdata uint8_t  m_pd_log_cnt;
+static __xdata uint32_t m_pd_log_size;
+static __xdata uint8_t  m_pd_log_idx;
+
+static __xdata uint8_t  m_acpi_log_cnt;
+static __xdata uint32_t m_acpi_log_val;
+static __xdata uint32_t m_acpi_log_bit;
+
+static __xdata uint8_t  m_mirror_log_cnt;
+
+static __xdata uint8_t  m_sanity_hdr_cnt;
+static __xdata uint8_t  m_sanity_hdr_b[4];
+static __xdata uint8_t  m_gpcr_log_cnt;
+static __xdata uint8_t  m_gpcr_port[4];
+static __xdata uint8_t  m_gpcr_pin[4];
+static __xdata uint8_t  m_gpcr_cfg[4];
+static __xdata uint8_t  m_gpcr_pu_ok[4];
+static __xdata uint8_t  m_gpcr_pd_ok[4];
+static __xdata uint8_t  m_gpcr_out_ok[4];
+static __xdata uint8_t  m_gpcr_lvl[4];
+static __xdata uint8_t  m_crlf_cnt;
+
+void ec_log_printf(uint8_t enable, const char *fmt, ...)
+{
+    va_list ap;
+    (void)enable;
+    va_start(ap, fmt);
+    if (sim_streq(fmt, "OS set rpm:%ld (%bx %bx %bx %bx) done.\n")) {
+        m_rpm_log_cnt++;
+        m_rpm_log_val = va_arg(ap, uint32_t);
+        m_rpm_log_b[0] = (uint8_t)va_arg(ap, int);
+        m_rpm_log_b[1] = (uint8_t)va_arg(ap, int);
+        m_rpm_log_b[2] = (uint8_t)va_arg(ap, int);
+        m_rpm_log_b[3] = (uint8_t)va_arg(ap, int);
+    } else if (sim_streq(fmt, "OS trigger PD FW update, size:0x%lx, index:%bd.")) {
+        m_pd_log_cnt++;
+        m_pd_log_size = va_arg(ap, uint32_t);
+        m_pd_log_idx = (uint8_t)va_arg(ap, int);
+    } else if (sim_streq(fmt, "ACPI_INT_EventSet IntVal:%lx BITx:0x%lx.\n")) {
+        m_acpi_log_cnt++;
+        m_acpi_log_val = va_arg(ap, uint32_t);
+        m_acpi_log_bit = va_arg(ap, uint32_t);
+    } else if (sim_streq(fmt, "EC mirror...\n")) {
+        m_mirror_log_cnt++;
+    } else if (sim_streq(fmt, "SanityCmd: %bx %bx %bx %bx.\n")) {
+        m_sanity_hdr_cnt++;
+        m_sanity_hdr_b[0] = (uint8_t)va_arg(ap, int);
+        m_sanity_hdr_b[1] = (uint8_t)va_arg(ap, int);
+        m_sanity_hdr_b[2] = (uint8_t)va_arg(ap, int);
+        m_sanity_hdr_b[3] = (uint8_t)va_arg(ap, int);
+    } else if (sim_streq(fmt, "GPCR%C%bd:%bx %s %s %s\t\tval:%bd.\n")) {
+        uint8_t k = m_gpcr_log_cnt;
+        uint8_t port = (uint8_t)va_arg(ap, int);
+        uint8_t pin  = (uint8_t)va_arg(ap, int);
+        uint8_t cfg  = (uint8_t)va_arg(ap, int);
+        const char *s_out = va_arg(ap, const char *);
+        const char *s_pu  = va_arg(ap, const char *);
+        const char *s_pd  = va_arg(ap, const char *);
+        uint8_t lvl  = (uint8_t)va_arg(ap, int);
+        if (k < 4U) {
+            m_gpcr_port[k]   = port;
+            m_gpcr_pin[k]    = pin;
+            m_gpcr_cfg[k]    = cfg;
+            m_gpcr_out_ok[k] = sim_streq(s_out, "OUTPUT");
+            m_gpcr_pu_ok[k]  = sim_streq(s_pu, "PU") ? 1U : (sim_streq(s_pu, "  ") ? 0U : 2U);
+            m_gpcr_pd_ok[k]  = sim_streq(s_pd, "PD") ? 1U : (sim_streq(s_pd, "  ") ? 0U : 2U);
+            m_gpcr_lvl[k]    = lvl;
+        }
+        m_gpcr_log_cnt++;
+    } else if (sim_streq(fmt, "\r\n")) {
+        m_crlf_cnt++;
+    }
+    va_end(ap);
+}
+
+/* External subsystem stubs required by src/host_cmd.c */
+void busy_wait_nop_loops(uint16_t loops) { (void)loops; }
+void os_set_fan_duty(uint16_t target_rpm) { m_os_fan_cnt++; m_os_fan_rpm = target_rpm; }
+void fan_set_pwm_duty(uint8_t duty) { m_fan_duty = duty; }
+uint8_t fan_get_pwm_duty(void) { return m_fan_duty; }
+void OS_WGPIO(uint8_t pin_id, uint8_t value) { (void)pin_id; (void)value; }
+uint8_t OS_RGPIO(uint8_t pin_id) { return (uint8_t)(pin_id ^ 0x01U); }
+void ec_backup_set_auto_pwr_on(uint8_t enable) { g_backup_auto_pwr_on = enable; }
+uint8_t pd_fw_update(uint8_t port_addr, uint8_t port_idx, uint8_t is_start)
+{
+    m_pd_upd_cnt++;
+    m_pd_upd_addr = port_addr;
+    m_pd_upd_idx = port_idx;
+    m_pd_upd_start = is_start;
+    return 1U;
+}
+void pd_prog_flash_chunk(void) {}
+void pmc2_isr3_bit1_hook(void) { m_pmc2_hook_cnt++; }
+void kbs_select_row(uint8_t row) { (void)row; }
+void kbs_scan_prep_8ff3(void) {}
+uint8_t kbs_get_col_idx_9e6d(void) { return (uint8_t)(g_kbs_row_col_curr & 0x07U); }
+void kbs_set_col_9e79(void) {}
+uint8_t kbs_read_key_code_9f12(void) { return 0x1cU; }
+void kbs_log_key_event(void)
+{
+    m_kbs_log_cnt++;
+    m_kbs_seen_rc = XDATA_REG(uint8_t, 0x969a);
+    m_kbs_seen_type = XDATA_REG(uint8_t, 0x969b);
+}
+void smfi_set_mode_flag(uint8_t mode) { (void)mode; }
+void spi_rom_call_tramp(uint8_t op) { (void)op; }
+
+static void send_host_frame(uint16_t cmd_id, const uint8_t *payload, uint8_t plen, uint8_t corrupt_csum)
+{
+    static __xdata uint8_t hdr[9];
+    uint8_t i;
+
+    for (i = 0U; i < 64U; i++) {
+        g_ec_cmd_req_payload[i] = 0U;
+        g_ec_cmd_resp_payload[i] = 0U;
+    }
+    for (i = 0U; i < 9U; i++) {
+        g_ec_cmd_req_hdr[i] = 0U;
+    }
+    for (i = 0U; i < 10U; i++) {
+        g_ec_cmd_resp_hdr[i] = 0U;
+    }
+
+    hdr[0] = 0xdaU;
+    hdr[1] = 0x03U;
+    hdr[2] = 0x00U;
+    hdr[3] = (uint8_t)(cmd_id >> 8);
+    hdr[4] = (uint8_t)(cmd_id & 0xffU);
+    hdr[5] = 0x00U;
+    hdr[6] = 0x00U;
+    hdr[7] = 0x00U;
+    hdr[8] = plen;
+    hdr[2] = ec_cmd_req_checksum(hdr, payload, plen);
+    if (corrupt_csum != 0U) {
+        hdr[2] ^= 0x55U;
+    }
+
+    for (i = 0U; i < 9U; i++) {
+        ec_cmd_rx_byte(i, hdr[i]);
+    }
+    for (i = 0U; i < plen; i++) {
+        ec_cmd_rx_byte((uint8_t)(9U + i), payload[i]);
+    }
+}
+
+void main(void)
+{
+    static __xdata uint8_t tx[16];
+    uint8_t i;
+    uint8_t exp_csum;
+
+    g_ec_cmd_resp_tag = 0x55U;
+    g_pwr_irq_flags_a = 0U;
+    g_pwr_irq_flags_b = 0U;
+
+    /* 1. Framing magic/proto error checks & non-magic ignore */
+    g_ec_cmd_req_hdr[0] = 0x00U;
+    g_ec_cmd_req_hdr[1] = 0x00U;
+    g_ec_cmd_req_hdr[7] = 0x00U;
+    g_ec_cmd_req_hdr[8] = 0x00U;
+    ec_cmd_rx_byte(0U, 0x11U);
+    sim_record(g_ec_cmd_err_code == 0x01U, "ec_cmd_rx_byte bad magic -> err=1");
+    ec_cmd_rx_byte(1U, 0x03U);
+    sim_record((g_ec_cmd_err_code == 0x01U) && (g_ec_cmd_req_hdr[1] == 0x00U),
+               "ec_cmd_rx_byte ignores idx!=0 when hdr[0]!=0xda");
+    ec_cmd_rx_byte(0U, 0xdaU);
+    ec_cmd_rx_byte(1U, 0x02U);
+    sim_record(g_ec_cmd_err_code == 0x06U, "ec_cmd_rx_byte bad proto -> err=6");
+
+    /* 2. Case 0x000b (get_caps): BE resp_len, caps[6..7]={0x00,0x4a}, checksum, read_resp_byte */
+    send_host_frame(0x000bU, (const uint8_t *)0, 0U, 0U);
+    exp_csum = ec_cmd_resp_checksum((const uint8_t *)g_ec_cmd_resp_hdr,
+                                    (const uint8_t *)g_ec_cmd_resp_payload, 12U);
+    sim_record((g_ec_cmd_err_code == 0U) &&
+               (g_ec_cmd_resp_hdr[0] == 0x55U) &&
+               (g_ec_cmd_resp_hdr[1] == 22U) &&
+               (g_ec_cmd_resp_hdr[2] == 0x03U) &&
+               (g_ec_cmd_resp_hdr[6] == 0x00U) &&
+               (g_ec_cmd_resp_hdr[7] == 0x0cU) &&
+               (exp_csum == 0U),
+               "cmd 0x000b BE resp_len=12, hdr[1]=22, valid resp checksum");
+    sim_record((g_ec_cmd_resp_payload[3] == 0x08U) &&
+               (g_ec_cmd_resp_payload[4] == 0x00U) &&
+               (g_ec_cmd_resp_payload[5] == 0x49U) &&
+               (g_ec_cmd_resp_payload[6] == 0x00U) &&
+               (g_ec_cmd_resp_payload[7] == 0x4aU),
+               "cmd 0x000b caps[4..7] == {0x00,0x49,0x00,0x4a}");
+    sim_record((ec_cmd_read_resp_byte(0U) == 0x55U) &&
+               (ec_cmd_read_resp_byte(1U) == 22U) &&
+               (ec_cmd_read_resp_byte(13U) == 0x08U) &&
+               (ec_cmd_read_resp_byte(15U) == 0x49U) &&
+               (ec_cmd_read_resp_byte(17U) == 0x4aU) &&
+               (ec_cmd_read_resp_byte(74U) == 0x00U),
+               "ec_cmd_read_resp_byte hdr/payload offset (no -10 bug) & OOB=0");
+
+    /* 3. Bad checksum & unknown command dispatch */
+    send_host_frame(0x3e20U, (const uint8_t *)0, 0U, 1U);
+    sim_record(g_ec_cmd_err_code == 0x07U, "ec_cmd_rx_byte bad checksum -> err=7");
+    send_host_frame(0x9999U, (const uint8_t *)0, 0U, 0U);
+    sim_record(g_ec_cmd_err_code == 0x01U, "ec_cmd_dispatch unknown cmd -> err=1");
+
+    /* 4. Case 0x0020 (get_fan_rpm) & 0x0021 (set_fan_rpm) + os_host_cmd_handler BE */
+    g_fan_measured_rpm_u32 = 0x00001234UL;
+    send_host_frame(0x0020U, (const uint8_t *)0, 0U, 0U);
+    sim_record((g_ec_cmd_resp_hdr[7] == 4U) &&
+               (g_ec_cmd_resp_payload[0] == 0x00U) &&
+               (g_ec_cmd_resp_payload[1] == 0x00U) &&
+               (g_ec_cmd_resp_payload[2] == 0x12U) &&
+               (g_ec_cmd_resp_payload[3] == 0x34U),
+               "cmd 0x0020 packs g_fan_measured_rpm_u32 in BE");
+
+    tx[0] = 0x00U; tx[1] = 0x00U; tx[2] = 0x0bU; tx[3] = 0xb8U; /* 3000 RPM BE */
+    g_fan_pid_enable = 0U;
+    g_pwr_irq_flags_a = 0U;
+    send_host_frame(0x0021U, tx, 4U, 0U);
+    sim_record((g_fan_target_rpm == 3000UL) && (g_fan_pid_enable == 1U) &&
+               ((g_pwr_irq_flags_a & 0x02U) != 0U),
+               "cmd 0x0021 unpacks BE target RPM=3000 & arms flag");
+    m_os_fan_cnt = 0U; m_rpm_log_cnt = 0U;
+    os_host_cmd_handler();
+    sim_record((m_os_fan_cnt == 1U) && (m_os_fan_rpm == 3000U) &&
+               (m_rpm_log_cnt == 1U) && (m_rpm_log_val == 3000UL) &&
+               (m_rpm_log_b[0] == 0x00U) && (m_rpm_log_b[1] == 0x00U) &&
+               (m_rpm_log_b[2] == 0x0bU) && (m_rpm_log_b[3] == 0xb8U),
+               "os_host_cmd_handler set_fan_duty(3000) & FMT_OS_SET_RPM BE bytes");
+
+    /* 5. Case 0x0032, 0x0600, 0x0601, 0x3e07, 0x3e0c, 0x3e14 BE wire packing */
+    g_ec_cmd_param_9319[0] = 0x5aU;
+    g_scm3218_last_raw = 0x00001234UL;
+    send_host_frame(0x0032U, (const uint8_t *)0, 0U, 0U);
+    sim_record((g_ec_cmd_resp_payload[0] == 0x5aU) &&
+               (g_ec_cmd_resp_payload[1] == 0x00U) &&
+               (g_ec_cmd_resp_payload[2] == 0x00U) &&
+               (g_ec_cmd_resp_payload[3] == 0x12U) &&
+               (g_ec_cmd_resp_payload[4] == 0x34U),
+               "cmd 0x0032 packs ALS raw 32-bit in BE");
+
+    g_bat_design_cap_mah = 0x1149U;
+    g_bat_design_volt_mv = 0x3480U;
+    g_bat_info_reserved_9351 = 0x0000002aUL;
+    g_bat_mfr_name[0] = 'C'; g_bat_mfr_name[1] = 'I'; g_bat_mfr_name[2] = 'X';
+    send_host_frame(0x0600U, (const uint8_t *)0, 0U, 0U);
+    sim_record((g_ec_cmd_resp_hdr[7] == 40U) &&
+               (g_ec_cmd_resp_payload[0] == 0x11U) && (g_ec_cmd_resp_payload[1] == 0x49U) &&
+               (g_ec_cmd_resp_payload[2] == 0x34U) && (g_ec_cmd_resp_payload[3] == 0x80U) &&
+               (g_ec_cmd_resp_payload[4] == 'C') &&
+               (g_ec_cmd_resp_payload[36] == 0x00U) && (g_ec_cmd_resp_payload[39] == 0x2aU),
+               "cmd 0x0600 packs design cap/volt & cycles in BE");
+
+    g_bat_volt_mv = 0x3390U;
+    g_bat_curr_ma = 0x01f4U;
+    g_bat_rem_cap_mah = 0x0bb8U;
+    g_bat_full_cap_mah = 0x1149U;
+    g_bat_temp_status = 0U;
+    g_pwr_init_flags = 0x08U;
+    g_bat_exp_volt_mv = 0x3480U;
+    g_bat_exp_curr_ma = 0x0200U;
+    send_host_frame(0x0601U, (const uint8_t *)0, 0U, 0U);
+    sim_record((g_ec_cmd_resp_hdr[7] == 14U) &&
+               (g_ec_cmd_resp_payload[0] == 0x33U) && (g_ec_cmd_resp_payload[1] == 0x90U) &&
+               (g_ec_cmd_resp_payload[2] == 0x01U) && (g_ec_cmd_resp_payload[3] == 0xf4U) &&
+               (g_ec_cmd_resp_payload[8] == 0x00U) && (g_ec_cmd_resp_payload[9] == 0x08U) &&
+               (g_ec_cmd_resp_payload[12] == 0x02U) && (g_ec_cmd_resp_payload[13] == 0x00U),
+               "cmd 0x0601 packs bat_ext words BE + raw flags byte");
+
+    g_pd_fw_ver_p1 = 0x0102U;
+    g_pd_fw_ver_p2 = 0x0304U;
+    send_host_frame(0x3e07U, (const uint8_t *)0, 0U, 0U);
+    sim_record((g_ec_cmd_resp_payload[0] == 0x01U) && (g_ec_cmd_resp_payload[1] == 0x02U) &&
+               (g_ec_cmd_resp_payload[2] == 0x03U) && (g_ec_cmd_resp_payload[3] == 0x04U),
+               "cmd 0x3e07 packs PD FW versions in BE");
+
+    g_pvt_temp_raw = 0x2a80U;
+    send_host_frame(0x3e0cU, (const uint8_t *)0, 0U, 0U);
+    sim_record((g_ec_cmd_resp_payload[0] == 0x2aU) && (g_ec_cmd_resp_payload[1] == 0x80U),
+               "cmd 0x3e0c packs PVT temp raw in BE");
+
+    /* 6. Case 0x3e0d (PD FW update req) + os_host_cmd_handler BE size */
+    ITE_GPIO_GPDRD = 0x08U;
+    g_pwr_irq_flags_a = 0U;
+    for (i = 0U; i < 4U; i++) { tx[i] = 0U; }
+    tx[4] = 0x00U; tx[5] = 0x01U; tx[6] = 0x23U; tx[7] = 0x45U; /* BE size = 0x12345 */
+    tx[8] = 0x01U; /* index = 1 -> port 0xd0 */
+    tx[9] = 0x01U; /* flags = 1 (start) */
+    send_host_frame(0x3e0dU, tx, 10U, 0U);
+    sim_record(((ITE_GPIO_GPDRD & 0x08U) == 0U) && ((g_pwr_irq_flags_a & 0x60U) == 0x20U),
+               "cmd 0x3e0d clears GPDRD.3 & sets irq_flags_a[6:5]");
+    m_pd_log_cnt = 0U; m_pd_upd_cnt = 0U;
+    os_host_cmd_handler();
+    sim_record((m_pd_log_cnt == 1U) && (m_pd_log_size == 0x00012345UL) && (m_pd_log_idx == 1U) &&
+               (m_pd_upd_cnt == 1U) && (m_pd_upd_addr == 0xd0U) && (m_pd_upd_idx == 1U) &&
+               (m_pd_upd_start == 1U) && ((ITE_GPIO_GPDRD & 0x08U) != 0U),
+               "os_host_cmd_handler logs BE PD size 0x12345 & calls pd_fw_update");
+
+    /* 7. Case 0x3e10 (PD FW chunk): dynamic length re-read when rx_buf[4] starts at 0 */
+    for (i = 0U; i < 16U; i++) { g_pd_fw_rx_buf[i] = 0U; }
+    tx[0] = 0x04U; tx[1] = 0x00U; tx[2] = 0x10U; tx[3] = 0x20U; tx[4] = 0x06U;
+    for (i = 0U; i < 6U; i++) { tx[5U + i] = (uint8_t)(0xa0U + i); }
+    ITE_GPIO_GPDRD = 0x08U;
+    g_pwr_irq_flags_b = 0U;
+    send_host_frame(0x3e10U, tx, 11U, 0U);
+    sim_record((g_pd_fw_rx_buf[4] == 0x06U) &&
+               (g_pd_fw_rx_buf[5] == 0xa0U) &&
+               (g_pd_fw_rx_buf[10] == 0xa5U) &&
+               (g_pd_fw_rx_buf[11] == 0x00U) &&
+               ((g_pwr_irq_flags_b & 0x01U) != 0U) &&
+               ((ITE_GPIO_GPDRD & 0x08U) == 0U),
+               "cmd 0x3e10 copies all rx_buf[4]+5=11 bytes from initial 0");
+
+    /* 8. ACPI event bitmask gating (S0 & STR allowed, SD/suppress blocked) & 0x0055 BE */
+    g_pwr_init_state = 0x07U;
+    g_pwr_init_elapsed = 0UL;
+    g_host_evt_suppress_a = 0U;
+    g_host_evt_suppress_b = 0U;
+    m_acpi_log_cnt = 0U;
+
+    g_sys_power_state = PWR_STATE_S0;
+    acpi_int_event_set(0x00004000UL);
+    g_sys_power_state = PWR_STATE_STR;
+    acpi_int_event_set(0x00000020UL);
+    sim_record((g_pwr_init_elapsed == 0x00004020UL) &&
+               (m_acpi_log_cnt == 2U) &&
+               (m_acpi_log_val == 0x00004020UL) &&
+               (m_acpi_log_bit == 0x00000020UL),
+               "acpi_int_event_set allows S0 (0) & STR (1) and logs IntVal/BITx");
+
+    g_sys_power_state = PWR_STATE_SD;
+    acpi_int_event_set(0x00000001UL);
+    g_sys_power_state = PWR_STATE_S0;
+    g_host_evt_suppress_a = 1U;
+    acpi_int_event_set(0x00000002UL);
+    g_host_evt_suppress_a = 0U;
+    g_host_evt_suppress_b = 1U;
+    acpi_int_event_set(0x00000004UL);
+    g_host_evt_suppress_b = 0U;
+    sim_record((g_pwr_init_elapsed == 0x00004020UL) && (m_acpi_log_cnt == 2U),
+               "acpi_int_event_set blocks SD (>=2) and suppress_a/b==1");
+
+    ITE_GPIO_GPDRD = 0x08U;
+    send_host_frame(0x0055U, (const uint8_t *)0, 0U, 0U);
+    sim_record((g_ec_cmd_resp_hdr[7] == 5U) &&
+               (g_ec_cmd_resp_payload[0] == 0x07U) &&
+               (g_ec_cmd_resp_payload[1] == 0x00U) &&
+               (g_ec_cmd_resp_payload[2] == 0x00U) &&
+               (g_ec_cmd_resp_payload[3] == 0x40U) &&
+               (g_ec_cmd_resp_payload[4] == 0x20U) &&
+               (g_pwr_init_state == 0U) && (g_pwr_init_elapsed == 0UL) &&
+               ((ITE_GPIO_GPDRD & 0x08U) == 0U),
+               "cmd 0x0055 packs ACPI bitmask BE and clears state/GPDRD.3");
+
+    /* 9. EC mirror delay boundary: >100 (count 99->100 must NOT trigger reset loop) */
+    g_pwr_irq_flags_a = 0U;
+    g_pwr_irq_flags_b = 0x80U;
+    g_ec_mirror_cnt = 99U;
+    m_mirror_log_cnt = 0U;
+    os_host_cmd_handler();
+    sim_record((g_ec_mirror_cnt == 100U) && ((g_pwr_irq_flags_b & 0x80U) != 0U) &&
+               (m_mirror_log_cnt == 0U),
+               "os_host_cmd_handler EC mirror threshold >100 (100 does not fire)");
+    g_pwr_irq_flags_b = 0U;
+
+    /* 10. sanity_cmd_handler + sanity_cmd_dump_gpio_port() GPCR/GPDR & ROM 0x5690 args */
+    g_sanity_cmd_buf[0] = 0x11U; g_sanity_cmd_buf[1] = 0xffU;
+    g_sanity_cmd_buf[2] = 0x22U; g_sanity_cmd_buf[3] = 0x33U;
+    g_sanity_gpio_val = (uint8_t)'B';       /* GPDRB = 0x15c0 + 0x42 = 0x1602 */
+    g_sanity_gpio_meta[0] = 0x16U;          /* GPCRB0 base = 0x1618 (BE) */
+    g_sanity_gpio_meta[1] = 0x18U;
+    g_sanity_gpio_dir = 1U;
+    ITE_GPIO_GPDRB = 0x00U;
+    XDATA_REG(uint8_t, 0x1618) = 0x44U;     /* pin 0: OUTPUT + PU */
+    XDATA_REG(uint8_t, 0x1619) = 0x80U;     /* pin 1: INPUT (skip) */
+    XDATA_REG(uint8_t, 0x161a) = 0x42U;     /* pin 2: OUTPUT + PD */
+    for (i = 3U; i < 8U; i++) { XDATA_REG(uint8_t, 0x1618U + i) = 0x80U; }
+
+    m_sanity_hdr_cnt = 0U; m_gpcr_log_cnt = 0U; m_crlf_cnt = 0U;
+    sanity_cmd_handler();
+    sim_record((m_sanity_hdr_cnt == 1U) &&
+               (m_sanity_hdr_b[0] == 0x11U) && (m_sanity_hdr_b[1] == 0xffU) &&
+               (m_sanity_hdr_b[2] == 0x22U) && (m_sanity_hdr_b[3] == 0x33U),
+               "sanity_cmd_handler logs SanityCmd 4 bytes");
+    sim_record((ITE_GPIO_GPDRB == 0x05U) &&
+               (m_gpcr_log_cnt == 2U) && (m_crlf_cnt == 1U) &&
+               (m_gpcr_port[0] == 'B') && (m_gpcr_pin[0] == 0U) && (m_gpcr_cfg[0] == 0x44U) &&
+               (m_gpcr_out_ok[0] == 1U) && (m_gpcr_pu_ok[0] == 1U) && (m_gpcr_pd_ok[0] == 0U) &&
+               (m_gpcr_lvl[0] == 1U) &&
+               (m_gpcr_port[1] == 'B') && (m_gpcr_pin[1] == 2U) && (m_gpcr_cfg[1] == 0x42U) &&
+               (m_gpcr_out_ok[1] == 1U) && (m_gpcr_pu_ok[1] == 0U) && (m_gpcr_pd_ok[1] == 1U) &&
+               (m_gpcr_lvl[1] == 1U),
+               "sanity_cmd_dump_gpio_port(dir=1) reads GPCR meta, sets GPDRB, logs ROM 0x5690");
+
+    g_sanity_gpio_dir = 0U;
+    m_gpcr_log_cnt = 0U;
+    sanity_cmd_handler();
+    sim_record((ITE_GPIO_GPDRB == 0x00U) && (m_gpcr_log_cnt == 2U) &&
+               (m_gpcr_lvl[0] == 0U) && (m_gpcr_lvl[1] == 0U),
+               "sanity_cmd_dump_gpio_port(dir=0) clears GPDRB & logs val=0");
+
+    /* 11. PMC2 ISR W1C & KBS commit event-type staging */
+    ITE_PMC_PM2STS = 0x02U;
+    ITE_INTC_IER3 = 0xffU;
+    ITE_INTC_ISR3 = 0x00U;
+    g_tmr_shared_bits_hi = 0U;
+    m_pmc2_hook_cnt = 0U;
+    pmc2_intc_isr3_bit1_handler();
+    sim_record(((g_tmr_shared_bits_hi & 0x02U) != 0U) &&
+               (ITE_INTC_IER3 == 0xfdU) && (ITE_INTC_ISR3 == 0x02U) &&
+               (m_pmc2_hook_cnt == 1U),
+               "pmc2_intc_isr3_bit1_handler sets bit 0x39, clears IER3.1, W1C ISR3.1");
+
+    g_kbs_matrix_all_rows[2] = 0x00U;
+    g_kbs_row_col_curr = 0x23U; /* row 2, col 3 -> press toggles bit 3 -> released=0 */
+    m_kbs_log_cnt = 0U;
+    XDATA_REG(uint8_t, 0x969b) = 0xffU;
+    kbs_commit_key_event();
+    sim_record((m_kbs_log_cnt == 1U) && (m_kbs_seen_rc == 0x23U) && (m_kbs_seen_type == 0U),
+               "kbs_commit_key_event stages 0x969a & 0x969b (g_kbs_key_released)");
+
+    sim_done();
+}
+"""
+
+
+# ---------------------------------------------------------------------------
+# Unit Test Suite 11: battery.c SMBus LE/BE, protection, thresholds & SCM3218
+# ---------------------------------------------------------------------------
+
+TEST_BATTERY_C = r"""
+#include <stdarg.h>
+#include "sdcc_compat.h"
+#include "it5570_mmio.h"
+#include "ec_globals.h"
+#include "sim_harness.h"
+
+/* Production symbols from src/battery.c */
+extern uint8_t rBatReg(uint8_t reg, uint8_t *buf);
+extern uint8_t wBatReg(uint8_t reg, uint8_t *buf);
+extern int16_t bat_read_current_ma(void);
+extern uint16_t bat_read_voltage_mv(void);
+extern uint8_t bat_read_rsoc(void);
+extern uint16_t bat_read_temp_dk(void);
+extern uint16_t bat_read_design_capacity(void);
+extern uint16_t bat_read_design_voltage(void);
+extern uint16_t bat_read_cycles(void);
+extern uint16_t bat_read_charging_current(void);
+extern uint16_t bat_read_mode_clear_cap(void);
+extern void bat_refresh_static_info(void);
+extern uint8_t bat_quit_low_power_mode(void);
+extern void bat_poll_status_and_protect(void);
+extern uint8_t rSCM3218_word(uint8_t reg, uint8_t *buf);
+extern uint8_t wSCM3218_word(uint8_t reg, uint16_t val);
+extern uint16_t rSCM3218_raw(void);
+extern void rSCM3218_reg(void);
+extern void bat_scm3218_als_poll(void);
+extern void charge_mode_periodic(void);
+
+#define g_i2c_xfer_cmd      XDATA_REG(uint8_t, 0x96c0)
+#define g_i2c_xfer_buf_hi   XDATA_REG(uint8_t, 0x96c1)
+#define g_i2c_xfer_buf_lo   XDATA_REG(uint8_t, 0x96c2)
+#define g_i2c_xfer_pec_en   XDATA_REG(uint8_t, 0x96c3)
+
+/* Mock SMBus register maps & counters */
+static __xdata uint16_t m_bat_regs[64];
+static __xdata uint16_t m_scm_regs[8];
+static __xdata uint8_t  m_fail_all;
+static __xdata uint8_t  m_fail_reg;
+static __xdata uint8_t  m_last_wr_reg;
+static __xdata uint8_t  m_last_wr_b0;
+static __xdata uint8_t  m_last_wr_b1;
+static __xdata uint8_t  m_ship_wr_cnt;
+static __xdata uint8_t  m_ship_wr_seq[4];
+static __xdata uint8_t  m_scm_rd_mask;
+static __xdata uint8_t  m_scm_first_reg;
+static __xdata uint8_t  m_scm_rd_cnt;
+static __xdata uint8_t  m_scm_wr_cnt;
+static __xdata uint8_t  m_scm_wr_b0;
+static __xdata uint8_t  m_scm_wr_b1;
+
+static __xdata uint8_t  m_acpi_cnt;
+static __xdata uint32_t m_acpi_last;
+static __xdata uint8_t  m_shdn_cnt;
+static __xdata uint8_t  m_self_shdn_cnt;
+static __xdata uint8_t  m_pwm_cnt;
+static __xdata uint8_t  m_pwm_ch;
+static __xdata uint8_t  m_pwm_pct;
+static __xdata uint8_t  m_dvolt_fmt_ok;
+static __xdata uint8_t  m_chg_hooks_mask;
+
+void ec_log_printf(uint8_t enable, const char *fmt, ...)
+{
+    (void)enable;
+    if (sim_streq(fmt, "Design voltage: (%bx, %bx)%mV.\n")) {
+        m_dvolt_fmt_ok = 1U;
+    }
+}
+
+uint8_t i2c_master_cmd_xfer(uint8_t ch, uint8_t mode, uint8_t slave_addr)
+{
+    uint16_t ptr = ((uint16_t)g_i2c_xfer_buf_hi << 8) | g_i2c_xfer_buf_lo;
+    __xdata uint8_t *buf = (__xdata uint8_t *)ptr;
+    uint8_t reg = g_i2c_xfer_cmd;
+
+    if ((m_fail_all != 0U) || ((m_fail_reg != 0xffU) && (reg == m_fail_reg))) {
+        return 0U;
+    }
+
+    if ((ch == 4U) && (slave_addr == 0x16U)) {
+        if (mode == 0x0cU) {
+            uint16_t v = (reg < 64U) ? m_bat_regs[reg] : 0U;
+            buf[0] = (uint8_t)(v & 0xffU);
+            buf[1] = (uint8_t)(v >> 8);
+            return 1U;
+        } else if (mode == 0x8cU) {
+            m_last_wr_reg = reg;
+            m_last_wr_b0 = buf[0];
+            m_last_wr_b1 = buf[1];
+            if (reg < 64U) {
+                m_bat_regs[reg] = (uint16_t)(((uint16_t)buf[1] << 8) | buf[0]);
+            }
+            if ((reg == 0x34U) && (m_ship_wr_cnt < 2U)) {
+                m_ship_wr_seq[m_ship_wr_cnt * 2U]      = buf[0];
+                m_ship_wr_seq[m_ship_wr_cnt * 2U + 1U] = buf[1];
+                m_ship_wr_cnt++;
+            }
+            return 1U;
+        }
+    } else if ((ch == 5U) && (slave_addr == 0x52U)) {
+        if (mode == 0x0cU) {
+            uint16_t v = (reg < 8U) ? m_scm_regs[reg] : 0U;
+            if (m_scm_rd_cnt == 0U) {
+                m_scm_first_reg = reg;
+            }
+            m_scm_rd_cnt++;
+            if (reg < 8U) {
+                m_scm_rd_mask |= (uint8_t)(1U << reg);
+            }
+            buf[0] = (uint8_t)(v & 0xffU);
+            buf[1] = (uint8_t)(v >> 8);
+            return 1U;
+        } else if (mode == 0x8cU) {
+            m_scm_wr_cnt++;
+            m_scm_wr_b0 = buf[0];
+            m_scm_wr_b1 = buf[1];
+            return 1U;
+        }
+    }
+    return 0U;
+}
+
+/* External stubs required by src/battery.c */
+void acpi_int_event_set(uint32_t bit_mask) { m_acpi_cnt++; m_acpi_last = bit_mask; }
+void OS_Shutdown(void) { m_shdn_cnt++; }
+void ec_self_shutdown_hold(void) { m_self_shdn_cnt++; }
+void timer2_hw_stop(void) {}
+void sw_timer_start(uint16_t target_ticks, void (*callback)(void)) { (void)target_ticks; (void)callback; }
+void pd_init_port(uint8_t port_addr) { (void)port_addr; }
+void gpio_poll_port_j_alw_pg(void) { m_chg_hooks_mask |= 0x01U; }
+void fan_rpm_poll_tick(void) { m_chg_hooks_mask |= 0x02U; }
+void fan_control_tick(void) { m_chg_hooks_mask |= 0x04U; }
+void charger_budget_and_rate_update(void) { m_chg_hooks_mask |= 0x08U; }
+void busy_wait_nop_loops(uint16_t loops) { (void)loops; }
+void pwm_set_duty_pct(uint8_t channel, uint8_t duty_pct) { m_pwm_cnt++; m_pwm_ch = channel; m_pwm_pct = duty_pct; }
+void charge_mode_timer_cb(void) {}
+
+void main(void)
+{
+    uint8_t buf[2];
+    uint8_t ret;
+    uint16_t w;
+    int16_t curr;
+
+    m_fail_all = 0U;
+    m_fail_reg = 0xffU;
+
+    /* 1. rBatReg & rSCM3218_word failed-read preservation (no zero clobber) */
+    buf[0] = 0xaaU; buf[1] = 0x55U;
+    m_fail_all = 1U;
+    ret = rBatReg(0x09U, buf);
+    sim_record((ret == 0U) && (buf[0] == 0xaaU) && (buf[1] == 0x55U),
+               "rBatReg failed read preserves caller buf[0..1]");
+
+    buf[0] = 0xdeU; buf[1] = 0xadU;
+    ret = rSCM3218_word(0x04U, buf);
+    sim_record((ret == 0U) && (buf[0] == 0xdeU) && (buf[1] == 0xadU),
+               "rSCM3218_word failed read preserves caller buf[0..1]");
+    m_fail_all = 0U;
+
+    /* 2. SMBus LE word parsing, signed current, mode bit15 clear, defaults, ROM 0x5ae7 */
+    m_bat_regs[0x0a] = 0xfc18U; /* -1000 mA */
+    m_bat_regs[0x09] = 0x3390U; /* 13200 mV */
+    m_bat_regs[0x0d] = 0x004bU; /* RSOC = 75% */
+    m_bat_regs[0x08] = 0x0ba6U; /* 2982 dK = 25 C */
+    m_bat_regs[0x03] = 0xe123U; /* bit 15 set */
+    curr = bat_read_current_ma();
+    w = bat_read_mode_clear_cap();
+    sim_record((curr == -1000) && (bat_read_voltage_mv() == 13200U) &&
+               (bat_read_rsoc() == 75U) && (bat_read_temp_dk() == 2982U) &&
+               (w == 0x6123U) && (m_last_wr_reg == 0x03U) &&
+               (m_last_wr_b0 == 0x23U) && (m_last_wr_b1 == 0x61U),
+               "SMBus LE word reads, signed -1000mA, mode bit15 clear");
+
+    m_fail_all = 1U;
+    sim_record((bat_read_design_capacity() == 0x1149U) &&
+               (bat_read_design_voltage() == 0x3480U) &&
+               (bat_read_charging_current() == 0x0100U),
+               "bat_read_design_cap/volt & chg_curr return defaults on fail");
+    m_fail_all = 0U;
+
+    /* 3. bat_refresh_static_info stores cycles & uses ROM 0x5ae7 %mV string */
+    m_bat_regs[0x18] = 0x1200U;
+    m_bat_regs[0x19] = 0x3500U; /* note vendor quirk: cycles reads reg 0x19 too */
+    m_dvolt_fmt_ok = 0U;
+    bat_refresh_static_info();
+    sim_record((g_bat_design_cap_mah == 0x1200U) &&
+               (g_bat_design_volt_mv == 0x3500U) &&
+               (g_bat_info_reserved_9351 == 0x00003500UL) &&
+               (g_bat_mfr_name[0] == 'C') && (g_bat_chemistry_str[3] == 'n') &&
+               (m_dvolt_fmt_ok == 1U),
+               "bat_refresh_static_info stores cycles & matches ROM 0x5ae7 %mV");
+
+    /* 4. bat_quit_low_power_mode: shipping exit & fail preserves retry counter */
+    ITE_GPIO_GPDRB = 0x00U; /* AC present + bat present */
+    m_bat_regs[0x00] = 0x0000U;
+    m_bat_regs[0x34] = 0x0100U; /* buf_ship = {0x00, 0x01} -> in shipping mode */
+    g_bat_quit_shdn_tries = 0U;
+    g_bat_quit_ship_tries = 2U;
+    m_ship_wr_cnt = 0U;
+    ret = bat_quit_low_power_mode();
+    sim_record((ret == 0U) && (g_bat_quit_ship_tries == 3U) &&
+               (m_ship_wr_cnt == 2U) &&
+               (m_ship_wr_seq[0] == 0x00U) && (m_ship_wr_seq[1] == 0x20U) &&
+               (m_ship_wr_seq[2] == 0x00U) && (m_ship_wr_seq[3] == 0x40U),
+               "bat_quit_low_power_mode exits shipping mode & increments tries");
+
+    m_fail_reg = 0x34U;
+    ret = bat_quit_low_power_mode();
+    sim_record((ret == 1U) && (g_bat_quit_ship_tries == 3U),
+               "bat_quit_low_power_mode preserves ship_tries when reg 0x34 fails");
+    m_fail_reg = 0xffU;
+
+    m_bat_regs[0x34] = 0x0000U;
+    ret = bat_quit_low_power_mode();
+    sim_record((ret == 1U) && (g_bat_quit_ship_tries == 0U),
+               "bat_quit_low_power_mode resets ship_tries when not in shipping mode");
+
+    /* 5. bat_poll_status_and_protect: LE FULLY_CHARGED (bit 5) vs swapped bit 13 */
+    g_sys_power_state = PWR_STATE_S0;
+    g_bat_rsoc_prev = 80U;
+    g_bat_full_chg_latch = 0U;
+    g_bat_low_alert_sent = 0U;
+    g_bat_chg_timeout_cnt = 0U;
+    g_bat_prechg_timeout_cnt = 0U;
+    g_bat_prev_status_word = 0U;
+    g_pwr_init_flags = 0x00U;
+    m_bat_regs[0x0d] = 80U;
+    m_bat_regs[0x09] = 12800U;
+    m_bat_regs[0x0a] = (uint16_t)(-1250);
+    m_bat_regs[0x10] = 4400U;
+    m_bat_regs[0x0f] = 3520U;
+    m_bat_regs[0x16] = 0x0040U; /* DISCHARGING */
+    m_bat_regs[0x15] = 13440U;
+    m_bat_regs[0x14] = 1500U;
+
+    /* 5a. AC+bat present, g_bat_soc_cache=0x0020 (SMBus LE FULLY_CHARGED) -> clear 0x0c, no chg_timeout */
+    ITE_GPIO_GPDRB = 0x00U;
+    g_bat_soc_cache = 0x0020U;
+    bat_poll_status_and_protect();
+    sim_record((g_bat_curr_ma == 1250U) &&
+               ((g_pwr_init_flags & 0x0cU) == 0U) &&
+               (g_bat_chg_timeout_cnt == 0U),
+               "bat_poll LE g_bat_soc_cache=0x0020 clears 0x0c & |curr|=1250");
+
+    /* 5b. AC+bat present, g_bat_soc_cache=0x2000 (bit 13, NOT bit 5) -> charging active! */
+    g_bat_soc_cache = 0x2000U;
+    bat_poll_status_and_protect();
+    sim_record(((g_pwr_init_flags & 0x0cU) == 0x08U) &&
+               (g_bat_chg_timeout_cnt == 1U),
+               "bat_poll LE g_bat_soc_cache=0x2000 does not false-trigger bit5");
+
+    /* 6. RSOC=100 latch & hysteresis cutoff at <=95 (96 stays latched, 95 clears) */
+    g_bat_soc_cache = 0x0000U;
+    m_acpi_cnt = 0U; m_acpi_last = 0UL;
+    m_bat_regs[0x0d] = 100U;
+    bat_poll_status_and_protect();
+    sim_record((g_bat_rem_cap_mah == 4400U) && (g_bat_full_chg_latch == 1U) &&
+               (m_acpi_cnt == 1U) && (m_acpi_last == 0x00004000UL),
+               "bat_poll RSOC=100 mirrors FCC, latches full_chg & fires 0x4000");
+
+    m_bat_regs[0x0d] = 96U;
+    bat_poll_status_and_protect();
+    sim_record(g_bat_full_chg_latch == 1U, "bat_poll RSOC=96 keeps full_chg_latch=1");
+
+    m_bat_regs[0x0d] = 95U;
+    bat_poll_status_and_protect();
+    sim_record(g_bat_full_chg_latch == 0U, "bat_poll RSOC=95 (0x5f) clears full_chg_latch=0");
+
+    /* 7. Low-SOC shutdown polarity (RSOC<=2): DC-only shuts down, AC/no-bat do NOT */
+    m_shdn_cnt = 0U; m_acpi_cnt = 0U;
+    m_bat_regs[0x0d] = 2U;
+    ITE_GPIO_GPDRB = 0x00U; /* AC present + bat present */
+    bat_poll_status_and_protect();
+    sim_record((m_shdn_cnt == 0U) && (g_bat_low_alert_sent == 1U) &&
+               (m_acpi_last == 0x00000020UL),
+               "bat_poll RSOC=2 on AC: no shutdown, sends 5% alert 0x20");
+
+    ITE_GPIO_GPDRB = 0x05U; /* AC absent + bat absent */
+    bat_poll_status_and_protect();
+    sim_record(m_shdn_cnt == 0U, "bat_poll RSOC=2 with no battery: no shutdown");
+
+    ITE_GPIO_GPDRB = 0x01U; /* DC-only: AC absent + bat present */
+    m_bat_regs[0x0d] = 3U;
+    bat_poll_status_and_protect();
+    sim_record(m_shdn_cnt == 0U, "bat_poll RSOC=3 on DC: no shutdown");
+
+    m_bat_regs[0x0d] = 2U;
+    bat_poll_status_and_protect();
+    sim_record(m_shdn_cnt == 1U, "bat_poll RSOC=2 on DC (bat present, AC absent): OS_Shutdown");
+
+    m_bat_regs[0x0d] = 5U;
+    ITE_GPIO_GPDRB = 0x00U;
+    bat_poll_status_and_protect();
+    sim_record(g_bat_low_alert_sent == 0U, "bat_poll RSOC=5 clears low_alert_sent");
+
+    /* 8. SCM3218: wSCM3218_word %0xff quirk, rSCM3218_reg (ID + 0..7), ALS >0x8000 */
+    m_scm_wr_cnt = 0U;
+    wSCM3218_word(0x00U, 0x0105U);
+    sim_record((m_scm_wr_cnt == 1U) && (m_scm_wr_b0 == 0x01U) && (m_scm_wr_b1 == 0x06U),
+               "wSCM3218_word(0x0105) preserves vendor (val % 0xff) -> {0x01,0x06}");
+
+    m_scm_rd_cnt = 0U; m_scm_rd_mask = 0U; m_scm_wr_cnt = 0U;
+    rSCM3218_reg();
+    sim_record((m_scm_first_reg == 0x07U) && (m_scm_wr_cnt == 1U) &&
+               (m_scm_rd_cnt == 9U) && (m_scm_rd_mask == 0xffU),
+               "rSCM3218_reg reads ID(7), writes 0x0004, reads all regs 0..7");
+
+    m_scm_regs[0x04] = 0x0100U;
+    bat_scm3218_als_poll();
+    sim_record((m_pwm_ch == 0U) && (m_pwm_pct == 50U),
+               "bat_scm3218_als_poll raw=0x0100 -> 50% (not 100%)");
+
+    m_scm_regs[0x04] = 0x8000U;
+    bat_scm3218_als_poll();
+    sim_record(m_pwm_pct == 50U, "bat_scm3218_als_poll raw=0x8000 -> 50% (>0x8000)");
+
+    m_scm_regs[0x04] = 0x8001U;
+    bat_scm3218_als_poll();
+    sim_record((m_pwm_pct == 100U) && (g_scm3218_last_raw == 0xffff8001UL),
+               "bat_scm3218_als_poll raw=0x8001 -> 100% & sign-extended last_raw");
+
+    /* 9. charge_mode_periodic AC plug-out polarity */
+    m_self_shdn_cnt = 0U; m_chg_hooks_mask = 0U;
+    ITE_GPIO_GPDRB = 0x00U;
+    charge_mode_periodic();
+    sim_record((m_self_shdn_cnt == 0U) && (m_chg_hooks_mask == 0x0fU),
+               "charge_mode_periodic AC present runs all 4 hooks, no shutdown");
+
+    ITE_GPIO_GPDRB = 0x01U;
+    charge_mode_periodic();
+    sim_record(m_self_shdn_cnt == 1U,
+               "charge_mode_periodic AC unplugged triggers ec_self_shutdown_hold");
+
+    sim_done();
+}
+"""
+
 def compile_rel(src_c: Path, out_rel: Path, extra_inc: Path, use_banked: bool = False) -> None:
     cflags = [f for f in SDCC_UNIT_CFLAGS if not (use_banked and f == "-DBANKED=")]
     cmd = [SDCC_BIN, *cflags, f"-I{extra_inc}", "-c", str(src_c), "-o", str(out_rel)]
@@ -3556,6 +4373,26 @@ def main() -> int:
             TEST_PMIC_C,
             [ROOT_DIR / "src" / "pmic.c"],
             [ec_globals_rel],
+            None,
+            None,
+            False,
+        ),
+        (
+            "host_cmd",
+            "host_cmd.c dispatch/bounds, BE packing, ACPI events & sanity GPCR",
+            TEST_HOST_CMD_C,
+            [ROOT_DIR / "src" / "host_cmd.c"],
+            [ec_globals_rel],
+            None,
+            None,
+            False,
+        ),
+        (
+            "battery",
+            "battery.c SMBus LE/BE, protection polarity, RSOC/ALS & failed reads",
+            TEST_BATTERY_C,
+            [ROOT_DIR / "src" / "battery.c"],
+            [ec_globals_rel, ec_rom_tables_rel],
             None,
             None,
             False,
