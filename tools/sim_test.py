@@ -5474,6 +5474,361 @@ void main(void)
 }
 """
 
+# ---------------------------------------------------------------------------
+# Unit Test Suite 14: pd.c (RTS54xx I2C transport, command lengths/payloads,
+#                     PDO/RDO parsing, max-power product, FW update & version)
+# ---------------------------------------------------------------------------
+
+TEST_PD_C = r"""
+#include "sdcc_compat.h"
+#include "it5570_mmio.h"
+#include "ec_globals.h"
+#include "sim_harness.h"
+
+/* Production symbols under test from src/pd.c */
+extern void pd_clear_xfer_bufs(void);
+extern uint8_t pd_write_trans_protocol(uint8_t port_addr, uint8_t cmd,
+                                       __xdata uint8_t *tx_buf, uint8_t len);
+extern uint8_t rPDTransProtocol(uint8_t port_addr, uint8_t cmd,
+                                __xdata uint8_t *tx_buf, uint8_t len);
+extern uint8_t rPDTransProtocol_Alt(uint8_t port_addr, uint8_t cmd,
+                                    __xdata uint8_t *tx_buf, uint8_t len);
+extern void pd_read_capabilities(uint8_t port_addr);
+extern void pd_parse_pdo_list(uint8_t port_addr, uint8_t role_sel);
+extern void pd_read_rdo_list(uint8_t port_addr);
+extern void pd_set_power_role(uint8_t port_addr, uint8_t role_cmd);
+extern void pd_prepare_and_select_switch(void);
+extern void pd_parse_src_pdo(uint8_t port_addr);
+extern uint8_t pd_trigger_interrupt_slave(void);
+extern void pd_ack_rtk_status(uint8_t port_addr);
+extern void pd_read_connector_status(uint8_t port_addr);
+extern uint8_t pd_read_rtk_status(uint8_t port_addr);
+extern void pd_read_ic_status_and_ver(uint8_t port_addr, uint8_t port_idx);
+extern void pd_init_port(uint8_t port_addr);
+extern void pd_prog_flash_chunk(void);
+extern uint8_t pd_fw_update(uint8_t port_addr, uint8_t port_idx, uint8_t is_start);
+
+#define g_i2c_wr_cmd        XDATA_REG(uint8_t, 0x96b8)
+#define g_i2c_wr_buf_hi     XDATA_REG(uint8_t, 0x96b9)
+#define g_i2c_wr_buf_lo     XDATA_REG(uint8_t, 0x96ba)
+#define g_i2c_wr_len        XDATA_REG(uint8_t, 0x96bb)
+#define g_i2c_wr_pec_or_cnt XDATA_REG(uint8_t, 0x96bc)
+
+#define MAX_LOG 12U
+static volatile __xdata uint8_t  m_w_cnt;
+static volatile __xdata uint8_t  m_w_addr[MAX_LOG];
+static volatile __xdata uint8_t  m_w_cmd[MAX_LOG];
+static volatile __xdata uint8_t  m_w_len[MAX_LOG];
+static volatile __xdata uint16_t m_w_buf[MAX_LOG];
+static volatile __xdata uint8_t  m_w_b0[MAX_LOG];
+static volatile __xdata uint8_t  m_w_b1[MAX_LOG];
+static volatile __xdata uint8_t  m_w_b2[MAX_LOG];
+static volatile __xdata uint8_t  m_w_b6[MAX_LOG];
+
+static volatile __xdata uint8_t  m_r_cnt;
+static volatile __xdata uint8_t  m_ping_status;
+static volatile __xdata uint8_t  m_ara_val;
+static volatile __xdata uint8_t  m_rx_len;
+static volatile __xdata uint8_t  m_rx_data[36];
+static volatile __xdata uint8_t  m_fail_on_w_idx; /* 0xff = never fail */
+
+static void spy_reset(void)
+{
+    uint8_t i;
+    m_w_cnt = 0U;
+    m_r_cnt = 0U;
+    m_ping_status = 0x01U;
+    m_ara_val = 0U;
+    m_rx_len = 0U;
+    m_fail_on_w_idx = 0xffU;
+    for (i = 0U; i < 36U; i++) {
+        m_rx_data[i] = 0U;
+    }
+}
+
+void ec_log_printf(uint8_t enable, const char *fmt, ...)
+{
+    (void)enable;
+    (void)fmt;
+}
+
+void busy_wait_nop_loops(uint16_t loops)
+{
+    (void)loops;
+}
+
+uint8_t i2c_master_block_xfer(uint8_t ch, uint8_t mode, uint8_t slave_addr)
+{
+    uint16_t ptr = ((uint16_t)g_i2c_wr_buf_hi << 8) | g_i2c_wr_buf_lo;
+    (void)ch;
+    (void)mode;
+    if (m_w_cnt < MAX_LOG) {
+        uint8_t k = m_w_cnt;
+        m_w_addr[k] = slave_addr;
+        m_w_cmd[k]  = g_i2c_wr_cmd;
+        m_w_len[k]  = g_i2c_wr_len;
+        m_w_buf[k]  = ptr;
+        m_w_b0[k]   = XDATA_REG(uint8_t, ptr);
+        m_w_b1[k]   = XDATA_REG(uint8_t, (uint16_t)(ptr + 1U));
+        m_w_b2[k]   = XDATA_REG(uint8_t, (uint16_t)(ptr + 2U));
+        m_w_b6[k]   = XDATA_REG(uint8_t, (uint16_t)(ptr + 6U));
+    }
+    m_w_cnt++;
+    return 1U;
+}
+
+uint8_t i2c_master_read(uint8_t ch, uint8_t slave_addr, uint8_t *out_val)
+{
+    (void)ch;
+    if (slave_addr == 0x18U) {
+        *out_val = m_ara_val;
+        return 1U;
+    }
+    if (m_fail_on_w_idx != 0xffU && (uint8_t)(m_w_cnt - 1U) == m_fail_on_w_idx) {
+        *out_val = 0x03U;
+        return 1U;
+    }
+    if (m_ping_status == 0xffU) {
+        uint8_t last_cmd = (m_w_cnt > 0U && m_w_cnt <= MAX_LOG) ? m_w_cmd[m_w_cnt - 1U] : 0U;
+        if (last_cmd == 0x3aU || last_cmd == 0x08U || last_cmd == 0x09U || last_cmd == 0x0eU) {
+            *out_val = (uint8_t)((m_rx_len << 2) | 0x01U);
+        } else {
+            *out_val = 0x01U;
+        }
+        return 1U;
+    }
+    *out_val = m_ping_status;
+    return 1U;
+}
+
+uint8_t i2c_master_write_read(uint8_t ch, uint8_t proto, uint8_t slave_addr)
+{
+    uint16_t ptr = ((uint16_t)g_i2c_wr_buf_hi << 8) | g_i2c_wr_buf_lo;
+    uint8_t i;
+    (void)ch;
+    (void)proto;
+    (void)slave_addr;
+    m_r_cnt++;
+    for (i = 0U; i < m_rx_len; i++) {
+        XDATA_REG(uint8_t, (uint16_t)(ptr + i)) = m_rx_data[i];
+    }
+    g_smb_last_rx_cnt = m_rx_len;
+    return 1U;
+}
+
+void main(void)
+{
+    uint8_t ret;
+
+    /* 1. pd_read_capabilities / pd_read_rdo_list / pd_read_connector_status len=2 & buf clear */
+    spy_reset();
+    g_pd_tx_buf[1] = 0xaaU;
+    g_pd_rx_buf[0] = 0x55U;
+    pd_read_capabilities(0xceU);
+    sim_record((m_w_cnt == 1U) && (m_w_cmd[0] == 0x0eU) && (m_w_len[0] == 2U) &&
+               (m_w_b0[0] == 0x06U) && (m_w_b1[0] == 0x00U),
+               "pd_read_capabilities sends cmd=0x0e, tx={0x06,0x00}, len=2");
+
+    spy_reset();
+    g_pd_tx_buf[1] = 0xbbU;
+    pd_read_rdo_list(0xceU);
+    sim_record((m_w_cnt == 1U) && (m_w_cmd[0] == 0x08U) && (m_w_len[0] == 2U) &&
+               (m_w_b0[0] == 0x84U) && (m_w_b1[0] == 0x00U),
+               "pd_read_rdo_list sends cmd=0x08, tx={0x84,0x00}, len=2");
+
+    spy_reset();
+    g_pd_tx_buf[1] = 0xccU;
+    g_pd_rx_buf[0] = 0x77U;
+    m_ping_status = 0x02U; /* error -> no 0x80 read, rx_buf must remain cleared */
+    g_smb_last_rx_cnt = 0x00U;
+    pd_read_connector_status(0xd0U);
+    sim_record((m_w_cnt == 1U) && (m_r_cnt == 0U) && (m_w_addr[0] == 0xd0U) &&
+               (m_w_cmd[0] == 0x0eU) && (m_w_len[0] == 2U) &&
+               (m_w_b0[0] == 0x12U) && (m_w_b1[0] == 0x00U) && (g_pd_rx_buf[0] == 0x00U),
+               "pd_read_connector_status clears bufs and sends cmd=0x0e, {0x12,0x00}, len=2");
+
+    /* 2. rPDTransProtocol_Alt: ok returns status>>2; err preserves stale g_smb_last_rx_cnt quirk */
+    spy_reset();
+    m_ping_status = (uint8_t)((4U << 2) | 0x01U);
+    m_rx_len = 4U;
+    g_smb_last_rx_cnt = 0x09U;
+    ret = rPDTransProtocol_Alt(0xceU, 0x08U, g_pd_tx_buf, 3U);
+    sim_record((ret == 4U) && (m_r_cnt == 1U),
+               "rPDTransProtocol_Alt returns status>>2 on complete");
+
+    spy_reset();
+    m_ping_status = 0x00U;
+    g_smb_last_rx_cnt = 0x07U;
+    ret = rPDTransProtocol_Alt(0xceU, 0x08U, g_pd_tx_buf, 3U);
+    sim_record((ret == 0x07U) && (m_r_cnt == 0U),
+               "rPDTransProtocol_Alt preserves stale g_smb_last_rx_cnt on error");
+
+    /* 3. pd_parse_pdo_list forwards role_sel into tx[2] + APDO stock quirks */
+    spy_reset();
+    m_ping_status = (uint8_t)((4U << 2) | 0x01U);
+    m_rx_len = 4U;
+    m_rx_data[0] = 0x3cU; /* (0x3c & 0x7f) >> 1 = 0x1e */
+    m_rx_data[1] = 0x21U;
+    m_rx_data[2] = 0xaaU; /* (0xaa & 0xfe) >> 1 = 0x55 */
+    m_rx_data[3] = 0xc1U; /* type=3, bit 0 discarded */
+    pd_parse_pdo_list(0xceU, 0x00U);
+    sim_record((m_w_b0[0] == 0x83U) && (m_w_b1[0] == 0x00U) && (m_w_b2[0] == 0x00U) &&
+               (g_pd_apdo_curr_raw == 0x1eU) && (g_pd_apdo_min_volt_raw == 0x21U) &&
+               (g_pd_apdo_max_volt_raw == 0x55U),
+               "pd_parse_pdo_list passes role_sel in tx[2] & preserves APDO decoding");
+
+    /* 4. pd_read_rtk_status clears stale rx_buf on failed read; pd_ack_rtk_status clears tx_buf */
+    spy_reset();
+    g_pd_rx_buf[4] = 0x80U;
+    m_ping_status = 0x00U;
+    g_smb_last_rx_cnt = 0U;
+    ret = pd_read_rtk_status(0xceU);
+    sim_record(ret == 0U, "pd_read_rtk_status clears stale rx_buf[4] before read");
+
+    spy_reset();
+    m_ping_status = (uint8_t)((6U << 2) | 0x01U);
+    m_rx_len = 6U;
+    m_rx_data[0] = 0x11U; m_rx_data[1] = 0x22U;
+    m_rx_data[2] = 0x33U; m_rx_data[3] = 0x44U;
+    m_rx_data[4] = 0x81U;
+    ret = pd_read_rtk_status(0xceU);
+    sim_record((ret == 1U) && (g_pd_rtk_status_buf[0] == 0x11U) &&
+               (g_pd_rtk_status_buf[3] == 0x44U),
+               "pd_read_rtk_status caches bytes 0..3 and returns rx[4].7");
+
+    spy_reset();
+    g_pd_tx_buf[7] = 0xeeU;
+    pd_ack_rtk_status(0xceU);
+    sim_record((m_w_cmd[0] == 0x0aU) && (m_w_len[0] == 7U) &&
+               (m_w_b0[0] == 0x00U) && (m_w_b2[0] == 0x11U) &&
+               (m_w_b6[0] == 0x01U) && (g_pd_tx_buf[7] == 0x00U),
+               "pd_ack_rtk_status clears tx_buf and stages cached status bytes len=7");
+
+    /* 5. pd_parse_src_pdo: 16-bit product strictly '>' (not curr >=) + port budgets */
+    spy_reset();
+    g_pd_p1_extra_94fc = 0U;
+    g_pd_p1_extra_94fe = 0U;
+    g_pd_pwr_budget_p1 = 0U;
+    g_pd_pwr_budget_p2 = 0U;
+    g_pd_pwr_budget_sel = 0U;
+    /* PDO0: 5V(100) @ 2A(200) -> prod=20000 -> updates max to (200, 100)
+     * PDO1: 15V(300) @ 1.5A(150) -> curr 150<200, prod=45000>20000 -> MUST update!
+     * PDO2: 9V(180) @ 2.5A(250) -> prod=45000==45000 -> MUST NOT update (strictly >)! */
+    m_ping_status = (uint8_t)((12U << 2) | 0x01U);
+    m_rx_len = 12U;
+    m_rx_data[0] = 0xc8U; m_rx_data[1] = (uint8_t)((100U & 0x3fU) << 2);
+    m_rx_data[2] = (uint8_t)((100U >> 6) & 0x0fU); m_rx_data[3] = 0x00U;
+    m_rx_data[4] = 0x96U; m_rx_data[5] = (uint8_t)((300U & 0x3fU) << 2);
+    m_rx_data[6] = (uint8_t)((300U >> 6) & 0x0fU); m_rx_data[7] = 0x00U;
+    m_rx_data[8] = 0xfaU; m_rx_data[9] = (uint8_t)((180U & 0x3fU) << 2);
+    m_rx_data[10] = (uint8_t)((180U >> 6) & 0x0fU); m_rx_data[11] = 0x00U;
+    pd_parse_src_pdo(0xceU);
+    sim_record((g_pd_p1_extra_94fc == 150U) && (g_pd_p1_extra_94fe == 300U),
+               "pd_parse_src_pdo tracks max PDO via strictly '>' 16-bit curr*volt product");
+    sim_record((g_pd_pwr_budget_p1 == 2500U) && (g_pd_p1_volt_mv == 9000U) &&
+               (g_pd_p1_curr_ma == 22U) && (g_pd_pwr_budget_sel == 2500U),
+               "pd_parse_src_pdo exports last PDO mA/mV/W into 0x8340..0x8344 & 0x8360");
+
+    /* 6. pd_prepare_and_select_switch: 0.0005f score comparison & role commands */
+    spy_reset();
+    g_pd_p1_max_curr_raw = 300U; g_pd_p1_max_volt_raw = 400U; /* 60W */
+    g_pd_p2_max_curr_raw = 200U; g_pd_p2_max_volt_raw = 200U; /* 20W */
+    pd_prepare_and_select_switch();
+    sim_record((m_w_cnt == 2U) && (m_w_addr[0] == 0xd0U) && (m_w_b2[0] == 0x50U) &&
+               (m_w_addr[1] == 0xceU) && (m_w_b2[1] == 0x53U) &&
+               (g_pd_p1_extra_94fc == 300U) && (g_pd_p1_extra_94fe == 400U),
+               "pd_prepare_and_select_switch selects PD1 when P1 score > P2 score");
+
+    /* 7. pd_read_ic_status_and_ver: GET_IC_STATUS tx[2]=0x14 (not tx[1]), BE->LE unpack */
+    spy_reset();
+    m_ping_status = 0xffU;
+    m_rx_len = 5U;
+    m_rx_data[3] = 0x01U;
+    m_rx_data[4] = 0x23U;
+    g_pd_fw_ver_p1 = 0U;
+    g_pd_fw_ver_p2 = 0U;
+    pd_read_ic_status_and_ver(0xceU, 0U);
+    sim_record((m_w_cnt == 2U) && (m_w_cmd[0] == 0x01U) &&
+               (m_w_b0[0] == 0xdaU) && (m_w_b1[0] == 0x0bU) && (m_w_b2[0] == 0x01U) &&
+               (m_w_cmd[1] == 0x3aU) && (m_w_len[1] == 3U) &&
+               (m_w_b0[1] == 0x00U) && (m_w_b1[1] == 0x00U) && (m_w_b2[1] == 0x14U) &&
+               (g_pd_fw_ver_p1 == 0x0123U) && (g_pd_fw_ver_p2 == 0U),
+               "pd_read_ic_status_and_ver sends tx[2]=0x14 & unpacks BE version 0x0123");
+
+    /* 8. pd_fw_update start (is_start=1): GET_IC_STATUS tx[2]=0x14 & flash access enable */
+    spy_reset();
+    m_ping_status = 0xffU;
+    m_rx_len = 16U;
+    m_rx_data[0] = 0x01U;  /* flash code */
+    m_rx_data[14] = 0x10U; /* bank 1 */
+    g_host_evt_suppress_a = 0U;
+    ret = pd_fw_update(0xceU, 0U, 1U);
+    sim_record((ret == 1U) && (g_host_evt_suppress_a == 1U) && (m_w_cnt == 3U) &&
+               (m_w_cmd[1] == 0x3aU) && (m_w_b1[1] == 0x00U) && (m_w_b2[1] == 0x14U) &&
+               (m_w_cmd[2] == 0x01U) && (m_w_len[2] == 3U) && (m_w_b2[2] == 0x03U) &&
+               (g_pd_fw_code_type == 1U) && (g_pd_fw_bank_id == 1U) &&
+               (g_pd_fw_target_addr == 0xceU),
+               "pd_fw_update(start) sends GET_IC_STATUS tx[2]=0x14 & flash enable 0xda 0x0b 0x03");
+
+    /* 9. pd_prog_flash_chunk: bank-dependent cmd & raw XDATA payload &rx[2] len=dlen+3 */
+    spy_reset();
+    g_pd_fw_rx_buf[0] = 0x84U;
+    g_pd_fw_rx_buf[2] = 0x12U;
+    g_pd_fw_rx_buf[3] = 0x34U;
+    g_pd_fw_rx_buf[4] = 0x08U;
+    g_pd_fw_rx_buf[5] = 0xaaU;
+    g_pd_fw_bank_id = 1U;
+    pd_prog_flash_chunk();
+    sim_record((m_w_cnt == 1U) && (m_w_cmd[0] == 0x04U) && (m_w_len[0] == 11U) &&
+               (m_w_buf[0] == 0x8902U) && (m_w_b0[0] == 0x12U) && (m_w_b1[0] == 0x34U),
+               "pd_prog_flash_chunk bank1 cmd=0x04 stages &g_pd_fw_rx_buf[2] len=dlen+3");
+
+    spy_reset();
+    g_pd_fw_rx_buf[0] = 0x06U;
+    g_pd_fw_bank_id = 0U;
+    pd_prog_flash_chunk();
+    sim_record((m_w_cnt == 1U) && (m_w_cmd[0] == 0x14U),
+               "pd_prog_flash_chunk bank0 non-0x04 selects cmd=0x14");
+
+    /* 10. pd_fw_update stop (is_start=0): flash-disable (0x01, da 0b 01, len 3),
+     *     ISP validate (0x16, 01, len 1), reboot-bank (0x05, da 0b 01, len 3),
+     *     post-reboot GET_IC_STATUS (0x3a, 00 00 14, len 3), and version refresh */
+    spy_reset();
+    m_ping_status = 0xffU;
+    m_rx_len = 16U;
+    m_rx_data[3] = 0x04U;
+    m_rx_data[4] = 0x56U;
+    m_rx_data[14] = 0x00U;
+    ret = pd_fw_update(0xd0U, 1U, 0U);
+    sim_record((ret == 1U) && (g_host_evt_suppress_b == 2U) && (m_w_cnt == 6U) &&
+               (m_w_cmd[0] == 0x01U) && (m_w_len[0] == 3U) &&
+               (m_w_b0[0] == 0xdaU) && (m_w_b1[0] == 0x0bU) && (m_w_b2[0] == 0x01U) &&
+               (m_w_cmd[1] == 0x16U) && (m_w_len[1] == 1U) && (m_w_b0[1] == 0x01U) &&
+               (m_w_cmd[2] == 0x05U) && (m_w_len[2] == 3U) &&
+               (m_w_b0[2] == 0xdaU) && (m_w_b1[2] == 0x0bU) && (m_w_b2[2] == 0x01U) &&
+               (m_w_cmd[3] == 0x3aU) && (m_w_len[3] == 3U) &&
+               (m_w_b1[3] == 0x00U) && (m_w_b2[3] == 0x14U) &&
+               (g_pd_fw_ver_p2 == 0x0456U),
+               "pd_fw_update(stop) sends flash-dis/isp-val/reset-bank(len3)/ic-status(tx2=0x14)");
+
+    /* 11. pd_fw_update failure path sets suppress flag=3 and returns 0 */
+    spy_reset();
+    m_fail_on_w_idx = 2U; /* fail reboot-at-another-bank */
+    ret = pd_fw_update(0xd0U, 1U, 0U);
+    sim_record((ret == 0U) && (g_host_evt_suppress_b == 3U),
+               "pd_fw_update failure path sets suppress=3 and returns 0");
+
+    /* 12. pd_init_port enters status/ack unconditionally even if port_addr==0 && ARA==0 */
+    spy_reset();
+    m_ara_val = 0U;
+    pd_init_port(0x00U);
+    sim_record((m_w_cnt == 5U) && (m_w_cmd[0] == 0x09U) && (m_w_cmd[1] == 0x0aU),
+               "pd_init_port runs status/ack block when port_addr==0 && ARA==0");
+
+    sim_done();
+}
+"""
+
 def compile_rel(src_c: Path, out_rel: Path, extra_inc: Path, use_banked: bool = False) -> None:
     cflags = [f for f in SDCC_UNIT_CFLAGS if not (use_banked and f == "-DBANKED=")]
     cmd = [SDCC_BIN, *cflags, f"-I{extra_inc}", "-c", str(src_c), "-o", str(out_rel)]
@@ -5735,6 +6090,16 @@ def main() -> int:
             "flash_smfi.c BE buf_ptr, FBC/size cfg, hdr fallback & SMFI ops",
             TEST_FLASH_SMFI_C,
             [ROOT_DIR / "src" / "flash_smfi.c"],
+            [ec_globals_rel],
+            None,
+            None,
+            False,
+        ),
+        (
+            "pd",
+            "pd.c I2C lengths/payloads, PDO/RDO, max-power product & FW update",
+            TEST_PD_C,
+            [ROOT_DIR / "src" / "pd.c"],
             [ec_globals_rel],
             None,
             None,
