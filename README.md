@@ -2,9 +2,9 @@
 
 Clean, human-readable C rewrite of the Orange Pi 6 Plus ITE IT5570E 8051 Embedded Controller (EC) firmware (`ec_fw.bin`, V1.13, 128 KiB / 4x 32 KiB banks), targeting **SDCC 4.6.0**.
 
-> **Status:** All 20 C modules plus `src/ite_bank.asm` build and link cleanly (`make link`) into a 128 KiB (`131,072`-byte) 4-bank IT5570E firmware image (`build/ec_fw_sdcc.bin`) with 0 errors, 0 warnings, 100% Tier 1–3 cleanliness, 0 hardcoded vendor ROM addresses, 0 unbanked cross-bank call/data violations, a validated IVT (`0x0000..0x003F`) + 48-byte ITE mirror header (`0x0040..0x006F`), statically verified `--stack-auto` stack safety (`163 B / 208 B` SSEG, `45 B` margin via `make check-stack`), and passing `ucsim_51` boot + unit regression checks (**207/207** assertions across 12 suites via `make test-sim`). 7 of 20 C modules plus `src/ite_bank.asm` have been audited line-by-line against `ec_fw.bin`; the remaining modules are in progress.
+> **Status:** All 20 C modules plus `src/ite_bank.asm` build and link cleanly (`make link`) into a 128 KiB (`131,072`-byte) 4-bank IT5570E firmware image (`build/ec_fw_sdcc.bin`) with 0 errors, 0 warnings, 100% Tier 1–3 cleanliness, 0 hardcoded vendor ROM addresses, 0 unbanked cross-bank call/data violations, a validated IVT (`0x0000..0x003F`) + 48-byte ITE mirror header (`0x0040..0x006F`), statically verified `--stack-auto` stack safety (`151 B / 208 B` SSEG, `57 B` margin via `make check-stack`), and passing `ucsim_51` boot + unit regression checks (**480/480** assertions across 17 suites via `make test-sim`). All **20 of 20 C modules** plus `src/ite_bank.asm`, `include/c_initseg.h`, and `include/ec_globals.h` have been audited line-by-line against `ec_fw.bin` (bank usage: `COMMON` 68.9%, `BANK0` 85.6%, `BANK1` 93.2%, `BANK2` 91.5%; 36 confirmed stock vendor quirks preserved 1:1 and tracked in `VENDOR_BUGS.md`).
 >
-> **HARDWARE WARNING:** `build/ec_fw_sdcc.bin` has **NOT yet been tested on real Orange Pi 6 Plus / IT5570E silicon**. Flashing untested EC firmware can brick the board (including power sequencing, charging, and host communication). **Always keep an external SPI flasher and a verified backup dump of stock `ec_fw.bin` on hand for recovery**, and note that internal SPI flash self-update / backup-flash write paths (`SCAR0` RAM-mirrored execution) and runtime timing still require bring-up verification on hardware.
+> **HARDWARE WARNING:** `build/ec_fw_sdcc.bin` has **NOT yet been tested on real Orange Pi 6 Plus / IT5570E silicon**. Flashing untested EC firmware can brick the board (including power sequencing, charging, and host communication). **Always keep an external SPI flasher and a verified backup dump of your full 8 MB SPI flash / stock `ec_fw.bin` on hand for recovery**, and note that internal SPI flash self-update / backup-flash write paths (`SCAR0` RAM-mirrored execution) and runtime timing still require bring-up verification on hardware.
 >
 
 ## What's Inside
@@ -33,9 +33,8 @@ Clean, human-readable C rewrite of the Orange Pi 6 Plus ITE IT5570E 8051 Embedde
   - `adc_sensors.c` — ADC channel init/reads, NTC temp calculation, and TSL ALS driver *(BANK2)*
 - `include/` — Shared headers (`sdcc_compat.h`, `it5570_mmio.h`, `ec_globals.h`, `ec_funcs.h`, `c_initseg.h`)
 - `Makefile` — SDCC 4.6.0 4-bank build, link, and stack-audit rules (`COMMON`, `BANK0`, `BANK1`, `BANK2`)
-
 - `tools/` — Banked IHX packer/validator (`ihx2ecbin.py`), automated `ucsim_51` boot & unit test harness (`sim_test.py`), static stack analyzer (`stack_audit.py`), oracle verifier (`verify.py`), cleanliness tracker (`progress.py`), and function/layout metadata
-
+- `VENDOR_BUGS.md` — Tracker of 36 confirmed stock `ec_fw.bin` bugs/quirks preserved 1:1 during the audit (plus deferred hardware bring-up notes)
 
 ## Building & Testing
 
@@ -50,7 +49,7 @@ make test-sim
 
 - `make link` compiles all 20 C modules with per-bank `--codeseg`/`--constseg` placement, assembles `src/ite_bank.asm`, links `build/ec_fw_sdcc.ihx` via `sdld` (`-Wl-r`), and packs/validates the 128 KiB banked image `build/ec_fw_sdcc.bin` using `tools/ihx2ecbin.py`.
 - `make check-stack` runs `tools/stack_audit.py` across `build/*.asm` and `build/ec_fw_sdcc.mem`, reporting the top main-thread call chains, ISR-reachable functions, and worst-case `main + worst_isr` stack depth against `SSEG` (fails if safety margin `< 32 B`).
-- `make test-sim` runs `tools/sim_test.py` under `ucsim_51` to verify the boot smoke test and unit regression suites (currently 207 assertions across 12 suites).
+- `make test-sim` runs `tools/sim_test.py` under `ucsim_51` to verify the boot smoke test and unit regression suites (currently 480 assertions across 17 suites).
 
 To compile object files only, check Tier 1–3 cleanliness across `src/*.c`, or verify the stock oracle binary (if you supply your own `ec_fw.bin`):
 
