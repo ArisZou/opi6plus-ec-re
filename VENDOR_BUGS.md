@@ -2,7 +2,6 @@
 
 This file tracks defects and quirks **confirmed to exist in the stock vendor firmware (`ec_fw.bin`)**.
 During the 1:1 reverse-engineering audit phase, these behaviors are **preserved verbatim** to match the oracle binary.
-Review this list post-audit before deciding which ones to fix for real hardware.
 
 > Do **not** mix C-vs-ASM translation bugs here—fix those directly in `src/*.c`.
 
