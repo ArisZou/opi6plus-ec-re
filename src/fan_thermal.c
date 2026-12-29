@@ -436,12 +436,13 @@ void fan_pid_set_duty(void)
     uint8_t duty = 0U;
     uint8_t prop_term = 0U;
 
+    cur_rpm = fan_read_tach_rpm();
+    g_fan_measured_rpm_u32 = (uint32_t)cur_rpm;
+
     if (g_fan_pid_enable != 1U) {
         return;
     }
 
-    cur_rpm = fan_read_tach_rpm();
-    g_fan_measured_rpm_u32 = (uint32_t)cur_rpm;
     if (g_fan_target_rpm == (uint32_t)cur_rpm) {
         return;
     }
@@ -629,6 +630,7 @@ void fan_control_update(void) BANKED
 
     cur_rpm = fan_read_tach_rpm();
     g_fan_last_rpm = cur_rpm;
+    g_fan_measured_rpm_u32 = (uint32_t)cur_rpm;
     ec_log_printf(1U, "MY EC Get FAN Speed RPM: %d.\n", cur_rpm);
     ec_log_printf(1U, "Current fan rpm is %d.\n", fan_read_tach_rpm());
 

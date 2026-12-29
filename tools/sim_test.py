@@ -1024,6 +1024,20 @@ void main(void)
         "fan_pid_set_duty: unsigned prop_term=140 saturates duty to 0xff"
     );
 
+    /* Case 10b: fan_pid_set_duty updates live g_fan_measured_rpm_u32 even when g_fan_pid_enable==0 */
+    /* tach = 500 (0x01f4) -> rpm = 2156250 / 500 = 4312; duty must remain untouched */
+    ITE_PWM_F1TMRR = 0x01U;
+    ITE_PWM_F1TLRR = 0xf4U;
+    g_fan_pid_enable = 0U;
+    g_fan_measured_rpm_u32 = 0UL;
+    g_fan_target_rpm = 1000UL;
+    ITE_PWM_DCR2 = 0x42U;
+    fan_pid_set_duty();
+    sim_record(
+        (g_fan_measured_rpm_u32 == 4312UL) && (ITE_PWM_DCR2 == 0x42U),
+        "fan_pid_set_duty: updates live g_fan_measured_rpm_u32 when g_fan_pid_enable==0 without altering duty"
+    );
+
     /* Case 11: fan_rpm_poll_tick div12==4 calls bat_scm3218_als_poll() + wPM_reg(6) */
     g_fan_div5 = 4U;
     g_fan_div12 = 3U;
