@@ -9,7 +9,7 @@ PROGRAM_NAME ?= ec_fw.bin
 # SDCC 4.6.0 (active toolchain for compile & banked IT5570 linking)
 SDCC ?= sdcc
 SDAS ?= sdas8051
-SDCC_CFLAGS ?= -mmcs51 --model-large --stack-auto --norestartseqatomics --std-c99 --opt-code-size -Iinclude
+SDCC_CFLAGS ?= -mmcs51 --model-large --stack-auto --norestartseqatomics --std-c99 --opt-code-size -DEC_BANKED_BUILD=1 -Iinclude
 SDAS_FLAGS ?= -plosgff
 BUILD_DIR ?= build
 SRC_C := $(wildcard src/*.c)
@@ -23,9 +23,11 @@ BANK0_MODS := smbus_i2c pd greenpak
 BANK1_MODS := gpio kbc_hid host_cmd
 BANK2_MODS := pmic fan_thermal flash_smfi battery adc_sensors
 
-# Keep ec_main.rel first so SDCC places __interrupt_vect at 0x0000
+# Keep ec_main.rel first (IVT at 0x0000) and flash_smfi.rel first in BANK2
+# (so flash_smfi.rel starts at 0x38000, 1 KiB-aligned for .bndry 0x0400 SCAR0 pages).
 LINK_ORDER := $(BUILD_DIR)/ec_main.rel \
-	$(filter-out $(BUILD_DIR)/ec_main.rel,$(REL_OBJ)) \
+	$(BUILD_DIR)/flash_smfi.rel \
+	$(filter-out $(BUILD_DIR)/ec_main.rel $(BUILD_DIR)/flash_smfi.rel,$(REL_OBJ)) \
 	$(ASM_OBJ)
 
 # Linker flags:

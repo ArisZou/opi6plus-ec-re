@@ -40,6 +40,18 @@ _EA	= 0xaf
 	.db 0x00
 
 ;--------------------------------------------------------------------------
+; Software bank shadow in DSEG (initialized to BANK0 = 1 in GSINIT after
+; __mcs51_genRAMCLEAR so __sdcc_banked_call never reads P1 pins via PUSH _P1).
+;--------------------------------------------------------------------------
+	.area DSEG (DATA)
+	.globl _g_ite_cur_bank
+_g_ite_cur_bank::
+	.ds 1
+
+	.area GSINIT (CODE)
+	mov	_g_ite_cur_bank, #0x01
+
+;--------------------------------------------------------------------------
 ; Unbanked common-area bank-switching trampolines.
 ; Placed in CSEG (not HOME) so HOME holds only __interrupt_vect (0x0000..0x002D)
 ; and never collides with ITEHDR at 0x0040..0x006F.
@@ -58,7 +70,7 @@ sdcc_atomic_exchange_rollback_start::
 sdcc_atomic_exchange_rollback_end::
 
 __sdcc_banked_call::
-	push	_P1		; save caller bank state (P1[2:0])
+	push	_g_ite_cur_bank	; save caller bank from IRAM shadow (avoid P1 pin read)
 	xch	a, r0		; save Acc in r0 (register-bank independent)
 	push	acc		; push target LSB
 	mov	a, r1
@@ -66,8 +78,9 @@ __sdcc_banked_call::
 	mov	a, r2		; target bank byte (1=BANK0, 2=BANK1, 3=BANK2)
 	anl	a, #0x07	; isolate IT5570 bank-select bits P1[2:0]
 	push	_IE		; save IE without modifying PSW/CY
-	clr	_EA		; atomic read-modify-write of P1[2:0]
-	anl	_P1, #0xf8	; preserve P1[7:3]
+	clr	_EA		; atomic update of shadow + P1[2:0]
+	mov	_g_ite_cur_bank, a
+	anl	_P1, #0xf8	; RMW P1 output latch: preserve P1[7:3]
 	orl	_P1, a		; select target bank
 	pop	_IE		; restore interrupt enable state
 	xch	a, r0		; restore Acc
@@ -75,11 +88,12 @@ __sdcc_banked_call::
 
 __sdcc_banked_ret::
 	xch	a, r0		; save Acc (e.g. byte 3 of 32-bit return value)
-	pop	acc		; pop saved caller P1 byte
+	pop	acc		; pop saved caller bank byte
 	anl	a, #0x07	; isolate saved P1[2:0]
 	push	_IE		; save IE without modifying PSW/CY
-	clr	_EA		; atomic read-modify-write of P1[2:0]
-	anl	_P1, #0xf8	; preserve P1[7:3]
+	clr	_EA		; atomic update of shadow + P1[2:0]
+	mov	_g_ite_cur_bank, a
+	anl	_P1, #0xf8	; RMW P1 output latch: preserve P1[7:3]
 	orl	_P1, a		; restore caller bank
 	pop	_IE		; restore interrupt enable state
 	xch	a, r0		; restore Acc
@@ -93,8 +107,9 @@ __sdcc_banked_jump::
 	mov	a, r2		; target bank byte (1=BANK0, 2=BANK1, 3=BANK2)
 	anl	a, #0x07	; isolate IT5570 bank-select bits P1[2:0]
 	push	_IE		; save IE without modifying PSW/CY
-	clr	_EA		; atomic read-modify-write of P1[2:0]
-	anl	_P1, #0xf8	; preserve P1[7:3]
+	clr	_EA		; atomic update of shadow + P1[2:0]
+	mov	_g_ite_cur_bank, a
+	anl	_P1, #0xf8	; RMW P1 output latch: preserve P1[7:3]
 	orl	_P1, a		; switch bank without saving return bank
 	pop	_IE		; restore interrupt enable state
 	xch	a, r0		; restore Acc

@@ -124,7 +124,7 @@ void pwm_set_duty_pct(uint8_t channel, uint8_t duty_pct) BANKED
     if (duty_pct == 100U) {
         *dcr = *ctr_reg;
     } else {
-        val = (uint16_t)(((uint16_t)(*ctr_reg) + 1U) * duty_pct) / 100U;
+        val = (uint16_t)(((uint16_t)(*ctr_reg) + 1U) * duty_pct + 50U) / 100U;
         *dcr = (uint8_t)val;
     }
 }

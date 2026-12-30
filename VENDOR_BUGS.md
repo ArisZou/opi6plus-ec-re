@@ -15,6 +15,9 @@ During the 1:1 reverse-engineering audit phase, these behaviors are **preserved 
 - **#2** — `ec_cmd_case_3e10_pd_fw_chunk` (line 523) · TBD · *preserved (1:1)*
   - **Behavior:** `uint8_t i` vs `(uint16_t)g_pd_fw_rx_buf[4] + 5U` wraps if malformed request sends length `251..255`.
   - **Impact:** Potential infinite loop/wrap on malformed PD chunk (normal chunks are smaller).
+- **#37** — `ec_cmd_case_0023_set_fan0_pct` / `ec_cmd_case_0025_set_fan1_pct` / `ec_cmd_case_0026_get_fan1_pct` (and `src/fan_thermal.c` `pwm_set_duty_pct`) · `bank0:daf4`, `bank0:dbcd`, `bank0:dbf9`, `bank2:895b` · *fixed in SDCC port*
+  - **Behavior:** Converts fan duty percentage to/from 8-bit PWM register via truncating float casts (`* 2.55f` and `* 100.0f / 255.0f`), and `pwm_set_duty_pct` uses truncating integer division. Setting fan1 (`0x0025`) to `50%` or `10%` writes `127` / `25`, which `0x0026` reads back as `49%` / `9%` (`fan0` `0x0022` masks the bug by returning cached `g_ec_cmd_fan0_pct`).
+  - **Impact:** Off-by-one (`-1%`) fan1 duty readback in EDK2/OS (which forward raw percentages over `0x0025`/`0x0026`). Fixed in the SDCC port using clamped half-up integer rounding (`+ 50U / 100U` and `+ 127U / 255U`), which round-trips `0..100%` exactly and eliminates float library calls.
 
 ### `src/pmic.c`
 
@@ -30,6 +33,9 @@ During the 1:1 reverse-engineering audit phase, these behaviors are **preserved 
 - **#5** — `wSCM3218_word` · `bank1:bd8e` · *preserved (1:1)*
   - **Behavior:** Computes low byte via `val % 0x00ffU` instead of `val & 0x00ffU`.
   - **Impact:** Off-by-1 per 256 on SCM3218 ALS word writes.
+- **#38** — `bat_poll_status_and_protect` (`FMT_BAT_LOW_ALERT`) · *fixed in SDCC port (`ec_vformat`)*
+  - **Behavior:** Format string `"Send bat less than 5% event to OS.\n"` contains an unescaped `%` followed by space and `e`. Keil C51 `printf` interprets `% e` as the space-sign flag + `%e` scientific float specifier, printing uninitialized vararg garbage (`Send bat less than 5 1.655977e-26vent to OS.`), confirmed in `ec_stock_v1.13_events.log`.
+  - **Impact:** Garbled low-battery UART log line on stock V1.13; SDCC `ec_vformat` preserves literal `%` on non-specifiers.
 
 ### `src/intc_gctrl.c`
 
@@ -166,3 +172,10 @@ During the 1:1 reverse-engineering audit phase, these behaviors are **preserved 
 - **`src/pmic.c:47`:** Stale comment claiming `src/smbus_i2c.c` declares a 3-arg `rRenByte` (fixed at `src/smbus_i2c.c:163`).
 - **`g_adc_chan_desc_tbl[136]` (already fixed in SDCC port):** Stock trailing CODE pointers caused a latent `*(uint16_t __xdata *)0xff63` write; replaced with `s_adc_chan_val[8]`.
 - **`src/adc_sensors.c` — `adc_hw_chip_setup` (`bank2:8033..803e`, fixed in SDCC port):** On `CHIP_ID_HI == 0x85 || 0x82` and `CHIP_VER[3:0] <= 6` (not hit on IT5570E `0x55`), stock loads generic pointer `R3=0x00, R2=0x19, R1=0x32` (Keil IDATA tag `0x00` instead of XDATA `0x01`), OR-ing `0x0e` into IDATA `0x32` instead of `ITE_ADC_CFG32` (`0x1932`). SDCC port writes `ITE_ADC_CFG32 |= 0x0eU` to avoid corrupting SDCC's SSEG stack at IDATA `0x32`.
+- **Stock UART2 `printf` mid-line interleaving / splicing (live observation):** Live stock IT5570E UART captures occasionally showed crisp ASCII mid-line splicing (e.g., `rBatRegrBatReg fail(9)`, `rBATChargin6.713(33.2 C)`), likely from unguarded concurrent/re-entrant `printf` calls in stock firmware (or host/USB-UART RX FIFO drops during burst TX). In the SDCC rewrite, `ec_log_printf` is statically verified non-ISR-reachable via `tools/stack_audit.py`.
+- **Verified 10-Pin `DEBUG` Header Pinout (Orange Pi 6 Plus V1.1, Pin 1 = square pad):**
+  - `Pin 1`: `UART2_TXD` (verified live, 115200 8N1 — BL2/BL31/UEFI/kernel log; UEFI `TerminalDxe` emits ANSI cursor/clear codes, so capture with `picocom --log` and strip ANSI sequences), `Pin 3`: `UART2_RXD`
+  - `Pin 5`, `Pin 6`: `GND`
+  - `Pin 2`: `UART4_TXD`, `Pin 4`: `UART4_RXD` (PM log — silent in retail build)
+  - `Pin 7`: `UART6_TXD`, `Pin 9`: `UART6_RXD` (Post code log — silent in retail build)
+  - `Pin 8`: `UART5_TXD`, `Pin 10`: `UART5_RXD` (SE log — silent in retail build)

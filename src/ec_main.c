@@ -36,6 +36,10 @@ SFR_AT(SFR_WDT_KEY_F7,     0xf7);
 SBIT_AT(SBIT_P1_0,         0x90);
 SBIT_AT(SBIT_P1_1,         0x91);
 SBIT_AT(SBIT_P1_2,         0x92);
+SBIT_AT(SBIT_EA,           0xaf);
+
+/* Bank shadow byte defined in src/ite_bank.asm (DSEG, GSINIT -> 0x01) */
+extern volatile __data uint8_t g_ite_cur_bank;
 
 #define XDATA_BOOT_CLEAR_BASE     0x8000U
 #define XDATA_BOOT_CLEAR_LEN      0x1800U /* 6144 bytes: 0x8000..0x97ff */
@@ -97,9 +101,29 @@ extern void isr_uart0_clear_flags(void) INTERRUPT(4);                 /* common:
 extern void isr_timer2(void) INTERRUPT(5) USING_BANK(2);              /* common:0692 (timers.c) */
 
 /* --------------------------------------------------------------------------
+ * __sdcc_external_startup
+ * Invoked by SDCC CRT0 in GSINIT2 (after SP setup, before XINIT/RAMCLEAR/
+ * XRAMCLEAR). Disables global IRQs, enables IT5570E SMFI/XRAM early config,
+ * and initializes P1[2:0] = 0b001 (BANK0). Returns 0 so SDCC runs normal
+ * XINIT/RAMCLEAR/XRAMCLEAR/GSINIT (which re-initializes g_ite_cur_bank = 1).
+ * -------------------------------------------------------------------------- */
+unsigned char __sdcc_external_startup(void)
+{
+    SBIT_EA = 0;
+    ITE_SMFI_FPCFG = 0x3fU;
+    ITE_SMFI_1005 |= 0x80U;
+    SBIT_P1_0 = 1;
+    SBIT_P1_1 = 0;
+    SBIT_P1_2 = 0;
+    g_ite_cur_bank = 0x01U;
+    return 0U;
+}
+
+/* --------------------------------------------------------------------------
  * early_pin_init_2a0a
  * Original: common:2a0a (10B; also wrapped by common:2988)
- * Initializes early debug/status slot IRAM[0x08] and P1.0..P1.2 outputs.
+ * Initializes early debug/status slot IRAM[0x08], P1.0..P1.2 outputs,
+ * and the ite_bank.asm software bank shadow (also synced on warm boot).
  * -------------------------------------------------------------------------- */
 static void early_pin_init_2a0a(void)
 {
@@ -107,6 +131,7 @@ static void early_pin_init_2a0a(void)
     SBIT_P1_0 = 1;
     SBIT_P1_1 = 0;
     SBIT_P1_2 = 0;
+    g_ite_cur_bank = 0x01U;
 }
 
 /* --------------------------------------------------------------------------

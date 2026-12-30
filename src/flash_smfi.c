@@ -211,6 +211,17 @@ void smfi_tramp_read_256(uint16_t buf_addr, uint8_t a_hi, uint8_t a_mid, uint8_t
  * Original: BANK0::8044 (173 bytes)
  * RAM-resident: writes SPI flash status register with g_smfi_sr_val.
  * -------------------------------------------------------------------------- */
+#ifdef EC_BANKED_BUILD
+/* Align SCAR0-dispatched flash ops to 1 KiB (0x400) boundaries inside BANK2
+ * (flash_smfi.rel is linked first in BANK2 at 0x38000, well below the
+ * 0x3FC00..0x3FFFF / physical 0x1FC00..0x1FFFF EC w_backup erase page). */
+#define SMFI_SCAR0_ALIGN_PAGE(tag) \
+    static void smfi_scar0_align_##tag(void) __naked { __asm__("\t.bndry 0x0400\n"); }
+#else
+#define SMFI_SCAR0_ALIGN_PAGE(tag)
+#endif
+
+SMFI_SCAR0_ALIGN_PAGE(0)
 void smfi_flash_write_status(void)
 {
     SMFI_CMD_BEGIN(g_smfi_cmd_mode);
@@ -343,6 +354,7 @@ void smfi_flash_write_enable(void)
  * RAM-resident: polls WIP clear, sends WRDI, then polls WIP|WEL clear while
  * updating g_flash_dbg_stage (5->6->7->8).
  * -------------------------------------------------------------------------- */
+SMFI_SCAR0_ALIGN_PAGE(1)
 void smfi_flash_write_disable_wait(void)
 {
     SMFI_CMD_BEGIN(g_smfi_cmd_mode);
@@ -450,6 +462,7 @@ void smfi_flash_aai_word_program(void)
  * Original: BANK0::8675 (234 bytes)
  * RAM-resident: SST AAI byte-program (0xaf) loop of 256 bytes.
  * -------------------------------------------------------------------------- */
+SMFI_SCAR0_ALIGN_PAGE(2)
 void smfi_flash_aai_byte_program(void)
 {
     SMFI_CMD_BEGIN(g_smfi_cmd_mode);
@@ -553,6 +566,7 @@ void smfi_ecind_read_buf(uint8_t addr_hi, uint8_t addr_mid, uint8_t addr_lo)
  * Original: BANK0::89f7 (147 bytes, non-contiguous 3 ranges)
  * Internal flash (ECINDAR3=0x4f) WREN + wait for WEL=1/WIP=0.
  * -------------------------------------------------------------------------- */
+SMFI_SCAR0_ALIGN_PAGE(3)
 void smfi_int_flash_write_enable(void)
 {
     SMFI_CMD_BEGIN(SMFI_AR3_INTERNAL);

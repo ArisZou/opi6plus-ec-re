@@ -9,6 +9,7 @@ Hardware bank mapping verified against stock ec_fw.bin (L51_SWITCH @ 0x2a00):
 """
 
 import os
+import re
 import sys
 
 IMAGE_SIZE = 131072  # 4 x 32 KiB
@@ -37,6 +38,29 @@ REQUIRED_LJMP_VECTORS = {
     0x0023: "UART0 (int 4)",
     0x002B: "TIMER2 (int 5)",
 }
+
+# Active 1 KiB internal flash backup page erased via 0xD7 by ec_backup_regs_sync()
+# (physical 0x1FC00..0x1FFFF = BANK2 linear 0x3FC00..0x3FFFF).
+BACKUP_PAGE_START = 0x1FC00
+BACKUP_PAGE_END = 0x20000
+
+SCAR0_REQUIRED_SYMS = (
+    "_smfi_flash_write_status",
+    "_smfi_flash_read_jedec_id",
+    "_smfi_flash_erase_addr",
+    "_smfi_flash_write_enable",
+    "_smfi_flash_write_disable_wait",
+    "_smfi_flash_page_program_256",
+    "_smfi_flash_program_one_byte",
+    "_smfi_flash_aai_word_program",
+    "_smfi_flash_aai_byte_program",
+    "_smfi_flash_fast_read_256",
+    "_smfi_int_flash_write_enable",
+    "_smfi_int_flash_write_disable",
+    "_smfi_int_flash_program_byte",
+    "_smfi_flash_checksum_range",
+    "_smfi_flash_sum_endpoints",
+)
 
 
 def map_linear_addr(addr):
@@ -134,7 +158,59 @@ def parse_ihx(path):
     return image, written, bank_bounds, sub_bounds
 
 
-def validate_image(image, written, bank_bounds, sub_bounds, oracle_path):
+def validate_scar0_and_backup(written, ihx_path, errors):
+    # 4. Reserve 1 KiB internal flash backup page (0x1FC00..0x1FFFF, erased by 0xD7)
+    backup_used = sum(written[BACKUP_PAGE_START:BACKUP_PAGE_END])
+    if backup_used != 0:
+        errors.append(
+            f"Backup flash page 0x{BACKUP_PAGE_START:05X}..0x{BACKUP_PAGE_END-1:05X} "
+            f"(BANK2 0x3FC00..0x3FFFF) is not empty ({backup_used} bytes written)"
+        )
+
+    # 5. Verify all 15 SCAR0-dispatched flash routines stay inside single 1 KiB pages
+    map_path = os.path.splitext(ihx_path)[0] + ".map"
+    if not os.path.isfile(map_path):
+        errors.append(f"Missing linker map {map_path} for SCAR0 alignment check")
+        return
+
+    with open(map_path, "r", encoding="ascii", errors="replace") as f:
+        map_txt = f.read()
+
+    # Collect BANK2 symbol addresses in flash_smfi (sorted) to bound each function
+    sym_addrs = []
+    for m in re.finditer(r"C:\s+([0-9A-Fa-f]{8})\s+(\S+)\s+flash_smfi\b", map_txt):
+        addr = int(m.group(1), 16)
+        if 0x38000 <= addr < 0x40000:
+            sym_addrs.append((addr, m.group(2)))
+    sym_addrs.sort()
+    by_name = {name: (idx, addr) for idx, (addr, name) in enumerate(sym_addrs)}
+
+    for name in SCAR0_REQUIRED_SYMS:
+        if name not in by_name:
+            errors.append(f"SCAR0 symbol {name} not found in {map_path}")
+            continue
+        idx, addr = by_name[name]
+        if not (0x38000 <= addr < 0x3FC00):
+            errors.append(f"SCAR0 symbol {name} @ 0x{addr:05X} outside BANK2 non-backup range 0x38000..0x3FBFF")
+            continue
+        # End is bounded by the next symbol in flash_smfi (skipping 0-byte align labels)
+        nxt_addr = None
+        for j in range(idx + 1, len(sym_addrs)):
+            if sym_addrs[j][0] > addr:
+                nxt_addr = sym_addrs[j][0]
+                break
+        if nxt_addr is None:
+            errors.append(f"SCAR0 symbol {name} @ 0x{addr:05X}: cannot determine end address")
+            continue
+        lo_page = (addr & 0xFFFF) >> 10
+        hi_page = ((nxt_addr - 1) & 0xFFFF) >> 10
+        if lo_page != hi_page:
+            errors.append(
+                f"SCAR0 symbol {name} @ 0x{addr:05X}..0x{nxt_addr-1:05X} crosses 1 KiB page boundary!"
+            )
+
+
+def validate_image(image, written, bank_bounds, sub_bounds, oracle_path, ihx_path):
     errors = []
 
     # 1. Bank bounds checks
@@ -176,6 +252,8 @@ def validate_image(image, written, bank_bounds, sub_bounds, oracle_path):
         if actual_hdr != stock_hdr:
             errors.append(f"ITE mirror signature does not match {oracle_path} @ 0x0040..0x006F")
 
+    validate_scar0_and_backup(written, ihx_path, errors)
+
     if errors:
         for e in errors:
             print(f"ERROR: {e}", file=sys.stderr)
@@ -192,7 +270,7 @@ def main():
     oracle_path = sys.argv[3] if len(sys.argv) == 4 else "ec_fw.bin"
 
     image, written, bank_bounds, sub_bounds = parse_ihx(ihx_path)
-    validate_image(image, written, bank_bounds, sub_bounds, oracle_path)
+    validate_image(image, written, bank_bounds, sub_bounds, oracle_path, ihx_path)
 
     with open(out_path, "wb") as f:
         f.write(image)

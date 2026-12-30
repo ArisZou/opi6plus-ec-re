@@ -2711,6 +2711,7 @@ _EA	= 0xaf
 	.globl _probe_int1_isr
 	.globl _smba_slave_hw_isr
 	.globl __sdcc_banked_ret
+	.globl _g_ite_cur_bank
 	.globl _g_isr_sp_before
 	.globl _g_isr_sp_after
 	.globl _g_isr_p1_after
@@ -2733,12 +2734,14 @@ _probe_int1_isr::
 	mov	a, dpl
 	mov	dptr, #0x1110
 	movx	@dptr, a
-	; Load init_p1 from stack (_bp - 3) into P1
+	; Load init_p1 from stack (_bp - 3) into P1 and sync _g_ite_cur_bank shadow
 	mov	a, _bp
 	add	a, #0xfd
 	mov	r0, a
 	mov	a, @r0
 	mov	_P1, a
+	anl	a, #0x07
+	mov	_g_ite_cur_bank, a
 
 	; Record SP before firing INT1
 	mov	dptr, #_g_isr_sp_before

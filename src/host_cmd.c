@@ -265,7 +265,7 @@ static void ec_cmd_case_0023_set_fan0_pct(void)
 {
     host_cmd_set_resp_len(0U);
     g_ec_cmd_fan0_pct = g_ec_cmd_req_payload[0];
-    ITE_PWM_DCR0 = (uint8_t)((float)g_ec_cmd_fan0_pct * 2.55f);
+    ITE_PWM_DCR0 = (g_ec_cmd_fan0_pct >= 100U) ? 255U : (uint8_t)(((uint16_t)g_ec_cmd_fan0_pct * 255U + 50U) / 100U);
 }
 
 /* Case 0x0025 — Original: BANK0::dbcd (44 bytes) */
@@ -275,7 +275,7 @@ static void ec_cmd_case_0025_set_fan1_pct(void)
 
     host_cmd_set_resp_len(0U);
     pct = (int16_t)(((uint16_t)g_ec_cmd_req_payload[0] << 8) | g_ec_cmd_req_payload[1]);
-    fan_set_pwm_duty((uint8_t)((float)pct * 2.55f));
+    fan_set_pwm_duty((pct <= 0) ? 0U : (pct >= 100) ? 255U : (uint8_t)(((uint16_t)pct * 255U + 50U) / 100U));
     g_fan_pid_enable = 0U;
 }
 
@@ -285,7 +285,7 @@ static void ec_cmd_case_0026_get_fan1_pct(void)
     uint8_t pct;
 
     host_cmd_set_resp_len(2U);
-    pct = (uint8_t)(((float)fan_get_pwm_duty() * 100.0f) / 255.0f);
+    pct = (uint8_t)(((uint16_t)fan_get_pwm_duty() * 100U + 127U) / 255U);
     g_ec_cmd_fan1_pct = (uint16_t)pct;
     g_ec_cmd_resp_payload[0] = (uint8_t)(g_ec_cmd_fan1_pct >> 8);
     g_ec_cmd_resp_payload[1] = (uint8_t)(g_ec_cmd_fan1_pct & 0xffU);
