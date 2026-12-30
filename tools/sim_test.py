@@ -8346,6 +8346,7 @@ static __xdata uint8_t m_mode_flag_last;
 static __xdata uint8_t m_dispatch_cnt;
 static __xdata uint8_t m_dispatch_last_op;
 static __xdata uint8_t m_dispatch_flhctrl3;
+static __xdata uint8_t m_dispatch_gpdrj;
 static __xdata uint8_t m_mock_jedec[3];
 
 void disable_global_irqs(void) { m_irq_dis_cnt++; }
@@ -8370,6 +8371,7 @@ void smfi_rom_op_dispatch(uint8_t op)
     m_dispatch_cnt++;
     m_dispatch_last_op = op;
     m_dispatch_flhctrl3 = ITE_SMFI_FLHCTRL3;
+    m_dispatch_gpdrj = ITE_GPIO_GPDRJ;
     if (op == (uint8_t)SPI_OP_READ_JEDEC_ID) {
         g_smfi_flash_id[0] = m_mock_jedec[0];
         g_smfi_flash_id[1] = m_mock_jedec[1];
@@ -8387,6 +8389,7 @@ static void reset_mocks(void)
     m_dispatch_cnt = 0U;
     m_dispatch_last_op = 0xffU;
     m_dispatch_flhctrl3 = 0xffU;
+    m_dispatch_gpdrj = 0xffU;
 }
 
 void main(void)
@@ -8407,17 +8410,19 @@ void main(void)
     crc = spi_recovery_crc16_update(0xffffU, 0x00U);
     sim_record(crc == 0xe1f0U, "CRC-16/CCITT-FALSE(0x00) == 0xE1F0");
 
-    /* 2. S0 lockout: rejects with NAK 0x15 0x04 without touching SPI bus */
+    /* 2. S0 lockout: rejects with NAK 0x15 0x04 without touching SPI bus/mux */
     reset_mocks();
     ITE_SMFI_FLHCTRL3 = 0x01U;
+    ITE_GPIO_GPDRJ = 0x24U;
     ITE_UART2_LSR = 0x60U;
     g_sys_power_state = PWR_STATE_S0;
     ITE_GPIO_GPDRH = 0x01U;
     ITE_GPIO_GPDRB = 0x20U;
     spi_recovery_enter();
     sim_record((m_tx_len == 2U) && (m_tx_buf[0] == 0x15U) && (m_tx_buf[1] == 0x04U) &&
-               (ITE_SMFI_FLHCTRL3 == 0x01U) && (m_dispatch_cnt == 0U) && (m_irq_dis_cnt == 0U),
-               "S0 lockout: sends NAK 15 04 and leaves FLHCTRL3/SPI/IRQs untouched");
+               (ITE_SMFI_FLHCTRL3 == 0x01U) && (ITE_GPIO_GPDRJ == 0x24U) &&
+               (m_dispatch_cnt == 0U) && (m_irq_dis_cnt == 0U),
+               "S0 lockout: sends NAK 15 04 and leaves FLHCTRL3/GPDRJ/SPI/IRQs untouched");
 
     /* 3. STR (S3) lockout */
     reset_mocks();
@@ -8446,11 +8451,12 @@ void main(void)
                (m_dispatch_cnt == 0U),
                "G3PP + SOC_SLP5=0 lockout: sends NAK 15 04");
 
-    /* 5. G3PP + SLP3=1 + SLP5=1 + JEDEC mismatch -> clears FLHCTRL3.0, checks ID, restores & NAK 15 05 */
+    /* 5. G3PP + SLP3=1 + SLP5=1 + JEDEC mismatch -> clears GPDRJ.5 & FLHCTRL3.0, checks ID, restores & NAK 15 05 */
     reset_mocks();
     g_sys_power_state = PWR_STATE_G3PP;
     ITE_GPIO_GPDRH = 0x01U;
     ITE_GPIO_GPDRB = 0x20U;
+    ITE_GPIO_GPDRJ = 0x24U; /* bit 5 = 1 (SoC mux), bit 2 = 1 (preserved) */
     ITE_SMFI_FLHCTRL3 = 0x05U;
     ITE_UART2_FCR = 0x00U;
     ITE_UART2_LSR = 0x60U;
@@ -8462,10 +8468,12 @@ void main(void)
                (m_mode_flag_cnt == 1U) && (m_mode_flag_last == 1U) &&
                (m_dispatch_cnt == 1U) && (m_dispatch_last_op == (uint8_t)SPI_OP_READ_JEDEC_ID) &&
                ((m_dispatch_flhctrl3 & 0x01U) == 0U) &&
+               ((m_dispatch_gpdrj & 0x20U) == 0U) &&
                (ITE_UART2_FCR == 0xc7U) &&
                (ITE_SMFI_FLHCTRL3 == 0x05U) &&
+               (ITE_GPIO_GPDRJ == 0x24U) &&
                (m_tx_len == 2U) && (m_tx_buf[0] == 0x15U) && (m_tx_buf[1] == 0x05U),
-               "JEDEC mismatch: clears FLHCTRL3.0, flushes FIFO, selects ext mode, restores FLHCTRL3, NAK 15 05, re-enables EA");
+               "JEDEC mismatch: clears GPDRJ.5 & FLHCTRL3.0, flushes FIFO, selects ext mode, restores mux/bus, NAK 15 05, re-enables EA");
 
     sim_done();
 }
@@ -8557,8 +8565,8 @@ def test_tables_stubs_init_oracle() -> Tuple[bool, int, int, List[str]]:
             stubs_ok = False
     rec(stubs_ok, f"All {len(stubs)} ec_stubs.c hooks are 1-byte RET (0x22) in COMMON & stock ec_fw.bin")
 
-    # 3. Verify ec_globals.c placement (DSEG < __start__stack, XSEG/XISEG in 0x0200..0x0FFF)
-    #    and zero XDATA_REG/ARR overlap with XSEG (0x0200..0x0FFF) or MMIO (0x1000..0x2FFF)
+    # 3. Verify ec_globals.c placement (DSEG < __start__stack, XSEG in 0x8A00..0x8DFF, XISEG/XINIT == 0)
+    #    and zero XDATA_REG/ARR overlap with XSEG (0x8A00..0x8DFF) or MMIO (0x1000..0x2FFF)
     gc_src = (ROOT_DIR / "src" / "ec_globals.c").read_text(encoding="utf-8")
     map_txt = FW_MAP.read_text(encoding="utf-8", errors="replace")
     xdata_syms_map = {
@@ -8572,18 +8580,18 @@ def test_tables_stubs_init_oracle() -> Tuple[bool, int, int, List[str]]:
         0x08 <= syms.get(f"_{n}", 0xFF) < stack_start for n in data_syms
     )
     xdata_ok = (len(xdata_syms) == 59) and all(
-        0x0200 <= xdata_syms_map.get(f"_{n}", 0) <= 0x0FFF for n in xdata_syms
+        0x8A00 <= xdata_syms_map.get(f"_{n}", 0) <= 0x8DFF for n in xdata_syms
     )
     rec(data_ok and xdata_ok,
-        f"ec_globals.c placement: {len(data_syms)} __data < SSEG(0x{stack_start:02x}), {len(xdata_syms)} __xdata in XSEG")
+        f"ec_globals.c placement: {len(data_syms)} __data < SSEG(0x{stack_start:02x}), {len(xdata_syms)} __xdata in XSEG(0x8A00..0x8DFF)")
 
     gh_src = (ROOT_DIR / "include" / "ec_globals.h").read_text(encoding="utf-8")
     no_xseg_mmio_hit = True
     for m in re.finditer(r"#define\s+\w+\s+XDATA_(?:REG|ARR)\([^,]+,\s*(0x[0-9a-fA-F]+)\)", gh_src):
         addr = int(m.group(1), 16)
-        if 0x0200 <= addr <= 0x2FFF:
+        if (0x1000 <= addr <= 0x2FFF) or (0x8A00 <= addr <= 0x8DFF):
             no_xseg_mmio_hit = False
-    rec(no_xseg_mmio_hit, "Zero include/ec_globals.h XDATA macros overlap XSEG (0x0200..0x0FFF) or MMIO (0x1000..0x2FFF)")
+    rec(no_xseg_mmio_hit, "Zero include/ec_globals.h XDATA macros overlap XSEG (0x8A00..0x8DFF) or MMIO (0x1000..0x2FFF)")
 
     # 4. Verify include/c_initseg.h matches stock ?C_INITSEG (0x0736..0x09e0, 81 entries, 683B)
     pos = 0x0736

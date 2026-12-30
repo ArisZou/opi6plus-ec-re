@@ -399,8 +399,10 @@ void ec_warm_boot_entry(void)
  * ec_main_entry
  * Original: common:0070 (Ranges 1 & 2: 0070..00e4, 00ed..0131 -> ec_warm_boot_entry)
  * Full reset startup, XDATA default init, then enters ec_warm_boot_entry().
- * Note: SDCC crt0 initializes SP, DSEG, BSEG, and XSEG (0x0200..0x0FFF)
- * before main(), so we never wipe IRAM or overwrite SP.
+ * Note: SDCC crt0 initializes SP, DSEG, BSEG, and XSEG (0x8A00..0x8DFF,
+ * XISEG == 0 B) before main(), so we never wipe IRAM or overwrite SP.
+ * The 0x8000..0x97FF zero loop below re-zeroes XSEG cleanly (no non-zero
+ * XSEG state exists before this loop) and is bypassed on warm boot.
  * -------------------------------------------------------------------------- */
 void ec_main_entry(void)
 {

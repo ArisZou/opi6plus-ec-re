@@ -31,12 +31,14 @@ LINK_ORDER := $(BUILD_DIR)/ec_main.rel \
 	$(ASM_OBJ)
 
 # Linker flags:
-#   - XRAM at 0x0200..0x0FFF (avoids 0x0000..0x01FF, MMIO 0x1000..0x2FFF, 0x8000..0x97FF)
+#   - XRAM at 0x8A00..0x8DFF (1 KiB stock-verified unused window inside the
+#     6 KiB 0x8000..0x97FF IT5570E SRAM; avoids unverified 0x0200..0x0FFF /
+#     SCAR0, MMIO 0x1000..0x2FFF, g_pd_fw_rx_buf 0x8900, and g_pd_tx_buf 0x8E00)
 #   - HOME stays at 0x0000 (__interrupt_vect only, 0x0000..0x002D)
 #   - ITEHDR is ABS at 0x0040..0x006F (from src/ite_bank.asm)
-#   - GSINIT0..XINIT start at 0x0070; BANK0/1/2 map to P1[2:0] = 1/2/3
+#   - GSINIT0..GSFINAL start after HOME/ITEHDR; BANK0/1/2 map to P1[2:0] = 1/2/3
 SDCC_LDFLAGS ?= -mmcs51 --model-large --stack-auto \
-	--xram-loc 0x0200 --xram-size 0x0e00 \
+	--xram-loc 0x8a00 --xram-size 0x0400 \
 	-Wl-r \
 	-Wl-bGSINIT0=0x0070 \
 	-Wl-bBANK0=0x18000 \

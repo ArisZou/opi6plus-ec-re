@@ -74,7 +74,7 @@ extern void fan_control_tick(void) BANKED;
 extern void fan_rpm_poll_tick(void) BANKED;
 extern void led_blink_update(void);
 
-static __xdata uint8_t s_tick_minute_cnt = 0U; /* was IRAM 0x47 */
+static __xdata uint8_t s_tick_minute_cnt; /* was IRAM 0x47 */
 
 /* ==========================================================================
  * Lean non-recursive custom formatter (replaces SDCC vsprintf / __print_format)

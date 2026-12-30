@@ -48,6 +48,67 @@ _EA	= 0xaf
 _g_ite_cur_bank::
 	.ds 1
 
+;--------------------------------------------------------------------------
+; IT5570E-safe CRT0 overrides (linked before mcs51.lib):
+;   - __mcs51_genXINIT    : pure DPTR-only CODE->XDATA copy (zero P2 /
+;                           MOVX @R0/@R1). Skipped immediately when XINIT==0
+;                           (enforced for main firmware by tools/ihx2ecbin.py),
+;                           while still supporting standalone unit harnesses.
+;   - __mcs51_genRAMCLEAR : zeroes 8051 IRAM 0xFF..0x01 (leaves R0=0).
+;   - __mcs51_genXRAMCLEAR: DPTR-only XSEG zero loop (no PSEG / P2 / @Ri).
+;--------------------------------------------------------------------------
+	.area GSINIT3 (CODE)
+	.globl __mcs51_genXINIT
+__mcs51_genXINIT::
+	mov	r1, #l_XINIT
+	mov	a, r1
+	orl	a, #(l_XINIT >> 8)
+	jz	00003$
+	mov	r2, #((l_XINIT + 255) >> 8)
+	mov	r3, #s_XINIT
+	mov	r4, #(s_XINIT >> 8)
+	mov	r5, #s_XISEG
+	mov	r6, #(s_XISEG >> 8)
+00001$:	mov	dpl, r3
+	mov	dph, r4
+	clr	a
+	movc	a, @a+dptr
+	inc	dptr
+	mov	r3, dpl
+	mov	r4, dph
+	mov	dpl, r5
+	mov	dph, r6
+	movx	@dptr, a
+	inc	dptr
+	mov	r5, dpl
+	mov	r6, dph
+	djnz	r1, 00001$
+	djnz	r2, 00001$
+00003$:
+
+	.area GSINIT4 (CODE)
+	.globl __mcs51_genRAMCLEAR
+	.globl __mcs51_genXRAMCLEAR
+__mcs51_genRAMCLEAR::
+	clr	a
+	mov	r0, #0xff
+00004$:	mov	@r0, a
+	djnz	r0, 00004$
+
+__mcs51_genXRAMCLEAR::
+	mov	r0, #l_XSEG
+	mov	a, r0
+	orl	a, #(l_XSEG >> 8)
+	jz	00008$
+	mov	r1, #((l_XSEG + 255) >> 8)
+	mov	dptr, #s_XSEG
+	clr	a
+00007$:	movx	@dptr, a
+	inc	dptr
+	djnz	r0, 00007$
+	djnz	r1, 00007$
+00008$:
+
 	.area GSINIT (CODE)
 	mov	_g_ite_cur_bank, #0x01
 

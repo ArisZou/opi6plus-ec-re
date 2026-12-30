@@ -1,5 +1,5 @@
 /*
- * spi_recovery.c - Minimal UART2-to-SPI BIOS recovery mode (v1, 115200 8N1)
+ * spi_recovery.c - Minimal UART2-to-SPI BIOS recovery mode (v1, 460800 8N1)
  *
  * Placed in COMMON (unbanked) so BANK2 (flash_smfi.c) is untouched.
  * Reuses g_flash_page_buf (XDATA 0x8200, 256 B) and static __xdata locals
@@ -84,6 +84,8 @@ static __xdata uint8_t  s_info_buf[5];
 static __xdata uint32_t s_csum_addr;
 static __xdata uint32_t s_csum_rem;
 static __xdata uint16_t s_csum_acc;
+static __xdata uint8_t  s_saved_flhctrl3;
+static __xdata uint8_t  s_saved_gpdrj;
 
 /* --------------------------------------------------------------------------
  * spi_recovery_crc16_update
@@ -164,8 +166,14 @@ static void spi_recovery_send_ack_data(__xdata const uint8_t *buf, uint16_t len)
 
 static uint8_t spi_recovery_rx_byte(void)
 {
-    static __xdata uint8_t  outer;
-    static __xdata uint16_t inner;
+    uint8_t  outer;
+    uint16_t inner;
+
+    /* Fast path: drain ready RX FIFO byte immediately (460800 baud = 21.7 us/byte) */
+    if ((ITE_UART2_LSR & UART2_LSR_DR) != 0U) {
+        s_rx_byte = ITE_UART2_RBR;
+        return 1U;
+    }
 
     for (outer = 0U; outer < RX_TIMEOUT_OUTER; outer++) {
         spi_recovery_kick_wdt();
@@ -366,18 +374,25 @@ static void spi_recovery_handle_checksum(void)
 
 static void spi_recovery_handle_exit_reset(void)
 {
+    static __xdata uint16_t drain;
+
     if (s_len != 0U) {
         spi_recovery_send_nak(SPI_REC_ERR_BAD_CMD);
         return;
     }
 
     ITE_SMFI_FLHCTRL3 |= 0x01U;
+    ITE_GPIO_GPDRJ    |= 0x20U; /* release external SPI mux back to SoC */
     uart2_tx_byte(SPI_REC_ACK);
-    while ((ITE_UART2_LSR & UART2_LSR_TEMT) == 0U) {
-        /* wait for ACK byte to shift out completely */
+    for (drain = 0U; drain < TX_DRAIN_LIMIT; drain++) {
+        if ((ITE_UART2_LSR & UART2_LSR_TEMT) != 0U) {
+            break;
+        }
     }
-    ITE_ETWD_ETWCFG  = 0x20U;
-    ITE_ETWD_EWDKEYR = 0xffU;
+    ITE_ETWD_ETWCTRL &= (uint8_t)~0x20U; /* ensure EWDSCEN does not stall WDT */
+    ITE_ETWD_ETWCFG   = 0x20U;
+    ITE_ETWD_EWDCNTLR = 0x01U;
+    ITE_ETWD_EWDKEYR  = 0x5aU;
     for (;;) {
         /* wait for clean EC watchdog reset */
     }
@@ -406,10 +421,14 @@ void spi_recovery_enter(void)
         }
     }
 
-    /* 2. Disable IRQs, claim external SPI bus, flush UART2 FIFO, verify JEDEC */
+    /* 2. Disable IRQs, claim external SPI mux (GPDRJ.5=0) & bus (FLHCTRL3.0=0), verify JEDEC */
     disable_global_irqs();
     spi_recovery_kick_wdt();
-    ITE_SMFI_FLHCTRL3 &= (uint8_t)~0x01U;
+    s_saved_gpdrj    = ITE_GPIO_GPDRJ;
+    s_saved_flhctrl3 = ITE_SMFI_FLHCTRL3;
+    ITE_GPIO_GPDRJ    = (uint8_t)(s_saved_gpdrj & 0xdfU);
+    NOP();
+    ITE_SMFI_FLHCTRL3 = (uint8_t)(s_saved_flhctrl3 & 0xfeU);
     ITE_UART2_FCR = UART2_FCR_RESET;
 
     smfi_set_mode_flag(1U);
@@ -418,7 +437,8 @@ void spi_recovery_enter(void)
     if ((g_smfi_flash_id[0] != SPI_REC_JEDEC_MFR) ||
         (g_smfi_flash_id[1] != SPI_REC_JEDEC_TYPE) ||
         (g_smfi_flash_id[2] != SPI_REC_JEDEC_CAP)) {
-        ITE_SMFI_FLHCTRL3 |= 0x01U;
+        ITE_SMFI_FLHCTRL3 = s_saved_flhctrl3;
+        ITE_GPIO_GPDRJ    = (uint8_t)((ITE_GPIO_GPDRJ & 0xdfU) | (s_saved_gpdrj & 0x20U));
         spi_recovery_send_nak(SPI_REC_ERR_JEDEC);
         enable_global_irqs();
         return;
@@ -461,16 +481,11 @@ void spi_recovery_enter(void)
             continue;
         }
 
-        s_crc = 0xffffU;
-        s_crc = spi_recovery_crc16_update(s_crc, s_cmd);
-        s_crc = spi_recovery_crc16_update(s_crc, len_hi);
-        s_crc = spi_recovery_crc16_update(s_crc, len_lo);
-
+        /* Drain payload + CRC first without inline CRC math to avoid 460800-baud RX FIFO overrun */
         for (i = 0U; i < s_len; i++) {
             if (spi_recovery_rx_byte() == 0U) {
                 break;
             }
-            s_crc = spi_recovery_crc16_update(s_crc, s_rx_byte);
             if (s_cmd == SPI_REC_CMD_WRITE_PAGE) {
                 if (i < 3U) {
                     s_arg[i] = s_rx_byte;
@@ -479,6 +494,8 @@ void spi_recovery_enter(void)
                 }
             } else if (i < 6U) {
                 s_arg[i] = s_rx_byte;
+            } else {
+                g_flash_page_buf[i - 6U] = s_rx_byte;
             }
         }
         if (i < s_len) {
@@ -497,6 +514,23 @@ void spi_recovery_enter(void)
             continue;
         }
         s_rx_crc |= (uint16_t)s_rx_byte;
+
+        /* Compute CRC-16 offline while stop-and-wait host waits for ACK/NAK */
+        s_crc = 0xffffU;
+        s_crc = spi_recovery_crc16_update(s_crc, s_cmd);
+        s_crc = spi_recovery_crc16_update(s_crc, len_hi);
+        s_crc = spi_recovery_crc16_update(s_crc, len_lo);
+        for (i = 0U; i < s_len; i++) {
+            uint8_t b;
+            if (s_cmd == SPI_REC_CMD_WRITE_PAGE) {
+                b = (i < 3U) ? s_arg[i] : g_flash_page_buf[i - 3U];
+            } else if (i < 6U) {
+                b = s_arg[i];
+            } else {
+                b = g_flash_page_buf[i - 6U];
+            }
+            s_crc = spi_recovery_crc16_update(s_crc, b);
+        }
 
         if (s_rx_crc != s_crc) {
             spi_recovery_send_nak(SPI_REC_ERR_BAD_CRC);

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """UART2-to-SPI BIOS recovery client for Orange Pi 6 Plus EC (IT5570E).
 
-Talks to the EC's v1 Stop-and-Wait SPI recovery mode (115200 8N1) to inspect,
+Talks to the EC's v1 Stop-and-Wait SPI recovery mode (460800 8N1) to inspect,
 erase, program, and verify the external 8 MiB Winbond W25Q64.W (EF 60 17).
 """
 
@@ -78,7 +78,7 @@ def pack_u24(val: int) -> bytes:
 
 
 class EcSpiRecoveryClient:
-    def __init__(self, port: str, baud: int = 115200, timeout: float = 2.0):
+    def __init__(self, port: str, baud: int = 460800, timeout: float = 2.0):
         if serial is None:
             raise RuntimeError("pyserial is required (pip install pyserial)")
         self.ser = serial.Serial(port=port, baudrate=baud, timeout=timeout)
@@ -332,10 +332,10 @@ def do_verify(client: EcSpiRecoveryClient, path: str, offset: int,
 
 def main() -> int:
     ap = argparse.ArgumentParser(
-        description="Orange Pi 6 Plus EC UART2-to-SPI BIOS recovery tool (v1, 115200 8N1)"
+        description="Orange Pi 6 Plus EC UART2-to-SPI BIOS recovery tool (v1, 460800 8N1)"
     )
     ap.add_argument("-p", "--port", required=True, help="UART2 serial port (e.g. /dev/ttyUSB0)")
-    ap.add_argument("-b", "--baud", type=int, default=115200, help="Baud rate (default: 115200)")
+    ap.add_argument("-b", "--baud", type=int, default=460800, help="Baud rate (default: 460800)")
     ap.add_argument("--no-enter", action="store_true",
                     help="Skip sending 'E\\x00\\xf0SPIR\\x00C' entry magic (already in recovery)")
     ap.add_argument("--info", action="store_true", help="Query flash JEDEC ID, proto rev, SR1")

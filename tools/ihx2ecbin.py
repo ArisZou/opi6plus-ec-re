@@ -158,7 +158,28 @@ def parse_ihx(path):
     return image, written, bank_bounds, sub_bounds
 
 
-def validate_scar0_and_backup(written, ihx_path, errors):
+# Standard 8051 instruction lengths (0x00..0xFF) for exact CRT0 opcode scanning
+INSN_LEN_8051 = (
+    1, 2, 3, 1, 1, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,  # 00..0F
+    3, 2, 3, 1, 1, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,  # 10..1F
+    3, 2, 1, 1, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,  # 20..2F
+    3, 2, 1, 1, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,  # 30..3F
+    2, 2, 2, 3, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,  # 40..4F
+    2, 2, 2, 3, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,  # 50..5F
+    2, 2, 2, 3, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,  # 60..6F
+    2, 2, 2, 1, 2, 3, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,  # 70..7F
+    2, 2, 2, 1, 1, 3, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,  # 80..8F
+    3, 2, 2, 1, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,  # 90..9F
+    2, 2, 2, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,  # A0..AF
+    2, 2, 2, 1, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3,  # B0..BF
+    2, 2, 2, 1, 1, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,  # C0..CF
+    2, 2, 2, 1, 1, 3, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2,  # D0..DF
+    1, 2, 1, 1, 1, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,  # E0..EF
+    1, 2, 1, 1, 1, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,  # F0..FF
+)
+
+
+def validate_scar0_and_backup(image, written, ihx_path, errors):
     # 4. Reserve 1 KiB internal flash backup page (0x1FC00..0x1FFFF, erased by 0xD7)
     backup_used = sum(written[BACKUP_PAGE_START:BACKUP_PAGE_END])
     if backup_used != 0:
@@ -209,6 +230,29 @@ def validate_scar0_and_backup(written, ihx_path, errors):
                 f"SCAR0 symbol {name} @ 0x{addr:05X}..0x{nxt_addr-1:05X} crosses 1 KiB page boundary!"
             )
 
+    # 6. Verify XISEG == 0, XINIT == 0, PSEG == 0 and CRT0 has zero P2 / MOVX @Ri ops
+    area_info = {}
+    for m in re.finditer(r"^([A-Z0-9_]+)\s+([0-9A-Fa-f]{8})\s+([0-9A-Fa-f]{8})\s*=", map_txt, re.M):
+        area_info[m.group(1)] = (int(m.group(2), 16), int(m.group(3), 16))
+    for zero_area in ("XISEG", "XINIT", "PSEG"):
+        _, sz = area_info.get(zero_area, (0, 0))
+        if sz != 0:
+            errors.append(
+                f"Area {zero_area} must be 0 bytes (got {sz} B); remove explicit __xdata/=0 initializers!"
+            )
+    if "GSINIT0" in area_info and "GSFINAL" in area_info:
+        gs_start = area_info["GSINIT0"][0]
+        gs_end = area_info["GSFINAL"][0] + area_info["GSFINAL"][1]
+        pc = gs_start
+        while pc < gs_end:
+            op = image[pc]
+            ilen = INSN_LEN_8051[op]
+            if op in (0xE2, 0xE3, 0xF2, 0xF3):
+                errors.append(f"CRT0 @ 0x{pc:04X}: forbidden MOVX @R0/@R1 opcode 0x{op:02X}")
+            elif op in (0x05, 0x75, 0xF5) and pc + 1 < gs_end and image[pc + 1] == 0xA0:
+                errors.append(f"CRT0 @ 0x{pc:04X}: forbidden P2 (0xA0) write opcode 0x{op:02X} 0xA0")
+            pc += ilen
+
 
 def validate_image(image, written, bank_bounds, sub_bounds, oracle_path, ihx_path):
     errors = []
@@ -252,7 +296,7 @@ def validate_image(image, written, bank_bounds, sub_bounds, oracle_path, ihx_pat
         if actual_hdr != stock_hdr:
             errors.append(f"ITE mirror signature does not match {oracle_path} @ 0x0040..0x006F")
 
-    validate_scar0_and_backup(written, ihx_path, errors)
+    validate_scar0_and_backup(image, written, ihx_path, errors)
 
     if errors:
         for e in errors:
