@@ -83,6 +83,7 @@ extern uint8_t kbs_read_key_code_9f12(void);
 extern void kbs_log_key_event(void);
 extern void smfi_set_mode_flag(uint8_t mode) BANKED;
 extern void spi_rom_call_tramp(uint8_t op);
+extern void spi_recovery_enter(void);
 
 /* --- Shared response buffer & sanity GPIO helpers --- */
 #define g_ec_cmd_resp_hdr_buf     XDATA_ARR(uint8_t, 0x9307)
@@ -896,6 +897,16 @@ void sanity_cmd_handler(void) BANKED
     case 0x31U:
     case 0x88U:
         sanity_dispatch_case(g_sanity_cmd_buf[1], g_sanity_cmd_buf[0]);
+        break;
+    case 0xf0U:
+        if ((g_sanity_cmd_buf[0] == 0x00U) &&
+            (g_sanity_cmd_buf[2] == 'S') &&
+            (g_sanity_cmd_buf[3] == 'P') &&
+            (g_sanity_cmd_buf[4] == 'I') &&
+            (g_sanity_cmd_buf[5] == 'R') &&
+            (g_sanity_cmd_buf[6] == 0x00U)) {
+            spi_recovery_enter();
+        }
         break;
     default:
         sanity_cmd_dump_gpio_port();

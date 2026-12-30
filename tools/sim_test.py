@@ -4322,6 +4322,7 @@ static __xdata uint8_t  m_pmc2_hook_cnt;
 static __xdata uint8_t  m_kbs_log_cnt;
 static __xdata uint8_t  m_kbs_seen_rc;
 static __xdata uint8_t  m_kbs_seen_type;
+static __xdata uint8_t  m_spi_rec_cnt;
 
 /* Log capture buffers */
 static __xdata uint8_t  m_rpm_log_cnt;
@@ -4434,6 +4435,7 @@ void kbs_log_key_event(void)
 }
 void smfi_set_mode_flag(uint8_t mode) { (void)mode; }
 void spi_rom_call_tramp(uint8_t op) { (void)op; }
+void spi_recovery_enter(void) { m_spi_rec_cnt++; }
 
 static void send_host_frame(uint16_t cmd_id, const uint8_t *payload, uint8_t plen, uint8_t corrupt_csum)
 {
@@ -4724,6 +4726,29 @@ void main(void)
     sim_record((ITE_GPIO_GPDRB == 0x00U) && (m_gpcr_log_cnt == 2U) &&
                (m_gpcr_lvl[0] == 0U) && (m_gpcr_lvl[1] == 0U),
                "sanity_cmd_dump_gpio_port(dir=0) clears GPDRB & logs val=0");
+
+    /* 10b. sanity_cmd_handler opcode 0xF0 + "SPIR" magic gate */
+    m_spi_rec_cnt = 0U;
+    m_gpcr_log_cnt = 0U;
+    g_sanity_cmd_buf[0] = 0x00U; g_sanity_cmd_buf[1] = 0xf0U;
+    g_sanity_cmd_buf[2] = 'S';   g_sanity_cmd_buf[3] = 'P';
+    g_sanity_cmd_buf[4] = 'I';   g_sanity_cmd_buf[5] = 'X';
+    g_sanity_cmd_buf[6] = 0x00U;
+    sanity_cmd_handler();
+    sim_record((m_spi_rec_cnt == 0U) && (m_gpcr_log_cnt == 0U),
+               "sanity 0xF0 rejects wrong magic 'SPIX' without GPIO dump");
+
+    g_sanity_cmd_buf[0] = 0x01U; g_sanity_cmd_buf[5] = 'R';
+    sanity_cmd_handler();
+    g_sanity_cmd_buf[0] = 0x00U; g_sanity_cmd_buf[6] = 0x01U;
+    sanity_cmd_handler();
+    sim_record(m_spi_rec_cnt == 0U,
+               "sanity 0xF0 rejects non-zero pad bytes [0] or [6]");
+
+    g_sanity_cmd_buf[0] = 0x00U; g_sanity_cmd_buf[6] = 0x00U;
+    sanity_cmd_handler();
+    sim_record(m_spi_rec_cnt == 1U,
+               "sanity 0xF0 accepts exact 'E'|00|F0|'S''P''I''R'|00|'C' magic");
 
     /* 11. PMC2 ISR W1C & KBS commit event-type staging */
     ITE_PMC_PM2STS = 0x02U;
@@ -8299,6 +8324,154 @@ void main(void)
 """
 
 
+# ---------------------------------------------------------------------------
+# Unit Test Suite 18: spi_recovery.c (CRC-16, S0/SLP lockout & JEDEC gate)
+# ---------------------------------------------------------------------------
+
+TEST_SPI_RECOVERY_C = r"""
+#include "sdcc_compat.h"
+#include "it5570_mmio.h"
+#include "ec_globals.h"
+#include "sim_harness.h"
+
+extern uint16_t spi_recovery_crc16_update(uint16_t crc, uint8_t byte_val);
+extern void spi_recovery_enter(void);
+
+static __xdata uint8_t m_tx_buf[16];
+static __xdata uint8_t m_tx_len;
+static __xdata uint8_t m_irq_dis_cnt;
+static __xdata uint8_t m_irq_en_cnt;
+static __xdata uint8_t m_mode_flag_cnt;
+static __xdata uint8_t m_mode_flag_last;
+static __xdata uint8_t m_dispatch_cnt;
+static __xdata uint8_t m_dispatch_last_op;
+static __xdata uint8_t m_dispatch_flhctrl3;
+static __xdata uint8_t m_mock_jedec[3];
+
+void disable_global_irqs(void) { m_irq_dis_cnt++; }
+void enable_global_irqs(void)  { m_irq_en_cnt++; }
+
+void uart2_tx_byte(uint8_t ch)
+{
+    if (m_tx_len < 16U) {
+        m_tx_buf[m_tx_len++] = ch;
+    }
+}
+
+void smfi_set_mode_flag(uint8_t mode)
+{
+    m_mode_flag_cnt++;
+    m_mode_flag_last = mode;
+    g_smfi_cmd_mode = (mode == 0U) ? 0x4fU : 0x0fU;
+}
+
+void smfi_rom_op_dispatch(uint8_t op)
+{
+    m_dispatch_cnt++;
+    m_dispatch_last_op = op;
+    m_dispatch_flhctrl3 = ITE_SMFI_FLHCTRL3;
+    if (op == (uint8_t)SPI_OP_READ_JEDEC_ID) {
+        g_smfi_flash_id[0] = m_mock_jedec[0];
+        g_smfi_flash_id[1] = m_mock_jedec[1];
+        g_smfi_flash_id[2] = m_mock_jedec[2];
+    }
+}
+
+static void reset_mocks(void)
+{
+    m_tx_len = 0U;
+    m_irq_dis_cnt = 0U;
+    m_irq_en_cnt = 0U;
+    m_mode_flag_cnt = 0U;
+    m_mode_flag_last = 0xffU;
+    m_dispatch_cnt = 0U;
+    m_dispatch_last_op = 0xffU;
+    m_dispatch_flhctrl3 = 0xffU;
+}
+
+void main(void)
+{
+    static const __code uint8_t vec_123456789[9] = {
+        '1', '2', '3', '4', '5', '6', '7', '8', '9'
+    };
+    uint16_t crc;
+    uint8_t i;
+
+    /* 1. CRC-16/CCITT-FALSE (poly 0x1021, init 0xFFFF) standard check value */
+    crc = 0xffffU;
+    for (i = 0U; i < 9U; i++) {
+        crc = spi_recovery_crc16_update(crc, vec_123456789[i]);
+    }
+    sim_record(crc == 0x29b1U, "CRC-16/CCITT-FALSE('123456789') == 0x29B1");
+
+    crc = spi_recovery_crc16_update(0xffffU, 0x00U);
+    sim_record(crc == 0xe1f0U, "CRC-16/CCITT-FALSE(0x00) == 0xE1F0");
+
+    /* 2. S0 lockout: rejects with NAK 0x15 0x04 without touching SPI bus */
+    reset_mocks();
+    ITE_SMFI_FLHCTRL3 = 0x01U;
+    ITE_UART2_LSR = 0x60U;
+    g_sys_power_state = PWR_STATE_S0;
+    ITE_GPIO_GPDRH = 0x01U;
+    ITE_GPIO_GPDRB = 0x20U;
+    spi_recovery_enter();
+    sim_record((m_tx_len == 2U) && (m_tx_buf[0] == 0x15U) && (m_tx_buf[1] == 0x04U) &&
+               (ITE_SMFI_FLHCTRL3 == 0x01U) && (m_dispatch_cnt == 0U) && (m_irq_dis_cnt == 0U),
+               "S0 lockout: sends NAK 15 04 and leaves FLHCTRL3/SPI/IRQs untouched");
+
+    /* 3. STR (S3) lockout */
+    reset_mocks();
+    g_sys_power_state = PWR_STATE_STR;
+    spi_recovery_enter();
+    sim_record((m_tx_len == 2U) && (m_tx_buf[0] == 0x15U) && (m_tx_buf[1] == 0x04U) &&
+               (m_dispatch_cnt == 0U),
+               "STR lockout: sends NAK 15 04 without touching SPI bus");
+
+    /* 4. G3PP with SOC_SLP3=0 or SOC_SLP5=0 lockout */
+    reset_mocks();
+    g_sys_power_state = PWR_STATE_G3PP;
+    ITE_GPIO_GPDRH = 0x00U; /* SOC_SLP3 active (low) */
+    ITE_GPIO_GPDRB = 0x20U;
+    spi_recovery_enter();
+    sim_record((m_tx_len == 2U) && (m_tx_buf[0] == 0x15U) && (m_tx_buf[1] == 0x04U) &&
+               (m_dispatch_cnt == 0U),
+               "G3PP + SOC_SLP3=0 lockout: sends NAK 15 04");
+
+    reset_mocks();
+    g_sys_power_state = PWR_STATE_G3PP;
+    ITE_GPIO_GPDRH = 0x01U;
+    ITE_GPIO_GPDRB = 0x00U; /* SOC_SLP5 active (low) */
+    spi_recovery_enter();
+    sim_record((m_tx_len == 2U) && (m_tx_buf[0] == 0x15U) && (m_tx_buf[1] == 0x04U) &&
+               (m_dispatch_cnt == 0U),
+               "G3PP + SOC_SLP5=0 lockout: sends NAK 15 04");
+
+    /* 5. G3PP + SLP3=1 + SLP5=1 + JEDEC mismatch -> clears FLHCTRL3.0, checks ID, restores & NAK 15 05 */
+    reset_mocks();
+    g_sys_power_state = PWR_STATE_G3PP;
+    ITE_GPIO_GPDRH = 0x01U;
+    ITE_GPIO_GPDRB = 0x20U;
+    ITE_SMFI_FLHCTRL3 = 0x05U;
+    ITE_UART2_FCR = 0x00U;
+    ITE_UART2_LSR = 0x60U;
+    m_mock_jedec[0] = 0xefU;
+    m_mock_jedec[1] = 0x40U; /* mismatch (expected 0x60) */
+    m_mock_jedec[2] = 0x17U;
+    spi_recovery_enter();
+    sim_record((m_irq_dis_cnt == 1U) && (m_irq_en_cnt == 1U) &&
+               (m_mode_flag_cnt == 1U) && (m_mode_flag_last == 1U) &&
+               (m_dispatch_cnt == 1U) && (m_dispatch_last_op == (uint8_t)SPI_OP_READ_JEDEC_ID) &&
+               ((m_dispatch_flhctrl3 & 0x01U) == 0U) &&
+               (ITE_UART2_FCR == 0xc7U) &&
+               (ITE_SMFI_FLHCTRL3 == 0x05U) &&
+               (m_tx_len == 2U) && (m_tx_buf[0] == 0x15U) && (m_tx_buf[1] == 0x05U),
+               "JEDEC mismatch: clears FLHCTRL3.0, flushes FIFO, selects ext mode, restores FLHCTRL3, NAK 15 05, re-enables EA");
+
+    sim_done();
+}
+"""
+
+
 def test_tables_stubs_init_oracle() -> Tuple[bool, int, int, List[str]]:
     """Verify linked ec_fw_sdcc.bin/map & include/c_initseg.h against stock ec_fw.bin."""
     notes: List[str] = []
@@ -8754,6 +8927,16 @@ def main() -> int:
             TEST_TABLES_STUBS_INIT_C,
             [ROOT_DIR / "src" / "ec_stubs.c"],
             [ec_globals_rel, ec_rom_tables_rel],
+            None,
+            None,
+            False,
+        ),
+        (
+            "spi_recovery",
+            "spi_recovery.c CRC-16/CCITT-FALSE, S0/SLP lockout & JEDEC gate",
+            TEST_SPI_RECOVERY_C,
+            [ROOT_DIR / "src" / "spi_recovery.c"],
+            [ec_globals_rel],
             None,
             None,
             False,
